@@ -16,9 +16,10 @@ exactly `{own(x), selfOf(s)}`. Use-after-free and double-free are therefore
 
 | path | what |
 |---|---|
+| [`docs/`](docs/) | **start here**: [tutorial](docs/tutorial.md) (9 steps), [guides](docs/guides.md) (task recipes), [safety model](docs/safety-model.md) |
 | [`ideas/bigraph-memory-safety.md`](ideas/bigraph-memory-safety.md) | the full design doc: core calculus, safety theorems, pattern types, restriction set, SMT division of labor, rule-based control flow, build plan |
-| [`prototype/`](prototype/) | working Rust prototype: parser, static checker (z3), bigraph heap, dynamic runner |
-| `prototype/examples/*.lb` | five runnable programs, incl. two negative tests |
+| [`prototype/`](prototype/) | working Rust prototype: parser, static checker (z3), bigraph heap, dynamic runner; [language reference](prototype/README.md) |
+| `prototype/examples/*.lb` | 24 runnable programs, incl. 15 negative tests (exit 1) |
 
 ## Quick start
 
@@ -50,6 +51,10 @@ Values: `int · float · string · bool · symbol ('name) · @label` (first-clas
 ## Status
 
 Prototype v1: static + dynamic checking agree on the test suite (safe programs run;
-drop-with-borrow and double-drop are rejected on both layers). Not yet done:
-machine-checked (Rocq) proof of the core calculus, inter-rule static flow, I/O,
-concurrency. See §10 of the idea doc for the plan and known limitations.
+drop-with-borrow and double-drop are rejected on both layers). Custom types with
+nominal subtyping (`type D = B { … }`), first-class functions/labels, explicit
+rule priorities (`priority lbl: a > b`), compile-time sort checks at joins, and a
+dead-state check are implemented — see the AS-BUILT log in the idea doc.
+Not yet done: machine-checked (Rocq) proof of the core calculus, SMT-inferred loop
+invariants, I/O, concurrency, arrays/bounds, cycle GC. See §10 of the idea doc and
+`prototype/README.md` → Known v1 limitations.

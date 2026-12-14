@@ -1,0 +1,102 @@
+# The safety model — why `drop` cannot go wrong
+
+This explains the mechanism behind the guarantees, in the terms of the design
+doc ([`../ideas/bigraph-memory-safety.md`](../ideas/bigraph-memory-safety.md))
+but aimed at users of the prototype. Two layers enforce the same property:
+
+> **No dangling references.** Every link that carries an address name also
+> carries the `self` port of exactly one live object with that name, and at
+> most one `own` port.
+
+## 1. State = bigraph
+
+A program state is a bigraph:
+
+- **Place graph = memory layout**: one `root`, a stack of `frame`s (locals),
+  heap `obj`s. A local is `own(x)` (owning handle), `ref(x)` (borrow), or
+  `cnst(x)` (data value).
+- **Link graph = pointers**: an address is a *name*; a link groups every port
+  that references the same target. `links: {x, s, y}` means `own(x)` and
+  `ref(y)` both point at the object whose `self` port is `s`.
+
+In the prototype (`prototype/src/heap.rs`) this is literally
+`Heap { objs, links: Vec<HashSet<Port>>, port_link, … }` with
+`Port::{Own, Ref, SelfOf, Field}`.
+
+## 2. The exact-link rule (the core device)
+
+`drop(x)` is the only operation that destroys an object. Its precondition is
+**built into pattern matching**: it fires only when the target link is
+*exactly* `{own(x), selfOf(s)}`:
+
+```
+root( F[own(x)], obj(self: s, …), C )   links: {x, s}      // x is an INNER name:
+⇒  root( F[own(x)], C )                 links: {x} {s} removed   // context cannot extend it
+```
+
+Because `x` is inner in the redex, the match fails if the link has *any*
+extra port. Concretely, all of these block the drop:
+
+| situation | why the link isn't exactly `{own, selfOf}` | example |
+|---|---|---|
+| live borrow `borrow(y, x)` | `ref(y)` joins the link | `bad-drop-borrow.lb` |
+| double drop | after the first drop the link is gone / `own(x)` is null | `bad-double-drop.lb` |
+| pointer field `a.next = x` | the `Field(a, next)` port joins the link | `bad-ptr-drop.lb` |
+| borrow on *some* incoming path | statically: joined grade = ω | `bad-join-grade.lb` |
+
+Use-after-free and double-free are therefore **unconstructible states**, not
+runtime errors that happen to be caught: no reaction rule can produce them.
+
+## 3. The static approximation: link grades
+
+Pattern matching is dynamic; the checker needs the same property *before*
+running. It approximates "the link is exactly `{own(x), selfOf}`" with a
+**grade** per link, on the chain `0 < 1 < ω`:
+
+- `0` — null (no link),
+- `1` — linear: exactly one referencing port (safe to drop),
+- `ω` — shared: a borrow or a pointer field is on the link (not safe).
+
+`drop(x)` type-checks only if `grade(x) = 1` **and** `x` is known alive on
+*all* incoming paths. The checker computes per-label summaries with a worklist
+fixpoint and joins them on a true lattice (grades join = max, alive = keep only
+if alive on both, etc.). So a borrow on a single branch raises the joined
+grade to ω and a later `drop` is rejected **at compile time**
+(`bad-join-grade.lb`), even though at runtime only one path would have taken
+the borrow.
+
+## 4. Typed fields: the sort lattice
+
+Custom types (`type T = { f: sort, … }`) add a second static layer: each var
+carries a static `Sort`, joined keep-if-equal (mismatch → ⊤). Since `⊤` matches
+no field sort, a write like `p.x = s` where `s` is a string on one path and an
+int on the other is rejected at compile time (`bad-type-join.lb`) — the checker
+must *prove* the sort, it never assumes it. Runtime checks remain as a
+backstop when the static sort is ⊤.
+
+## 5. Priorities and exclusivity (§9.5)
+
+Several rules may guard the same `at(label)`. To keep execution
+deterministic, guards on one label must be **mutually exclusive** — proven by
+z3 (`guard_i ∧ guard_j` unsat) — **or** disambiguated by an explicit
+`priority lbl: a > b > …` directive, in which case the earliest true guard
+fires and exclusivity is only required within the same priority level
+(that's how catch-all rules coexist with specific handlers).
+
+## 6. What is *not* guaranteed (v1 limits)
+
+- No I/O, no concurrency, no arrays `obj[n]` / bounds checks, no cycle GC
+  (cycles of pointer fields leak — every edge is a link port, so the exact-link
+  rule refuses to free them; that's deliberate: freeing would create dangling
+  `Field` ports).
+- The Rocq machine-checked proof of the core calculus (design doc §10, phase 1)
+  is not done yet — the prototype is the executable counterpart, not the proof.
+
+## Further reading
+
+- Design doc with the full calculus and safety theorems:
+  [`../ideas/bigraph-memory-safety.md`](../ideas/bigraph-memory-safety.md)
+- Prototype reference (ops, guards, errors, checker internals):
+  [`../prototype/README.md`](../prototype/README.md)
+- Hands-on walkthrough: [`tutorial.md`](tutorial.md) · task recipes:
+  [`guides.md`](guides.md)

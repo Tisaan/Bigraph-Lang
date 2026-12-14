@@ -16,8 +16,10 @@ use-after-free and double-free are unconstructible, statically *and* dynamically
 ./target/debug/lambda_bigraph run examples/bad-drop-borrow.lb  # rejected, exit 1
 ```
 
-Positive examples exit 0; the three `bad-*.lb` files are negative tests and exit 1
-with the static error on stderr.
+Positive examples exit 0; the `bad-*.lb` files (15 of them) are negative tests and
+exit 1 with the static error on stderr. New here? See the
+[tutorial](../docs/tutorial.md), [guides](../docs/guides.md), and
+[safety model](../docs/safety-model.md) in `../docs/`.
 
 Z3 is taken from the Python `z3-solver` wheel (`pip install z3-solver`); `build.sh` wires
 headers + dylib automatically. Rust via `rustup`.
