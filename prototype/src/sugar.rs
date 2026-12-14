@@ -243,7 +243,7 @@ fn infer_inv(mut p: Program) -> Program {
         }
         let mut inv: Vec<InvConstraint> = Vec::new();
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut push_kind = |inv: &mut Vec<InvConstraint>, seen: &mut std::collections::HashSet<String>, v: &str, k: VarKind| {
+        let push_kind = |inv: &mut Vec<InvConstraint>, seen: &mut std::collections::HashSet<String>, v: &str, k: VarKind| {
             if seen.insert(v.to_string()) {
                 inv.push(InvConstraint::Kind(v.to_string(), k));
             }

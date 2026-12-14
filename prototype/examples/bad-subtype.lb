@@ -1,0 +1,14 @@
+// NEGATIVE (compile-time): S does NOT extend B, so S is not a subtype of B and
+// assigning an S object to a @B pointer field must be rejected statically.
+
+type B = { v: int }
+type S = { w: int }
+type Holder = { next: @B }
+
+rule init {
+  when at(init)
+  => alloc(h, Holder);
+     alloc(s, S);
+     h.next = s;           // rejected: field 'next' expects @B (or subtype), s : S
+     goto(end)
+}

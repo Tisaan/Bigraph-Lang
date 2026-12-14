@@ -14,9 +14,8 @@ pub use crate::ast::Value;
 pub enum Port {
     Own(Name),          // own(x) port of local var x
     Ref(Name),          // ref(x) port
-    Cnst(Name),         // cnst(x) port (data)
     SelfOf(Name),       // obj's self port, keyed by obj id
-    Field(Name, String) // obj id, field name
+    Field(Name, String), // obj id, field name
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -149,10 +148,6 @@ impl Heap {
         self.remove_from_link(&Port::Field(obj_id, f.to_string()));
     }
 
-    pub fn frame(&self) -> &Frame {
-        self.frames.last().expect("frame stack non-empty")
-    }
-
     pub fn frame_mut(&mut self) -> &mut Frame {
         self.frames.last_mut().expect("frame stack non-empty")
     }
@@ -189,10 +184,6 @@ impl Heap {
 
     pub fn link_of(&self, p: &Port) -> Option<usize> {
         self.port_link.get(p).copied()
-    }
-
-    pub fn link_members(&self, li: usize) -> &HashSet<Port> {
-        &self.links[li]
     }
 
     fn new_link_with(&mut self, ports: impl IntoIterator<Item = Port>) -> usize {
@@ -332,13 +323,10 @@ impl Heap {
         // If dst == src (h = move h.next), the old handle is consumed by the
         // move itself — that's the idiomatic list walk. Otherwise dst must be
         // free, or it would leak its object.
-        if dst_var != src_var {
-            if let Some(obj_id) = self.obj_of_var(dst_var) {
-                let _ = obj_id;
-                return Err(format!(
-                    "move {src_var}.{path}: var {dst_var} already owns an object — drop({dst_var}) first (move consumes the old handle)"
-                ));
-            }
+        if dst_var != src_var && self.obj_of_var(dst_var).is_some() {
+            return Err(format!(
+                "move {src_var}.{path}: var {dst_var} already owns an object — drop({dst_var}) first (move consumes the old handle)"
+            ));
         }
         let fli = self
             .link_of(&Port::Field(obj, f.to_string()))
@@ -396,5 +384,136 @@ impl Heap {
         self.join(Port::Ref(y), li);
         self.frame_mut().refs.insert(y);
         Ok(())
+    }
+
+    /// Lattice join of two heaps (used by the checker at merge points).
+    ///
+    /// - objs: union by id; when both sides have the object, keep the
+    ///   type_name if either side has one, and union the field lists.
+    /// - links: the union of the two partitions — links sharing a port are
+    ///   merged (union-find over ports). Ports linked on only one side keep
+    ///   their (single-sided) link; ports linked on neither side stay null.
+    /// - values / field_values: keep only entries present and equal on both
+    ///   sides (⊤ otherwise) — same discipline as the summary's `lit`.
+    /// - frames: keep `a`'s (the checker works on a single abstract frame).
+    pub fn join_heaps(a: &Heap, b: &Heap) -> Heap {
+        // --- objects ---
+        let mut objs: HashMap<Name, Obj> = HashMap::new();
+        for src in [&a.objs, &b.objs] {
+            for (id, o) in src {
+                let e = objs.entry(*id).or_insert_with(|| o.clone());
+                if e.type_name.is_none() {
+                    e.type_name = o.type_name.clone();
+                }
+                for f in &o.fields {
+                    if !e.fields.contains(f) {
+                        e.fields.push(f.clone());
+                    }
+                }
+            }
+        }
+        // --- links: union-find over ports ---
+        fn find(p: &Port, parent: &mut HashMap<Port, Port>) -> Port {
+            // find root without holding a borrow across the loop
+            let mut root = p.clone();
+            loop {
+                match parent.get(&root) {
+                    Some(q) if *q != root => root = q.clone(),
+                    _ => break,
+                }
+            }
+            // path compression
+            let mut cur = p.clone();
+            loop {
+                let next = match parent.get(&cur) {
+                    Some(q) if *q != cur => q.clone(),
+                    _ => break,
+                };
+                parent.insert(cur, root.clone());
+                cur = next;
+            }
+            root
+        }
+        fn union(x: &Port, y: &Port, parent: &mut HashMap<Port, Port>) {
+            let rx = find(x, parent);
+            let ry = find(y, parent);
+            if rx != ry {
+                parent.insert(rx, ry);
+            }
+        }
+        let mut parent: HashMap<Port, Port> = HashMap::new();
+        // rebuild: for each link in either heap, union all its members
+        for src_heap in [&a.links, &b.links] {
+            for link in src_heap {
+                let mut it = link.iter();
+                if let Some(first) = it.next() {
+                    for p in it {
+                        union(first, p, &mut parent);
+                    }
+                }
+            }
+        }
+        let mut roots: HashMap<Port, Vec<Port>> = HashMap::new();
+        let all_ports: Vec<Port> = a
+            .port_link
+            .keys()
+            .chain(b.port_link.keys())
+            .cloned()
+            .collect();
+        for p in &all_ports {
+            let r = find(p, &mut parent);
+            roots.entry(r).or_default().push(p.clone());
+        }
+        // canonical order: sort links by their sorted port keys so that two
+        // structurally equal heaps compare equal (the checker's fixpoint
+        // relies on PartialEq to detect convergence).
+        fn port_key(p: &Port) -> String {
+            match p {
+                Port::Own(n) => format!("o{n}"),
+                Port::Ref(n) => format!("r{n}"),
+                Port::SelfOf(n) => format!("s{n}"),
+                Port::Field(n, f) => format!("f{n}.{f}"),
+            }
+        }
+        let mut sorted_roots: Vec<Vec<Port>> = roots.into_values().collect();
+        sorted_roots.sort_by(|a, b| {
+            let mut ka: Vec<String> = a.iter().map(port_key).collect();
+            let mut kb: Vec<String> = b.iter().map(port_key).collect();
+            ka.sort();
+            kb.sort();
+            ka.cmp(&kb)
+        });
+        let mut links: Vec<HashSet<Port>> = Vec::new();
+        let mut port_link: HashMap<Port, usize> = HashMap::new();
+        for members in sorted_roots {
+            let li = links.len();
+            let s: HashSet<Port> = members.iter().cloned().collect();
+            for p in &s {
+                port_link.insert(p.clone(), li);
+            }
+            links.push(s);
+        }
+        // --- values: keep-if-equal ---
+        let values = a
+            .values
+            .iter()
+            .filter(|(k, v)| b.values.get(*k) == Some(v))
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        let field_values = a
+            .field_values
+            .iter()
+            .filter(|(k, v)| b.field_values.get(*k) == Some(v))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        Heap {
+            frames: a.frames.clone(),
+            objs,
+            links,
+            port_link,
+            values,
+            field_values,
+            next_name: a.next_name.max(b.next_name),
+        }
     }
 }

@@ -16,10 +16,70 @@ pub struct FnDecl {
 /// A custom type: a named object shape with typed fields (§9.1 extension).
 /// `alloc(x, T)` allocates an object of this type; field writes/reads are
 /// checked against the declared sorts, statically and at runtime.
+///
+/// Subtyping (2026-12-14): `type D = B { … }` extends base `B` — D inherits
+/// B's fields (its own entries override same-named ones) and `D <: B` holds,
+/// transitively. A pointer field declared `@B` therefore accepts any object
+/// whose type is a subtype of `B`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypeDecl {
     pub name: String,
+    /// Base type name, if any (`type D = B { … }`).
+    pub extends: Option<String>,
     pub fields: Vec<(String, FieldSort)>,
+}
+
+impl Program {
+    pub fn type_decl(&self, name: &str) -> Option<&TypeDecl> {
+        self.types.iter().find(|t| t.name == name)
+    }
+
+    /// Effective fields of type `name`: the base type's fields (recursively)
+    /// overridden/extended by the type's own declarations. Order: base fields
+    /// first, then new own fields.
+    pub fn effective_fields(&self, name: &str) -> Vec<(String, FieldSort)> {
+        let Some(td) = self.type_decl(name) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, FieldSort)> = match &td.extends {
+            Some(base) => self.effective_fields(base),
+            None => Vec::new(),
+        };
+        for (f, s) in &td.fields {
+            if let Some(e) = out.iter_mut().find(|(n, _)| n == f) {
+                e.1 = s.clone();
+            } else {
+                out.push((f.clone(), s.clone()));
+            }
+        }
+        out
+    }
+
+    /// Is `sub` a subtype of `super`? Reflexive; follows the `extends` chain.
+    /// (Cycles in `extends` are rejected at declaration-check time, so this
+    /// terminates.)
+    pub fn is_subtype(&self, sub: &str, sup: &str) -> bool {
+        if sub == sup {
+            return true;
+        }
+        let mut cur = sub;
+        let mut guard = 0;
+        loop {
+            guard += 1;
+            if guard > self.types.len() + 1 {
+                return false; // defensive: extends cycle slipped through
+            }
+            match self.type_decl(cur).and_then(|t| t.extends.as_deref()) {
+                Some(base) => {
+                    if base == sup {
+                        return true;
+                    }
+                    cur = base;
+                }
+                None => return false,
+            }
+        }
+    }
 }
 
 /// Declared sort of an object field.

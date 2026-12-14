@@ -155,10 +155,6 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_file(src: &str) -> ExitCode {
-    run_named(src, "<input>")
-}
-
 fn run_named(src: &str, name: &str) -> ExitCode {
     let parsed = match parser::parse(src) {
         Ok(p) => p,

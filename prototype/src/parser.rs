@@ -405,11 +405,18 @@ impl Parser {
         Ok(Program { rules, fns, types })
     }
 
-    /// `type Name = { field: sort, … }` — sort is int|float|string|bool|sym|@Type
+    /// `type Name = { field: sort, … }` or `type Name = Base { … }` (subtype) —
+    /// sort is int|float|string|bool|sym|@Type
     fn parse_type_decl(&mut self) -> PResult<TypeDecl> {
         self.eat_kw("type")?;
         let name = self.ident()?;
         self.eat_punct('=')?;
+        // optional base type: `type D = B { … }` (D extends B, D <: B)
+        let extends = if matches!(self.peek(), Tok::Ident(_)) {
+            Some(self.ident()?)
+        } else {
+            None
+        };
         self.eat_punct('{')?;
         let mut fields = Vec::new();
         loop {
@@ -445,7 +452,7 @@ impl Parser {
             }
         }
         self.eat_punct('}')?;
-        Ok(TypeDecl { name, fields })
+        Ok(TypeDecl { name, extends, fields })
     }
 
     fn parse_rule(&mut self) -> PResult<Rule> {

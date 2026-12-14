@@ -40,11 +40,14 @@ impl Runner {
     }
 
     /// Declared sort of field `f` of the object behind obj_id, if the object
-    /// has a custom type declaring it.
-    fn field_sort_of<'a>(&self, program: &'a Program, obj_id: Name, f: &str) -> Option<&'a FieldSort> {
+    /// has a custom type declaring it (effective fields incl. inherited ones).
+    fn field_sort_of(&self, program: &Program, obj_id: Name, f: &str) -> Option<FieldSort> {
         let tname = self.heap.objs.get(&obj_id)?.type_name.as_ref()?;
-        let t = program.types.iter().find(|t| &t.name == tname)?;
-        t.fields.iter().find(|(n, _)| n == f).map(|(_, s)| s)
+        program
+            .effective_fields(tname)
+            .into_iter()
+            .find(|(n, _)| n == f)
+            .map(|(_, s)| s)
     }
 
     /// Is field `f` of obj_id a pointer field (declared `@T`)?
@@ -348,12 +351,24 @@ impl Runner {
                 // pointer field? (type says @T and the field is the last path
                 // segment — paths are single-segment here, f may be dotted)
                 let last_seg = f.rsplit('.').next().unwrap_or(f);
-                if self.field_is_ptr(program, obj_id, last_seg) {
+                if let Some(FieldSort::Ptr(pt)) = self.field_sort_of(program, obj_id, last_seg) {
                     let sn = self.var_num(src);
                     if !self.heap.target_alive(sn, "own") {
                         return Err(format!(
                             "write {dst}.{f} = {src}: {src} is dangling — cannot link a dead object"
                         ));
+                    }
+                    // runtime subtype check: pointee's type must be <: @pt
+                    let src_type = self
+                        .heap
+                        .obj_of_var(sn)
+                        .and_then(|o| self.heap.objs.get(&o).and_then(|ob| ob.type_name.clone()));
+                    if let Some(tname) = src_type {
+                        if !program.is_subtype(&tname, &pt) {
+                            return Err(format!(
+                                "write {dst}.{f} = {src}: field '{last_seg}' expects @{pt} (or a subtype) but {src} holds an object of type {tname}"
+                            ));
+                        }
                     }
                     self.heap.set_ptr_field(obj_id, last_seg, sn);
                 } else {
@@ -385,10 +400,10 @@ impl Runner {
                     .obj_of_var(dn)
                     .ok_or_else(|| format!("write {dst}.{f} = {val:?}: no object behind {dst}"))?;
                 let last_seg = f.rsplit('.').next().unwrap_or(f);
-                if self.field_is_ptr(program, obj_id, last_seg) {
+                if let Some(sort @ FieldSort::Ptr(_)) = self.field_sort_of(program, obj_id, last_seg) {
                     return Err(format!(
-                        "write {dst}.{f} = {val:?}: field '{last_seg}' is a pointer (@{}), assign an object var or null",
-                        "?"
+                        "write {dst}.{f} = {val:?}: field '{last_seg}' is a pointer ({}), assign an object var or null",
+                        sort.name()
                     ));
                 }
                 if let Some(decl) = self.field_sort_of(program, obj_id, last_seg) {

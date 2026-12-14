@@ -77,6 +77,51 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
         }
     }
 
+    // Validate type declarations: `extends` must reference a declared type and
+    // the extends graph must be acyclic (subtyping walks the chain).
+    for td in &program.types {
+        let mut base = td.extends.as_deref();
+        let mut hops = 0;
+        while let Some(b) = base {
+            hops += 1;
+            if hops > program.types.len() + 1 {
+                errors.push(format!(
+                    "type {}: extends chain is cyclic (via '{b}') — subtyping would not terminate",
+                    td.name
+                ));
+                break;
+            }
+            match program.type_decl(b) {
+                None => {
+                    errors.push(format!(
+                        "type {}: extends unknown type '{b}' — declared types: {}",
+                        td.name,
+                        if program.types.is_empty() {
+                            "(none)".to_string()
+                        } else {
+                            program.types.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", ")
+                        }
+                    ));
+                    break;
+                }
+                Some(bt) => base = bt.extends.as_deref(),
+            }
+        }
+    }
+    // field sorts referencing types must name a declared type
+    for td in &program.types {
+        for (f, s) in &td.fields {
+            if let FieldSort::Ptr(pt) = s {
+                if program.type_decl(pt).is_none() {
+                    errors.push(format!(
+                        "type {}: field '{f}: @{pt}' references unknown type '{pt}'",
+                        td.name
+                    ));
+                }
+            }
+        }
+    }
+
     // Index rules by the at() label in their guard.
     let mut by_label: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, r) in program.rules.iter().enumerate() {
@@ -186,8 +231,6 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
                 if target == real_entry {
                     continue;
                 }
-                let _ = &real_entry;
-                let _ = &entry;
                 // First inflow into a label is the BOTTOM element: copy the
                 // incoming summary instead of joining with an empty (all-⊤)
                 // default — otherwise even agreeing sorts/kinds would be
@@ -211,6 +254,22 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
                 }
                 let slot = summaries.entry(target.clone()).or_default();
                 if *slot != merged {
+                    if std::env::var("LB_TRACE").is_ok() {
+                        let why = [
+                            ("kinds", slot.kinds != merged.kinds),
+                            ("vals", slot.vals != merged.vals),
+                            ("lit", slot.lit != merged.lit),
+                            ("grades", slot.grades != merged.grades),
+                            ("alive", slot.alive != merged.alive),
+                            ("sorts", slot.sorts != merged.sorts),
+                            ("types", slot.types != merged.types),
+                            ("heap", slot.heap != merged.heap),
+                        ];
+                        eprintln!(
+                            "    changed {target}: differs in {:?}",
+                            why.iter().filter(|(_, d)| *d).map(|(n, _)| *n).collect::<Vec<_>>()
+                        );
+                    }
                     *slot = merged;
                     if !worklist.contains(&target) {
                         worklist.push_back(target);
@@ -266,11 +325,12 @@ fn goto_targets(ops: &[Op]) -> Vec<String> {
 /// True lattice join of two summaries.
 ///
 /// - grades: max on the chain 0 < 1 < ω (conservative for drop, which needs 1)
-/// - alive: intersection (drop needs alive on every path → must hold on all)
+/// - alive: intersection over own vars (drop needs alive on every path)
 /// - lit: keep only when equal, otherwise ⊤ (dropped)
 /// - kinds/vals: union (first wins on conflict)
-/// - heap: not joined; field structure is re-derived per rule. Only field
-///   values that agree are kept.
+/// - sorts/types: keep only when present and equal in both (else ⊤)
+/// - heap: true lattice join (`Heap::join_heaps`) — link partitions union,
+///   objects union by id, field/var values keep-if-equal.
 fn join(a: &Summary, b: &Summary) -> Summary {
     let mut out = Summary::default();
     // kinds / vals: union
@@ -331,8 +391,9 @@ fn join(a: &Summary, b: &Summary) -> Summary {
     // the SAME sort; otherwise the join is ⊤ (absent from the map).
     for (k, v) in a.sorts.iter() {
         if let Some(bv) = b.sorts.get(k) {
-            if *bv == *v {
-                out.sorts.insert(k.clone(), *v);
+            let j = Sort::join(*v, *bv);
+            if j != Sort::Top {
+                out.sorts.insert(k.clone(), j);
             }
         }
     }
@@ -349,8 +410,10 @@ fn join(a: &Summary, b: &Summary) -> Summary {
         .filter(|(k, v)| b.lit.get(*k) == Some(v))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    // heap: keep a's for structure; merge agreeing field values
-    out.heap = a.heap.clone();
+    // heap: true lattice join — union the link partitions (a port linked on
+    // both sides ends up in the union link), keep objects by id, and keep
+    // only field/var values that agree on both sides (else ⊤).
+    out.heap = Heap::join_heaps(&a.heap, &b.heap);
     out
 }
 
@@ -387,16 +450,20 @@ fn seed_inv(ctx: &mut Summary, inv: &[InvConstraint]) {
     }
 }
 
-/// Declared sort of field `f` of obj `obj_id`, if the object's type declares it.
-fn field_sort_of<'a>(
-    program: &'a Program,
+/// Declared sort of field `f` of obj `obj_id`, if the object's type declares
+/// it (effective fields: inherited from the `extends` chain, own overrides).
+fn field_sort_of(
+    program: &Program,
     heap: &Heap,
     obj_id: u32,
     f: &str,
-) -> Option<&'a FieldSort> {
+) -> Option<FieldSort> {
     let tname = heap.objs.get(&obj_id)?.type_name.as_ref()?;
-    let t = program.types.iter().find(|t| &t.name == tname)?;
-    t.fields.iter().find(|(n, _)| n == f).map(|(_, s)| s)
+    program
+        .effective_fields(tname)
+        .into_iter()
+        .find(|(n, _)| n == f)
+        .map(|(_, s)| s)
 }
 
 /// Resolve the declared type name of the object a var owns: first from the
@@ -421,15 +488,18 @@ fn type_of_var(program: &Program, ctx: &Summary, var: &str) -> Option<String> {
 
 /// Declared sort of field `f` of the object owned by var `var`, resolved via
 /// the heap or the lattice `types` map.
-fn field_sort_of_var<'a>(
-    program: &'a Program,
+fn field_sort_of_var(
+    program: &Program,
     ctx: &Summary,
     var: &str,
     f: &str,
-) -> Option<&'a FieldSort> {
+) -> Option<FieldSort> {
     let tname = type_of_var(program, ctx, var)?;
-    let t = program.types.iter().find(|t| t.name == tname)?;
-    t.fields.iter().find(|(n, _)| n == f).map(|(_, s)| s)
+    program
+        .effective_fields(&tname)
+        .into_iter()
+        .find(|(n, _)| n == f)
+        .map(|(_, s)| s)
 }
 
 fn grade_name(g: u8) -> &'static str {
@@ -529,7 +599,13 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program) -> Result<(), String>
         },
         Op::Alloc2(v, fields) => {
             let n = ctx.var_num(v, VarKind::Own);
-            ctx.heap.alloc(n, fields.clone());
+            // idempotent for the fixpoint: if the abstract heap already has an
+            // object behind v (re-evaluation of the same rule), don't allocate
+            // a fresh one — otherwise the joined heap grows every iteration and
+            // the worklist never converges.
+            if ctx.heap.obj_of_var(n).is_none() {
+                ctx.heap.alloc(n, fields.clone());
+            }
             // anonymous object: no declared type (clears any stale entry)
             ctx.types.remove(v);
             ctx.grades.insert(v.clone(), 1);
@@ -537,7 +613,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program) -> Result<(), String>
             Ok(())
         }
         Op::AllocTyped(v, tname) => {
-            let Some(td) = program.types.iter().find(|t| &t.name == tname) else {
+            let Some(td) = program.type_decl(tname) else {
                 let known: Vec<&str> = program.types.iter().map(|t| t.name.as_str()).collect();
                 return Err(format!(
                     "alloc({v}, {tname}): unknown type '{tname}' — declared types: {}",
@@ -548,10 +624,33 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program) -> Result<(), String>
                     }
                 ));
             };
-            // validate field sorts reference declared types
-            for (fname, sort) in &td.fields {
-                if let FieldSort::Ptr(pt) = sort {
-                    if !program.types.iter().any(|t| &t.name == pt) {
+            // validate the extends chain of this type: base must be declared
+            // (cycle check happens once per program in check(), but the field
+            // validation below uses effective fields, so walk the chain here)
+            let mut base = td.extends.as_deref();
+            let mut hops = 0;
+            while let Some(b) = base {
+                hops += 1;
+                if hops > program.types.len() + 1 {
+                    return Err(format!(
+                        "type {tname}: extends chain is cyclic — subtyping would not terminate"
+                    ));
+                }
+                match program.type_decl(b) {
+                    None => {
+                        return Err(format!(
+                            "type {tname}: extends unknown type '{b}' — declared types: {}",
+                            program.types.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", ")
+                        ))
+                    }
+                    Some(bt) => base = bt.extends.as_deref(),
+                }
+            }
+            // validate field sorts reference declared types (effective fields,
+            // so inherited pointer fields are checked too)
+            for (fname, sort) in program.effective_fields(tname) {
+                if let FieldSort::Ptr(pt) = &sort {
+                    if program.type_decl(pt).is_none() {
                         return Err(format!(
                             "type {tname}: field '{fname}: @{pt}' references unknown type '{pt}'"
                         ));
@@ -559,8 +658,17 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program) -> Result<(), String>
                 }
             }
             let n = ctx.var_num(v, VarKind::Own);
-            let fields: Vec<String> = td.fields.iter().map(|(f, _)| f.clone()).collect();
-            ctx.heap.alloc_typed(n, fields, Some(tname.clone()));
+            // idempotent for the fixpoint (see Alloc2): reuse the existing
+            // abstract object when the rule is re-evaluated on a summary that
+            // already allocated v.
+            if ctx.heap.obj_of_var(n).is_none() {
+                let fields: Vec<String> = program
+                    .effective_fields(tname)
+                    .iter()
+                    .map(|(f, _)| f.clone())
+                    .collect();
+                ctx.heap.alloc_typed(n, fields, Some(tname.clone()));
+            }
             ctx.types.insert(v.clone(), tname.clone());
             ctx.grades.insert(v.clone(), 1);
             ctx.alive.insert(v.clone());
@@ -691,13 +799,13 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program) -> Result<(), String>
                             "write {dst}.{field} = {src}: field '{last_seg}' is a pointer (@{pt}) but {src} is null"
                         ));
                     }
-                    // compile-time check: the pointee's type must match the
-                    // field's declared target type @pt — via heap or `types`
+                    // compile-time check: the pointee's type must be a SUBTYPE
+                    // of the field's declared target type @pt — via heap or `types`
                     let src_type = type_of_var(program, ctx, src);
                     if let Some(tname) = src_type {
-                        if tname != pt {
+                        if !program.is_subtype(&tname, &pt) {
                             return Err(format!(
-                                "write {dst}.{field} = {src}: field '{last_seg}' expects @{pt} but {src} holds an object of type {tname}"
+                                "write {dst}.{field} = {src}: field '{last_seg}' expects @{pt} (or a subtype) but {src} holds an object of type {tname}"
                             ));
                         }
                     }
@@ -837,18 +945,6 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program) -> Result<(), String>
                     None
                 }
             });
-            if let Some(obj_id) = ctx.heap.obj_of_var(sn) {
-                if ctx.heap.follow_ptr_field(obj_id, last_seg).is_none()
-                    && ctx.grade_of_var(dst) != 0
-                {
-                    // field null and dst holds something — runtime will error;
-                    // statically we only reject when we can prove null
-                }
-                // pointer field traversal: the target's grade joins into dst
-                if let Some(t) = ctx.heap.follow_ptr_field(obj_id, last_seg) {
-                    let _ = t;
-                }
-            }
             let dn = ctx.var_num(dst, VarKind::Own);
             // In the abstract heap the field link may be absent (lattice-level
             // var); perform the move only when the heap knows the structure,

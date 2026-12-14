@@ -5,4 +5,3 @@ edition = "2024"
 
 [dependencies]
 z3 = "0.12"
-thiserror = "2"

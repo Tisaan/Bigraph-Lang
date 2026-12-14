@@ -102,7 +102,12 @@ Every error is meant to be actionable:
 ### Custom types
 
 `type T = { f1: int, f2: @U, … }` declares an object shape. Field sorts are
-`int | float | string | bool | sym | @U` (pointer to type `U`). `alloc(x, T)`
+`int | float | string | bool | sym | @U` (pointer to type `U`). **Subtyping**:
+`type D = B { … }` makes `D` extend `B` — `D` inherits `B`'s fields (its own
+entries override same-named ones, both are checked via the *effective* field
+list) and `D <: B` holds transitively, so a pointer field `@B` accepts any
+subtype of `B`. Cyclic or unknown `extends` chains are rejected at compile
+time. `alloc(x, T)`
 creates a `T`; every `x.f = …` write and `y = x.f` read is checked against the
 declared sort — **at compile time** (static sort lattice: each var carries a
 `Sort`; at a join, two different sorts join to ⊤ and ⊤ matches no field sort,
@@ -141,6 +146,9 @@ explicit `inv:` overrides the inference.
 | `examples/bad-type-ptr-mismatch.lb` | **rejected statically**: pointer field `@List` assigned an object of type `Other` |
 | `examples/bad-call-var.lb` | **rejected statically**: `call *x` where `x` holds an int, not a fn |
 | `examples/bad-ptr-drop.lb` | **rejected**: drop of an object still pointed to by a `Field` port (exact-link rule, §2) |
+| `examples/subtype.lb` | **subtyping**: `type D = B { … }`, `D <: B` transitive, `@B` field accepts a `D`, inherited fields readable/writable |
+| `examples/bad-subtype.lb` | **rejected statically**: `@B` field assigned an unrelated type `S` |
+| `examples/bad-subtype-cycle.lb` | **rejected statically**: cyclic `extends` chain |
 
 ## Architecture
 
@@ -162,7 +170,9 @@ The static checker is a **worklist fixpoint over labels**, not per-rule: each
 - `grades`: var → link grade in the chain lattice `0 < 1 < ω` (null < linear < shared), join = `max` — a borrow on *any* incoming path makes the joined grade ω;
 - `alive`: own vars known live, join = union over vars that are own after the join;
 - literal values (`lit`): join keeps the value only if equal on both sides, else ⊤;
-- var kinds: join = meet (`own` survives only if own on both sides).
+- var kinds: join = meet (`own` survives only if own on both sides);
+- static sorts (`sorts`) and var→type-name (`types`): keep only if equal on both sides, else ⊤;
+- the **abstract heap itself is joined** (`Heap::join_heaps`): link partitions union (union-find over ports), objects union by id, field/var values keep-if-equal. The first inflow into a label seeds (bottom), later inflows join.
 
 `drop(x)` then requires grade(x) = 1 **and** x alive — so `bad-join-grade.lb`
 (one branch borrows `h`, the other doesn't) is rejected at the join, not just at
@@ -173,7 +183,8 @@ so examples actually compute — see `examples/compute.lb` (`acc` ends at 6).
 ## Known v1 limitations
 
 - `inv:` inference is per-rule, not a real loop-invariant fixpoint (v2 item).
-- Custom types are checked per-object via `type_name`; there is no subtyping or
-  structural typing yet. Pointer fields support single edges (no arrays `T[n]`).
+- Custom types support nominal **subtyping** via `extends` (checked
+  statically and at runtime); there is no structural typing yet. Pointer
+  fields support single edges (no arrays `T[n]`).
 - No I/O, no concurrency, no bounds safety (`obj[n]`), no cycle GC.
 - The Rocq machine-checked proof of the core calculus is not done yet (see §10 of the idea doc).
