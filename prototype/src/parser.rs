@@ -28,6 +28,7 @@ fn tok_desc(t: &Tok) -> String {
         Tok::Label(l) => format!("label @{l}"),
         Tok::Kw(k) => format!("keyword '{k}'"),
         Tok::Punct('>') => "'=>'".to_string(),
+        Tok::Punct('Q') => "'=='".to_string(),
         Tok::Punct('N') => "'!='".to_string(),
         Tok::Punct('L') => "'<='".to_string(),
         Tok::Punct('G') => "'>='".to_string(),
@@ -231,6 +232,12 @@ fn lex(src: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
                 chars.next();
                 chars.next();
                 toks.push(Tok::Punct('>')); // => rendered as '>'
+                offs.push(off);
+            }
+            '=' if chars.clone().nth(1).map(|(_, c2)| c2) == Some('=') => {
+                chars.next();
+                chars.next();
+                toks.push(Tok::Punct('Q')); // == rendered as 'Q'
                 offs.push(off);
             }
             '!' if chars.clone().nth(1).map(|(_, c2)| c2) == Some('=') => {
@@ -575,7 +582,7 @@ impl Parser {
                     Tok::Kw("notnull") => {
                         g = Guard::And(Box::new(g), Box::new(Guard::NotNull(head)))
                     }
-                    Tok::Punct('=') => {
+                    Tok::Punct('Q') => {
                         match self.peek().clone() {
                             Tok::Kw("null") => {
                                 self.next();
@@ -586,6 +593,14 @@ impl Parser {
                                 g = Guard::And(Box::new(g), Box::new(Guard::Eq(head, v)));
                             }
                         }
+                    }
+                    Tok::Punct('=') => {
+                        return Err(self.err_at(
+                            &loc,
+                            "equality in a guard is '==', not '=' ('=' is assignment in effects). \
+                             e.g. `when at(l) && x == 1`"
+                                .to_string(),
+                        ));
                     }
                     Tok::Punct('N') => match self.peek().clone() {
                         Tok::Kw("null") => {
@@ -620,7 +635,7 @@ impl Parser {
                         return Err(self.err_at(
                             &loc,
                             format!(
-                                "bad guard on '{head}': expected =, !=, <, <=, >, >=, null or notnull, got {}",
+                                "bad guard on '{head}': expected ==, !=, <, <=, >, >=, null or notnull, got {}",
                                 tok_desc(&t)
                             ),
                         ))
@@ -635,7 +650,7 @@ impl Parser {
                         self.eat_kw("null")?;
                         g = Guard::And(Box::new(g), Box::new(Guard::NotNull(path_str.clone())));
                     }
-                    Tok::Punct('=') => {
+                    Tok::Punct('=') | Tok::Punct('Q') => {
                         self.eat_kw("null")?;
                         g = Guard::And(Box::new(g), Box::new(Guard::IsNull(path_str.clone())));
                     }
@@ -643,7 +658,7 @@ impl Parser {
                         return Err(self.err_at(
                             &loc,
                             format!(
-                                "bad guard on field path '{path_str}': expected '= null' or '!= null', got {}",
+                                "bad guard on field path '{path_str}': expected '== null' or '!= null', got {}",
                                 tok_desc(&t)
                             ),
                         ))
@@ -723,13 +738,19 @@ impl Parser {
             match self.next() {
                 Tok::Kw("null") => Guard::IsNull(head),
                 Tok::Kw("notnull") => Guard::NotNull(head),
-                Tok::Punct('=') => match self.peek().clone() {
+                Tok::Punct('Q') => match self.peek().clone() {
                     Tok::Kw("null") => {
                         self.next();
                         Guard::IsNull(head)
                     }
                     _ => Guard::Eq(head, self.parse_value()?),
                 },
+                Tok::Punct('=') => {
+                    return Err(self.err_at(
+                        &loc,
+                        "equality in a condition is '==', not '=' — e.g. `if (x == 1) { … }`".to_string(),
+                    ));
+                }
                 Tok::Punct('N') => match self.peek().clone() {
                     Tok::Kw("null") => {
                         self.next();
@@ -760,7 +781,7 @@ impl Parser {
                     return Err(self.err_at(
                         &loc,
                         format!(
-                            "bad condition atom on '{head}': expected =, !=, <, <=, >, >=, null or notnull, got {}",
+                            "bad condition atom on '{head}': expected ==, !=, <, <=, >, >=, null or notnull, got {}",
                             tok_desc(&t)
                         ),
                     ))
@@ -773,7 +794,7 @@ impl Parser {
                     self.eat_kw("null")?;
                     Guard::NotNull(path_str)
                 }
-                Tok::Punct('=') => {
+                Tok::Punct('=') | Tok::Punct('Q') => {
                     self.eat_kw("null")?;
                     Guard::IsNull(path_str)
                 }
@@ -781,7 +802,7 @@ impl Parser {
                     return Err(self.err_at(
                         &loc,
                         format!(
-                            "bad condition on field path '{path_str}': expected '= null' or '!= null', got {}",
+                            "bad condition on field path '{path_str}': expected '== null' or '!= null', got {}",
                             tok_desc(&t)
                         ),
                     ))
