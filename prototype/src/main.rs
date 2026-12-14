@@ -1,0 +1,170 @@
+mod ast;
+mod checker;
+mod heap;
+mod parser;
+mod runner;
+
+use std::process::ExitCode;
+
+const SUITE: &[(&str, &str)] = &[
+    (
+        "sum-then-drop (ok)",
+        r#"
+rule start { when at(start) => acc = 0; alloc(h, next, val); goto(loop) }
+rule loop  [ inv: h:own, acc:const, h:1 ] {
+  when at(loop) && h.next != null => acc += h.next.val; goto(loop)
+}
+rule exit  [ inv: h:own, acc:const, h:1 ] { when at(loop) && h.next = null => goto(free) }
+rule free  [ inv: h:own, h:1 ] { when at(free) => drop(h); goto(done) }
+rule done  { when at(done) => goto(end) }
+"#,
+    ),
+    (
+        "drop-with-live-borrow (must fail statically)",
+        r#"
+rule start { when at(start) => alloc(h, next); borrow(r, h); drop(h); goto(done) }
+rule done  { when at(done) => goto(end) }
+"#,
+    ),
+    (
+        "double-drop (must fail)",
+        r#"
+rule start { when at(start) => alloc(h, next); drop(h); drop(h); goto(done) }
+rule done  { when at(done) => goto(end) }
+"#,
+    ),
+    (
+        "typed-values dispatch (ok)",
+        r#"
+rule start { when at(start) => mode = 'fast; x = 3; y = 2.5; s = "hi"; b = true; goto(work) }
+rule work  [ inv: mode:const, x:const, y:const, s:const, b:const ] {
+  when at(work) && mode = 'fast && b = true && x > 0 => acc = 0; acc += 1; goto(fin)
+}
+rule slow  { when at(work) && mode != 'fast => acc = 0; goto(fin) }
+rule fin   { when at(fin) && y >= 2.5 && s = "hi" => goto(done) }
+rule done  { when at(done) => goto(end) }
+"#,
+    ),
+    (
+        "fn call/ret + first-class label (ok)",
+        r#"
+fn helper = hstart
+rule start { when at(start) => cont = @after; call(helper); goto *cont }
+rule after { when at(after) => goto(done) }
+rule hstart { when at(hstart) => n = 41; n += 1; ret }
+rule done  { when at(done) => goto(end) }
+"#,
+    ),
+    (
+        "indirect goto via label var (ok)",
+        r#"
+rule start { when at(start) => tgt = @b; goto *tgt }
+rule a     { when at(a) => goto(done) }
+rule b     { when at(b) => goto(done) }
+rule done  { when at(done) => goto(end) }
+"#,
+    ),
+];
+
+fn main() -> ExitCode {
+    // CLI mode: lambda_bigraph run <file> — parse, check, run one program.
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 3 && args[1] == "run" {
+        let src = std::fs::read_to_string(&args[2]).expect("cannot read file");
+        return run_file(&src);
+    }
+    let mut failed = 0;
+    for (name, src) in SUITE {
+        println!("=== {name} ===");
+        let program = match parser::parse(src) {
+            Ok(p) => p,
+            Err(e) => {
+                println!("  PARSE ERROR: {e}");
+                failed += 1;
+                continue;
+            }
+        };
+        let check = checker::check(&program);
+        let should_pass = !name.contains("must fail");
+        match (&check, should_pass) {
+            (Ok(()), true) => println!("  static: OK"),
+            (Err(errs), false) => {
+                println!("  static: rejected as expected:");
+                for e in errs {
+                    println!("    - {e}");
+                }
+            }
+            (Ok(()), false) => {
+                println!("  static: UNEXPECTEDLY ACCEPTED");
+                failed += 1;
+                continue;
+            }
+            (Err(errs), true) => {
+                println!("  static: UNEXPECTED ERRORS:");
+                for e in errs {
+                    println!("    - {e}");
+                }
+                failed += 1;
+                continue;
+            }
+        }
+        if should_pass {
+            let mut r = runner::Runner::new("start");
+            match r.run(&program, 1000) {
+                Ok(msg) => println!("  dynamic: {msg}"),
+                Err(e) => {
+                    println!("  dynamic: ERROR {e}");
+                    failed += 1;
+                }
+            }
+        } else {
+            // negative cases must ALSO be unmatchable at runtime (matcher-enforced safety, §4)
+            let mut r = runner::Runner::new("start");
+            match r.run(&program, 1000) {
+                Err(e) => println!("  dynamic: rejected at runtime as expected: {e}"),
+                Ok(msg) => {
+                    println!("  dynamic: UNEXPECTEDLY RAN: {msg}");
+                    failed += 1;
+                }
+            }
+        }
+    }
+    if failed == 0 {
+        println!("\nALL SUITE RESULTS AS EXPECTED");
+        ExitCode::SUCCESS
+    } else {
+        println!("\n{failed} suite case(s) unexpected");
+        ExitCode::FAILURE
+    }
+}
+
+fn run_file(src: &str) -> ExitCode {
+    let program = match parser::parse(src) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("parse error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match checker::check(&program) {
+        Ok(()) => println!("static check: OK"),
+        Err(errs) => {
+            eprintln!("static check FAILED:");
+            for e in errs {
+                eprintln!("  - {e}");
+            }
+            return ExitCode::FAILURE;
+        }
+    }
+    let mut r = runner::Runner::new("start");
+    match r.run(&program, 100_000) {
+        Ok(msg) => {
+            println!("dynamic: {msg}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("runtime error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

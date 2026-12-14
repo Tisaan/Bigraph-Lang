@@ -1,0 +1,10 @@
+// NEGATIVE example: drop while a borrow is alive.
+// Static check rejects: link grade is 2, need exactly 1.
+// (Runtime would also refuse: the drop rule does not match.)
+
+rule start {
+  when at(start)
+  => alloc(h, next); borrow(r, h); drop(h); goto(done)
+}
+
+rule done { when at(done) => goto(end) }

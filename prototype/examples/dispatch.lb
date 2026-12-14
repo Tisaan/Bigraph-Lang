@@ -1,0 +1,23 @@
+// Typed values + guarded dispatch: mode symbol, string, bool, ints, float.
+
+rule start {
+  when at(start)
+  => mode = 'fast; x = 3; y = 2.5; s = "hi"; b = true; goto(work)
+}
+
+rule work [ inv: mode:const, x:const, y:const, s:const, b:const ] {
+  when at(work) && mode = 'fast && b = true && x > 0
+  => acc = 0; acc += 1; goto(fin)
+}
+
+rule slow {
+  when at(work) && mode != 'fast
+  => acc = 0; goto(fin)
+}
+
+rule fin {
+  when at(fin) && y >= 2.5 && s = "hi"
+  => goto(done)
+}
+
+rule done { when at(done) => goto(end) }

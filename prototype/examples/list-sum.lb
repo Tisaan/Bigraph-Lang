@@ -1,0 +1,20 @@
+// Sum a linked list, then drop it — the canonical §9.4 example.
+// The loop invariant `h:1` (grade linear) is what licenses drop(h):
+// no borrow may be alive across the loop, and the invariant says so.
+
+rule start { when at(start) => acc = 0; alloc(h, next, val); goto(loop) }
+
+rule loop [ inv: h:own, acc:const, h:1 ] {
+  when at(loop) && h.next != null
+  => acc += h.next.val; goto(loop)
+}
+
+rule exit [ inv: h:own, acc:const, h:1 ] {
+  when at(loop) && h.next = null => goto(free)
+}
+
+rule free [ inv: h:own, h:1 ] {
+  when at(free) => drop(h); goto(done)
+}
+
+rule done { when at(done) => goto(end) }

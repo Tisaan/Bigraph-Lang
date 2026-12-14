@@ -1,0 +1,10 @@
+// NEGATIVE example: double free.
+// Static check rejects the second drop (grade 0 / null).
+// Runtime: the drop rule simply does not match the second time.
+
+rule start {
+  when at(start)
+  => alloc(h, next); drop(h); drop(h); goto(done)
+}
+
+rule done { when at(done) => goto(end) }
