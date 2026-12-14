@@ -77,6 +77,8 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
         }
     }
 
+    check_used_labels(program, &mut errors);
+
     // Validate type declarations: `extends` must reference a declared type and
     // the extends graph must be acyclic (subtyping walks the chain).
     for td in &program.types {
@@ -286,6 +288,84 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
         Ok(())
     } else {
         Err(errors)
+    }
+}
+
+/// Every declared state (label guarded by some rule) must actually be used:
+/// reachable from the entry via a `goto`, named as a `fn` entry, referenced
+/// as a `@label` constant, or be the entry/halt label itself. Unreachable
+/// labels are dead code — almost always a typo in a goto target.
+fn check_used_labels(program: &Program, errors: &mut Vec<String>) {
+    let mut used: HashSet<String> = HashSet::new();
+    used.insert(entry_label(program));
+    used.insert("end".to_string());
+    used.insert("done".to_string());
+    for f in &program.fns {
+        used.insert(f.entry.clone());
+    }
+    for r in &program.rules {
+        for t in goto_targets(&r.effect) {
+            used.insert(t);
+        }
+        collect_label_refs(&r.guard, &mut used);
+        for op in &r.effect {
+            collect_label_refs_op(op, &mut used);
+        }
+    }
+    // Indirect control flow (`goto *x` / `call *x`): the target is a runtime
+    // value, so ANY declared label may be reached — conservatively mark all
+    // of them used and skip the dead-state report.
+    let has_indirect = program.rules.iter().any(|r| {
+        r.effect
+            .iter()
+            .any(|o| matches!(o, Op::GotoVar(_) | Op::CallVar(_)))
+    });
+    if has_indirect {
+        for r in &program.rules {
+            if let Some(l) = guard_label(&r.guard) {
+                used.insert(l);
+            }
+        }
+    }
+    // a "state" is the at() label of a rule's guard, not the rule's name —
+    // several rules may guard the same label (guard disjunction)
+    let mut declared: Vec<String> = program
+        .rules
+        .iter()
+        .filter_map(|r| guard_label(&r.guard))
+        .collect();
+    declared.sort();
+    declared.dedup();
+    for n in declared {
+        if !used.contains(&n) {
+            errors.push(format!(
+                "state '{n}' (guarded by at({n})) is never targeted — no goto, fn entry, or @label references it; dead rule (typo in a goto target?)"
+            ));
+        }
+    }
+}
+
+/// Collect `@label` constants appearing in a guard (e.g. `x = @l` comparisons).
+fn collect_label_refs(g: &Guard, used: &mut HashSet<String>) {
+    match g {
+        Guard::At(_) => {}
+        Guard::And(a, b) => {
+            collect_label_refs(a, used);
+            collect_label_refs(b, used);
+        }
+        Guard::Cmp(_, _, _) | Guard::IsNull(_) | Guard::NotNull(_) => {}
+        Guard::Eq(_, Value::Label(l)) | Guard::Ne(_, Value::Label(l)) => {
+            used.insert(l.clone());
+        }
+        Guard::Eq(_, _) | Guard::Ne(_, _) => {}
+        Guard::Not(inner) => collect_label_refs(inner, used),
+    }
+}
+
+/// Collect `@label` constants appearing in an op (`x = @l`).
+fn collect_label_refs_op(op: &Op, used: &mut HashSet<String>) {
+    if let Op::Set(_, Value::Label(l)) = op {
+        used.insert(l.clone());
     }
 }
 

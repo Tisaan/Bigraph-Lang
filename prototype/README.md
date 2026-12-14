@@ -149,6 +149,7 @@ explicit `inv:` overrides the inference.
 | `examples/subtype.lb` | **subtyping**: `type D = B { … }`, `D <: B` transitive, `@B` field accepts a `D`, inherited fields readable/writable |
 | `examples/bad-subtype.lb` | **rejected statically**: `@B` field assigned an unrelated type `S` |
 | `examples/bad-subtype-cycle.lb` | **rejected statically**: cyclic `extends` chain |
+| `examples/bad-dead-state.lb` | **rejected statically**: a state (`at(orphan)`) never targeted by any goto/fn/`@label` — dead rule (typo check) |
 
 ## Architecture
 

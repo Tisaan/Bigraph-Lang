@@ -1,0 +1,11 @@
+// NEGATIVE (compile-time): the rule guarding at(orphan) is never targeted —
+// no goto, fn entry, or @label references 'orphan'. Dead rule, likely a typo
+// (maybe meant goto(orphan) somewhere).
+
+rule init {
+  when at(init) => n = 0; goto(end)
+}
+
+rule orphan {
+  when at(orphan) => n = 1; goto(end)
+}
