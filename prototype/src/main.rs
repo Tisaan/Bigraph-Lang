@@ -3,6 +3,7 @@ mod checker;
 mod heap;
 mod parser;
 mod runner;
+mod sugar;
 
 use std::process::ExitCode;
 
@@ -70,13 +71,19 @@ fn main() -> ExitCode {
     // CLI mode: lambda_bigraph run <file> — parse, check, run one program.
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 3 && args[1] == "run" {
-        let src = std::fs::read_to_string(&args[2]).expect("cannot read file");
-        return run_file(&src);
+        let src = match std::fs::read_to_string(&args[2]) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("cannot read {}: {e}", args[2]);
+                return ExitCode::FAILURE;
+            }
+        };
+        return run_named(&src, &args[2]);
     }
     let mut failed = 0;
     for (name, src) in SUITE {
         println!("=== {name} ===");
-        let program = match parser::parse(src) {
+        let parsed = match parser::parse(src) {
             Ok(p) => p,
             Err(e) => {
                 println!("  PARSE ERROR: {e}");
@@ -84,7 +91,17 @@ fn main() -> ExitCode {
                 continue;
             }
         };
+        let _ = name;
+        let program = sugar::desugar(&parsed);
+        if std::env::var("LB_DUMP").is_ok() {
+            for r in &program.rules {
+                eprintln!("rule {} inv={:?} guard={:?} effect={:?}", r.name, r.inv, r.guard, r.effect);
+            }
+        }
         let check = checker::check(&program);
+        if std::env::var("LB_DUMP").is_ok() {
+            eprintln!("check: {:?}", check.as_ref().map(|_| ()).map_err(|e| e.len()));
+        }
         let should_pass = !name.contains("must fail");
         match (&check, should_pass) {
             (Ok(()), true) => println!("  static: OK"),
@@ -139,31 +156,49 @@ fn main() -> ExitCode {
 }
 
 fn run_file(src: &str) -> ExitCode {
-    let program = match parser::parse(src) {
+    run_named(src, "<input>")
+}
+
+fn run_named(src: &str, name: &str) -> ExitCode {
+    let parsed = match parser::parse(src) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("parse error: {e}");
+            eprintln!("{name}: parse error: {e}");
             return ExitCode::FAILURE;
         }
     };
+    let program = sugar::desugar(&parsed);
+    if std::env::var("LB_DUMP").is_ok() {
+        for r in &program.rules {
+            eprintln!("rule {} inv={:?} guard={:?} effect={:?}", r.name, r.inv, r.guard, r.effect);
+        }
+    }
     match checker::check(&program) {
         Ok(()) => println!("static check: OK"),
         Err(errs) => {
-            eprintln!("static check FAILED:");
+            eprintln!("{name}: static check FAILED ({} error(s)):", errs.len());
             for e in errs {
                 eprintln!("  - {e}");
             }
             return ExitCode::FAILURE;
         }
     }
-    let mut r = runner::Runner::new("start");
+    let entry = if program.rules.iter().any(|r| r.name == "start") {
+        "start"
+    } else {
+        &program.rules.first().map(|r| r.name.clone()).unwrap_or_else(|| "end".into())
+    };
+    let mut r = runner::Runner::new(&entry);
     match r.run(&program, 100_000) {
         Ok(msg) => {
             println!("dynamic: {msg}");
+            if let Some(acc) = r.heap.get_value(*r.vars.get(&(0, "acc".to_string())).unwrap_or(&0)) {
+                println!("acc = {acc:?}");
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("runtime error: {e}");
+            eprintln!("{name}: runtime error: {e}");
             ExitCode::FAILURE
         }
     }

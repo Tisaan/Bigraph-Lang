@@ -1,0 +1,8 @@
+// NEGATIVE: writing a string into an int field must be rejected statically.
+
+type P = { x: int }
+
+rule start {
+  when at(start)
+  => alloc(p, P); p.x = "nope"; goto(end)
+}

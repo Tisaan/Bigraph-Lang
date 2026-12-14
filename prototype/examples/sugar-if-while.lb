@@ -1,0 +1,12 @@
+// Surface sugar: if/else and while, implicit start/end, no inv: annotations.
+// The while's invariant is inferred (h own grade 1, acc/n const).
+
+rule main {
+  when at(main)
+  => acc = 0; alloc(h, next, val); n = 3;
+     while (n > 0) {
+       acc += 1; n += -1;
+     };
+     if (acc = 3) { flag = 'yes } else { flag = 'no };
+     goto(end)
+}

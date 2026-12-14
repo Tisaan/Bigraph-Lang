@@ -4,12 +4,123 @@
 pub struct Program {
     pub rules: Vec<Rule>,
     pub fns: Vec<FnDecl>,
+    pub types: Vec<TypeDecl>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnDecl {
     pub name: String,
     pub entry: String, // entry label
+}
+
+/// A custom type: a named object shape with typed fields (§9.1 extension).
+/// `alloc(x, T)` allocates an object of this type; field writes/reads are
+/// checked against the declared sorts, statically and at runtime.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeDecl {
+    pub name: String,
+    pub fields: Vec<(String, FieldSort)>,
+}
+
+/// Declared sort of an object field.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FieldSort {
+    Int,
+    Float,
+    Str,
+    Bool,
+    Sym,
+    /// Pointer to another custom type (`@T`): the field's link joins the
+    /// target object's link, so `h.next = t` makes a real edge and
+    /// `h.next = null` / `h.next != null` guards work on it.
+    Ptr(String),
+}
+
+impl FieldSort {
+    pub fn name(&self) -> String {
+        match self {
+            FieldSort::Int => "int".into(),
+            FieldSort::Float => "float".into(),
+            FieldSort::Str => "string".into(),
+            FieldSort::Bool => "bool".into(),
+            FieldSort::Sym => "sym".into(),
+            FieldSort::Ptr(t) => format!("@{t}"),
+        }
+    }
+
+    /// Does a literal value have this sort? (`int` widens into `float`.)
+    pub fn matches_value(&self, v: &Value) -> bool {
+        self.matches_sort(Sort::of_value(v))
+    }
+
+    /// Does a *statically known* sort fit this field? Conservative: `Num`
+    /// (result of `+=`, could be int or float) fits `float` but not `int`;
+    /// `Top` (unknown) fits nothing — typed fields demand a provable sort.
+    pub fn matches_sort(&self, s: Sort) -> bool {
+        match (self, s) {
+            (FieldSort::Int, Sort::Int) => true,
+            (FieldSort::Float, Sort::Int | Sort::Float | Sort::Num) => true,
+            (FieldSort::Str, Sort::Str) => true,
+            (FieldSort::Bool, Sort::Bool) => true,
+            (FieldSort::Sym, Sort::Sym) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Static sort of a value-carrying variable, tracked by the checker so that
+/// writes to typed fields are checked **at compile time**. Join of two
+/// different sorts is `Top` (unknown) — and `Top` does not match any field
+/// sort, so unprovable writes to typed fields are rejected statically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sort {
+    Int,
+    Float,
+    Str,
+    Bool,
+    Sym,
+    Label,
+    Fn,
+    /// numeric result of `+=` — int or float, not further distinguished
+    Num,
+    /// unknown (join of different sorts, or never assigned a known value) 
+    Top,
+}
+
+impl Sort {
+    pub fn of_value(v: &Value) -> Sort {
+        match v {
+            Value::Int(_) => Sort::Int,
+            Value::Float(_) => Sort::Float,
+            Value::Str(_) => Sort::Str,
+            Value::Bool(_) => Sort::Bool,
+            Value::Sym(_) => Sort::Sym,
+            Value::Label(_) => Sort::Label,
+            Value::Fn(_) => Sort::Fn,
+        }
+    }
+
+    pub fn join(a: Sort, b: Sort) -> Sort {
+        if a == b {
+            a
+        } else {
+            Sort::Top
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Sort::Int => "int",
+            Sort::Float => "float",
+            Sort::Str => "string",
+            Sort::Bool => "bool",
+            Sort::Sym => "sym",
+            Sort::Label => "@label",
+            Sort::Fn => "fn",
+            Sort::Num => "numeric (int|float)",
+            Sort::Top => "unknown (⊤)",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -31,6 +142,8 @@ pub enum Value {
     Sym(String),
     /// First-class label: a jump target as a value (@name).
     Label(String),
+    /// First-class function: a fn name as a value (`fn name`), called with `call *x`.
+    Fn(String),
 }
 
 impl Value {
@@ -41,6 +154,19 @@ impl Value {
             _ => None,
         }
     }
+
+    /// Sort name for diagnostics.
+    pub fn sort_name(&self) -> String {
+        match self {
+            Value::Int(_) => "int".into(),
+            Value::Float(_) => "float".into(),
+            Value::Str(_) => "string".into(),
+            Value::Bool(_) => "bool".into(),
+            Value::Sym(_) => "sym".into(),
+            Value::Label(_) => "@label".into(),
+            Value::Fn(_) => "fn".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -48,6 +174,7 @@ pub enum Guard {
     /// at(label) — program counter is at this label.
     At(String),
     And(Box<Guard>, Box<Guard>),
+    Not(Box<Guard>),
     /// structural guards on variables
     IsNull(String),
     NotNull(String),
@@ -84,6 +211,7 @@ pub enum VarKind {
     Ref,
     Const,
     Label,
+    Fn, // holds a first-class function (Value::Fn)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,14 +225,23 @@ pub enum Op {
     Goto(String),       // goto label (literal)
     GotoVar(String),    // goto *x — jump to label held in var x
     Call(String),       // call fn — push frame + return address, jump to entry
+    CallVar(String),    // call *x — call the fn held in var x (first-class fn)
     Ret,                // ret — pop frame, resume at return address
-    Alloc2(String, Vec<String>),   // alloc(x, f1, f2, …)
+    Alloc2(String, Vec<String>),   // alloc(x, f1, f2, …) — anonymous shape
+    AllocTyped(String, String),    // alloc(x, T) — object of custom type T
     Borrow(String, String),        // y := &x
     Read(String, String, String),  // y := x.field
-    Write(String, String, String),// x.field := y
+    Write(String, String, String),// x.field := y (data field, or pointer field if the type says @T)
+    WriteLit(String, String, Value), // x.field := <literal> (sugar)
+    WriteNull(String, String),      // x.field := null (pointer field)
     Move(String, String),          // y := move x
+    MoveField(String, String, String), // y := move x.f.g — move out of a pointer field path
     Drop(String),
     Set(String, Value),
     Add(String, Value), // numeric only, checked
     AddFieldConst(String, String, String), // acc += h.next.val (v1 sugar)
+    /// Sugar: desugars to dispatch rules (see sugar.rs).
+    If { cond: Box<Guard>, then: Vec<Op>, els: Vec<Op> },
+    /// Sugar: `while [inv: ...] (cond) { body }` → self-referential rule.
+    While { cond: Box<Guard>, body: Vec<Op>, inv: Option<Vec<InvConstraint>> },
 }

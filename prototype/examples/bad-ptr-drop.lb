@@ -1,0 +1,14 @@
+// NEGATIVE: dropping an object that is still pointed to by a pointer field.
+// The exact-link rule (§2) requires the link to be EXACTLY {own(x), selfOf} —
+// here h.next = t leaves a Field port on t's link, so drop(t) is refused
+// both statically (link not exactly {own,selfOf}) and at runtime.
+
+type List = { next: @List, val: int }
+
+rule start {
+  when at(start)
+  => alloc(h, List); h.val = 1;
+     alloc(t, List); t.val = 2; h.next = t;
+     drop(t);            // must be rejected: Field(h,next) still on t's link
+     goto(end)
+}

@@ -1,0 +1,31 @@
+// Custom types + pointer fields: a typed linked list, summed then freed.
+//
+//   type List = { next: @List, val: int }
+//
+// alloc(h, List) creates a List object; `h.next = t` joins the field port
+// into t's own link — a real edge in the link graph — so `h.next != null`
+// guards work and `h = move h.next` walks the list by moving ownership along
+// the edge: each iteration adds the *current* node's val then moves to the
+// next, so acc ends at 3+2+1 = 6 via the tail rule; the tail node is dropped,
+// licensed by grade 1 + alive.
+
+type List = { next: @List, val: int }
+
+rule init {
+  when at(init)
+  => acc = 0;
+     alloc(h, List); h.val = 3;
+     alloc(t, List); t.val = 2; h.next = t;
+     alloc(u, List); u.val = 1; t.next = u; u.next = null;
+     goto(sum)
+}
+
+rule sum {
+  when at(sum) && h.next != null
+  => acc += h.val; h = move h.next; goto(sum)
+}
+
+rule tail {
+  when at(sum) && h.next = null
+  => acc += h.val; drop(h); goto(end)
+}

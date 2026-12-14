@@ -16,16 +16,61 @@ enum Tok {
     Eof,
 }
 
-fn lex(src: &str) -> Vec<Tok> {
+/// Human-readable token description for error messages.
+fn tok_desc(t: &Tok) -> String {
+    match t {
+        Tok::Ident(s) => format!("identifier '{s}'"),
+        Tok::Int(i) => format!("integer {i}"),
+        Tok::Float(f) => format!("float {f}"),
+        Tok::Str(s) => format!("string \"{s}\""),
+        Tok::Bool(b) => format!("{b}"),
+        Tok::Sym(s) => format!("symbol '{s}"),
+        Tok::Label(l) => format!("label @{l}"),
+        Tok::Kw(k) => format!("keyword '{k}'"),
+        Tok::Punct('>') => "'=>'".to_string(),
+        Tok::Punct('N') => "'!='".to_string(),
+        Tok::Punct('L') => "'<='".to_string(),
+        Tok::Punct('G') => "'>='".to_string(),
+        Tok::Punct('A') => "'+='".to_string(),
+        Tok::Punct(c) => format!("'{c}'"),
+        Tok::Eof => "end of input".to_string(),
+    }
+}
+
+/// 1-based (line, col) of byte offset `off` in `src`.
+fn line_col(src: &str, off: usize) -> (usize, usize) {
+    let mut line = 1;
+    let mut col = 1;
+    for (i, c) in src.char_indices() {
+        if i >= off {
+            break;
+        }
+        if c == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
+/// Lex into tokens + byte offsets. Errors carry `line L, col C:` already.
+fn lex(src: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
     let mut toks = Vec::new();
-    let mut chars = src.chars().peekable();
-    while let Some(&c) = chars.peek() {
+    let mut offs = Vec::new();
+    let mut chars = src.char_indices().peekable();
+    while let Some(&(off, c)) = chars.peek() {
+        let loc = {
+            let (l, co) = line_col(src, off);
+            format!("line {l}, col {co}")
+        };
         match c {
             c if c.is_whitespace() => {
                 chars.next();
             }
-            '/' if chars.clone().nth(1) == Some('/') => {
-                while let Some(&c) = chars.peek() {
+            '/' if chars.clone().nth(1).map(|(_, c2)| c2) == Some('/') => {
+                while let Some(&(_, c)) = chars.peek() {
                     if c == '\n' {
                         break;
                     }
@@ -34,7 +79,7 @@ fn lex(src: &str) -> Vec<Tok> {
             }
             c if c.is_alphabetic() || c == '_' => {
                 let mut s = String::new();
-                while let Some(&c) = chars.peek() {
+                while let Some(&(_, c)) = chars.peek() {
                     if c.is_alphanumeric() || c == '_' {
                         s.push(c);
                         chars.next();
@@ -60,44 +105,59 @@ fn lex(src: &str) -> Vec<Tok> {
                     "fn" => Some("fn"),
                     "call" => Some("call"),
                     "ret" => Some("ret"),
+                    "if" => Some("if"),
+                    "else" => Some("else"),
+                    "while" => Some("while"),
+                    "type" => Some("type"),
                     _ => None,
                 };
                 match s.as_str() {
-                    "true" => toks.push(Tok::Bool(true)),
-                    "false" => toks.push(Tok::Bool(false)),
-                    _ => toks.push(match kw {
-                        Some(k) => Tok::Kw(k),
-                        None => Tok::Ident(s),
-                    }),
+                    "true" => {
+                        toks.push(Tok::Bool(true));
+                        offs.push(off);
+                    }
+                    "false" => {
+                        toks.push(Tok::Bool(false));
+                        offs.push(off);
+                    }
+                    _ => {
+                        toks.push(match kw {
+                            Some(k) => Tok::Kw(k),
+                            None => Tok::Ident(s),
+                        });
+                        offs.push(off);
+                    }
                 }
             }
             '"' => {
                 chars.next();
                 let mut s = String::new();
-                while let Some(&c) = chars.peek() {
-                    if c == '"' {
-                        chars.next();
-                        break;
-                    }
-                    if c == '\\' {
-                        chars.next();
-                        match chars.next() {
-                            Some('n') => s.push('\n'),
-                            Some('t') => s.push('\t'),
-                            Some(other) => s.push(other),
-                            None => break,
+                loop {
+                    match chars.next() {
+                        Some((_, '"')) => break,
+                        Some((_, '\\')) => match chars.next() {
+                            Some((_, 'n')) => s.push('\n'),
+                            Some((_, 't')) => s.push('\t'),
+                            Some((_, other)) => s.push(other),
+                            None => {
+                                return Err(format!(
+                                    "{loc}: unterminated string literal (escape at end of input)"
+                                ))
+                            }
+                        },
+                        Some((_, c)) => s.push(c),
+                        None => {
+                            return Err(format!("{loc}: unterminated string literal"));
                         }
-                    } else {
-                        s.push(c);
-                        chars.next();
                     }
                 }
                 toks.push(Tok::Str(s));
+                offs.push(off);
             }
             '\'' => {
                 chars.next();
                 let mut s = String::new();
-                while let Some(&c) = chars.peek() {
+                while let Some(&(_, c)) = chars.peek() {
                     if c.is_alphanumeric() || c == '_' || c == '-' {
                         s.push(c);
                         chars.next();
@@ -105,15 +165,26 @@ fn lex(src: &str) -> Vec<Tok> {
                         break;
                     }
                 }
+                if s.is_empty() {
+                    return Err(format!("{loc}: empty symbol literal (expected 'name)"));
+                }
                 toks.push(Tok::Sym(s));
+                offs.push(off);
             }
-            c if c.is_ascii_digit() || (c == '-' && chars.clone().nth(1).map(|c| c.is_ascii_digit()).unwrap_or(false)) => {
+            c if c.is_ascii_digit()
+                || (c == '-'
+                    && chars
+                        .clone()
+                        .nth(1)
+                        .map(|(_, c2)| c2.is_ascii_digit())
+                        .unwrap_or(false)) =>
+            {
                 let mut s = String::new();
                 if c == '-' {
                     s.push('-');
                     chars.next();
                 }
-                while let Some(&c) = chars.peek() {
+                while let Some(&(_, c)) = chars.peek() {
                     if c.is_ascii_digit() {
                         s.push(c);
                         chars.next();
@@ -121,10 +192,16 @@ fn lex(src: &str) -> Vec<Tok> {
                         break;
                     }
                 }
-                if matches!(chars.peek(), Some('.')) && chars.clone().nth(1).map(|c| c.is_ascii_digit()).unwrap_or(false) {
+                let is_float = matches!(chars.peek(), Some(&(_, '.')))
+                    && chars
+                        .clone()
+                        .nth(1)
+                        .map(|(_, c2)| c2.is_ascii_digit())
+                        .unwrap_or(false);
+                if is_float {
                     s.push('.');
                     chars.next();
-                    while let Some(&c) = chars.peek() {
+                    while let Some(&(_, c)) = chars.peek() {
                         if c.is_ascii_digit() {
                             s.push(c);
                             chars.next();
@@ -132,40 +209,57 @@ fn lex(src: &str) -> Vec<Tok> {
                             break;
                         }
                     }
-                    toks.push(Tok::Float(s.parse().unwrap()));
-                } else {
-                    toks.push(Tok::Int(s.parse().unwrap()));
+                }
+                match s.parse::<i64>() {
+                    Ok(i) if !is_float => {
+                        toks.push(Tok::Int(i));
+                        offs.push(off);
+                    }
+                    _ => match s.parse::<f64>() {
+                        Ok(f) => {
+                            toks.push(Tok::Float(f));
+                            offs.push(off);
+                        }
+                        Err(_) => {
+                            return Err(format!("{loc}: bad number literal '{s}'"));
+                        }
+                    },
                 }
             }
-            '=' if chars.clone().nth(1) == Some('>') => {
+            '=' if chars.clone().nth(1).map(|(_, c2)| c2) == Some('>') => {
                 chars.next();
                 chars.next();
                 toks.push(Tok::Punct('>')); // => rendered as '>'
+                offs.push(off);
             }
-            '!' if chars.clone().nth(1) == Some('=') => {
+            '!' if chars.clone().nth(1).map(|(_, c2)| c2) == Some('=') => {
                 chars.next();
                 chars.next();
                 toks.push(Tok::Punct('N')); // != rendered as 'N'
+                offs.push(off);
             }
-            '<' if chars.clone().nth(1) == Some('=') => {
+            '<' if chars.clone().nth(1).map(|(_, c2)| c2) == Some('=') => {
                 chars.next();
                 chars.next();
                 toks.push(Tok::Punct('L')); // <=
+                offs.push(off);
             }
-            '>' if chars.clone().nth(1) == Some('=') => {
+            '>' if chars.clone().nth(1).map(|(_, c2)| c2) == Some('=') => {
                 chars.next();
                 chars.next();
                 toks.push(Tok::Punct('G')); // >=
+                offs.push(off);
             }
-            '&' if chars.clone().nth(1) == Some('&') => {
+            '&' if chars.clone().nth(1).map(|(_, c2)| c2) == Some('&') => {
                 chars.next();
                 chars.next();
                 toks.push(Tok::Punct('&'));
+                offs.push(off);
             }
             '@' => {
                 chars.next();
                 let mut s = String::new();
-                while let Some(&c) = chars.peek() {
+                while let Some(&(_, c)) = chars.peek() {
                     if c.is_alphanumeric() || c == '_' {
                         s.push(c);
                         chars.next();
@@ -173,34 +267,68 @@ fn lex(src: &str) -> Vec<Tok> {
                         break;
                     }
                 }
+                if s.is_empty() {
+                    return Err(format!("{loc}: '@' must be followed by a label name"));
+                }
                 toks.push(Tok::Label(s));
+                offs.push(off);
             }
             c if "(){}[]:;.,=<>!+*-".contains(c) => {
                 chars.next();
-                if c == '+' && chars.peek() == Some(&'=') {
+                if c == '+' && chars.peek().map(|(_, c2)| *c2) == Some('=') {
                     chars.next();
                     toks.push(Tok::Punct('A')); // +=
                 } else {
                     toks.push(Tok::Punct(c));
                 }
+                offs.push(off);
             }
-            c => panic!("unexpected char {c:?}"),
+            c => {
+                return Err(format!("{loc}: unexpected character {c:?}"));
+            }
         }
     }
     toks.push(Tok::Eof);
-    toks
+    offs.push(src.len());
+    Ok((toks, offs))
 }
 
 pub struct Parser {
+    src: String,
     toks: Vec<Tok>,
+    offs: Vec<usize>,
     pos: usize,
 }
 
 type PResult<T> = Result<T, String>;
 
 impl Parser {
-    pub fn new(src: &str) -> Self {
-        Parser { toks: lex(src), pos: 0 }
+    pub fn new(src: &str) -> PResult<Self> {
+        let (toks, offs) = lex(src)?;
+        Ok(Parser {
+            src: src.to_string(),
+            toks,
+            offs,
+            pos: 0,
+        })
+    }
+
+    /// `line L, col C` of the token at `pos`.
+    fn loc(&self) -> String {
+        let off = self.offs.get(self.pos).copied().unwrap_or(self.src.len());
+        let (l, c) = line_col(&self.src, off);
+        format!("line {l}, col {c}")
+    }
+
+    /// Build an error at the current token position: `line L, col C: msg`.
+    fn err(&self, msg: impl Into<String>) -> String {
+        format!("{}: {}", self.loc(), msg.into())
+    }
+
+    /// Build an error at an already-captured location (use before consuming
+    /// the offending token, since `next()` advances `pos`).
+    fn err_at(&self, loc: &str, msg: impl Into<String>) -> String {
+        format!("{loc}: {}", msg.into())
     }
 
     fn peek(&self) -> &Tok {
@@ -214,33 +342,53 @@ impl Parser {
         t
     }
     fn eat_punct(&mut self, c: char) -> PResult<()> {
+        let loc = self.loc();
+        let want: String = match c {
+            '>' => "'=>'".to_string(),
+            'N' => "'!='".to_string(),
+            'L' => "'<='".to_string(),
+            'G' => "'>='".to_string(),
+            'A' => "'+='".to_string(),
+            other => format!("'{other}'"),
+        };
         match self.next() {
             Tok::Punct(p) if p == c => Ok(()),
-            t => Err(format!("expected '{c}', got {t:?}")),
+            t => Err(self.err_at(&loc, format!("expected {want}, got {}", tok_desc(&t)))),
         }
     }
     fn eat_kw(&mut self, k: &'static str) -> PResult<()> {
+        let loc = self.loc();
         match self.next() {
             Tok::Kw(p) if p == k => Ok(()),
-            t => Err(format!("expected {k}, got {t:?}")),
+            t => Err(self.err_at(
+                &loc,
+                format!("expected keyword '{k}', got {}", tok_desc(&t)),
+            )),
         }
     }
     fn ident(&mut self) -> PResult<String> {
+        let loc = self.loc();
         match self.next() {
             Tok::Ident(s) => Ok(s),
-            t => Err(format!("expected ident, got {t:?}")),
+            t => Err(self.err_at(
+                &loc,
+                format!("expected identifier, got {}", tok_desc(&t)),
+            )),
         }
     }
+    #[allow(dead_code)]
     fn int(&mut self) -> PResult<i64> {
+        let loc = self.loc();
         match self.next() {
             Tok::Int(i) => Ok(i),
-            t => Err(format!("expected int, got {t:?}")),
+            t => Err(self.err_at(&loc, format!("expected integer, got {}", tok_desc(&t)))),
         }
     }
 
     pub fn parse_program(&mut self) -> PResult<Program> {
         let mut rules = Vec::new();
         let mut fns = Vec::new();
+        let mut types = Vec::new();
         while !matches!(self.peek(), Tok::Eof) {
             if matches!(self.peek(), Tok::Kw("fn")) {
                 self.next();
@@ -248,11 +396,56 @@ impl Parser {
                 self.eat_punct('=')?;
                 let entry = self.ident()?;
                 fns.push(crate::ast::FnDecl { name, entry });
+            } else if matches!(self.peek(), Tok::Kw("type")) {
+                types.push(self.parse_type_decl()?);
             } else {
                 rules.push(self.parse_rule()?);
             }
         }
-        Ok(Program { rules, fns })
+        Ok(Program { rules, fns, types })
+    }
+
+    /// `type Name = { field: sort, … }` — sort is int|float|string|bool|sym|@Type
+    fn parse_type_decl(&mut self) -> PResult<TypeDecl> {
+        self.eat_kw("type")?;
+        let name = self.ident()?;
+        self.eat_punct('=')?;
+        self.eat_punct('{')?;
+        let mut fields = Vec::new();
+        loop {
+            if matches!(self.peek(), Tok::Punct('}')) {
+                break;
+            }
+            let fname = self.ident()?;
+            self.eat_punct(':')?;
+            let sort = if matches!(self.peek(), Tok::Label(_)) {
+                match self.next() {
+                    Tok::Label(t) => FieldSort::Ptr(t),
+                    _ => unreachable!(),
+                }
+            } else {
+                match self.ident()?.as_str() {
+                    "int" => FieldSort::Int,
+                    "float" => FieldSort::Float,
+                    "string" | "str" => FieldSort::Str,
+                    "bool" => FieldSort::Bool,
+                    "sym" => FieldSort::Sym,
+                    other => {
+                        return Err(self.err(format!(
+                            "unknown field sort '{other}' in type {name} — expected int, float, string, bool, sym or @TypeName"
+                        )))
+                    }
+                }
+            };
+            fields.push((fname, sort));
+            if matches!(self.peek(), Tok::Punct(',')) {
+                self.next();
+            } else {
+                break;
+            }
+        }
+        self.eat_punct('}')?;
+        Ok(TypeDecl { name, fields })
     }
 
     fn parse_rule(&mut self) -> PResult<Rule> {
@@ -282,6 +475,7 @@ impl Parser {
         loop {
             let v = self.ident()?;
             self.eat_punct(':')?;
+            let loc = self.loc();
             match self.next() {
                 Tok::Kw("own") => out.push(InvConstraint::Kind(v, VarKind::Own)),
                 Tok::Kw("ref") => out.push(InvConstraint::Kind(v, VarKind::Ref)),
@@ -293,7 +487,15 @@ impl Parser {
                 Tok::Ident(s) if s == "w" || s == "omega" => {
                     out.push(InvConstraint::Grade(v, Grade::Shared))
                 }
-                t => return Err(format!("bad inv constraint near {t:?}")),
+                t => {
+                    return Err(self.err_at(
+                        &loc,
+                        format!(
+                            "bad inv constraint for '{v}': expected own | ref | const | label | null | notnull | 1 | w, got {}",
+                            tok_desc(&t)
+                        ),
+                    ))
+                }
             }
             if matches!(self.peek(), Tok::Punct(',')) {
                 self.next();
@@ -337,6 +539,7 @@ impl Parser {
             let path = self.parse_path()?;
             let head = path[0].clone();
             if path.len() == 1 {
+                let loc = self.loc();
                 match self.next() {
                     Tok::Kw("null") => g = Guard::And(Box::new(g), Box::new(Guard::IsNull(head))),
                     Tok::Kw("notnull") => {
@@ -348,10 +551,9 @@ impl Parser {
                                 self.next();
                                 g = Guard::And(Box::new(g), Box::new(Guard::IsNull(head)));
                             }
-                            t => {
+                            _ => {
                                 let v = self.parse_value()?;
                                 g = Guard::And(Box::new(g), Box::new(Guard::Eq(head, v)));
-                                let _ = t;
                             }
                         }
                     }
@@ -368,7 +570,12 @@ impl Parser {
                     Tok::Punct(op @ ('<' | '>' | 'L' | 'G')) => {
                         let rhs = self.parse_value()?;
                         if rhs.as_num().is_none() {
-                            return Err("comparison rhs must be numeric".into());
+                            return Err(self.err_at(
+                                &loc,
+                                format!(
+                                    "comparison rhs must be a number, got {rhs:?} in guard on '{head}'"
+                                ),
+                            ));
                         }
                         let cmp = match op {
                             '<' => CmpOp::Lt,
@@ -379,21 +586,38 @@ impl Parser {
                         };
                         g = Guard::And(Box::new(g), Box::new(Guard::Cmp(head, cmp, rhs)));
                     }
-                    t => return Err(format!("bad guard atom {t:?}")),
+                    t => {
+                        return Err(self.err_at(
+                            &loc,
+                            format!(
+                                "bad guard on '{head}': expected =, !=, <, <=, >, >=, null or notnull, got {}",
+                                tok_desc(&t)
+                            ),
+                        ))
+                    }
                 }
             } else {
-                // path like h.next — null check on the last field
-                let last = path.last().unwrap().clone();
+                // path like h.next — null check on the full dotted path
+                let path_str = path.join(".");
+                let loc = self.loc();
                 match self.next() {
                     Tok::Punct('N') => {
                         self.eat_kw("null")?;
-                        g = Guard::And(Box::new(g), Box::new(Guard::NotNull(last)));
+                        g = Guard::And(Box::new(g), Box::new(Guard::NotNull(path_str.clone())));
                     }
                     Tok::Punct('=') => {
                         self.eat_kw("null")?;
-                        g = Guard::And(Box::new(g), Box::new(Guard::IsNull(last)));
+                        g = Guard::And(Box::new(g), Box::new(Guard::IsNull(path_str.clone())));
                     }
-                    t => return Err(format!("bad path guard {t:?}")),
+                    t => {
+                        return Err(self.err_at(
+                            &loc,
+                            format!(
+                                "bad guard on field path '{path_str}': expected '= null' or '!= null', got {}",
+                                tok_desc(&t)
+                            ),
+                        ))
+                    }
                 }
             }
         }
@@ -401,6 +625,7 @@ impl Parser {
     }
 
     fn parse_value(&mut self) -> PResult<Value> {
+        let loc = self.loc();
         match self.next() {
             Tok::Int(i) => Ok(Value::Int(i)),
             Tok::Float(f) => Ok(Value::Float(f)),
@@ -408,24 +633,188 @@ impl Parser {
             Tok::Bool(b) => Ok(Value::Bool(b)),
             Tok::Sym(s) => Ok(Value::Sym(s)),
             Tok::Label(l) => Ok(Value::Label(l)),
-            t => Err(format!("expected value literal, got {t:?}")),
+            // `fn name` as a value literal → first-class function
+            Tok::Kw("fn") => {
+                let n = self.ident()?;
+                Ok(Value::Fn(n))
+            }
+            t => Err(self.err_at(
+                &loc,
+                format!(
+                    "expected a value literal (int, float, string, bool, 'sym, @label or fn name), got {}",
+                    tok_desc(&t)
+                ),
+            )),
         }
     }
 
     fn parse_ops(&mut self) -> PResult<Vec<Op>> {
         let mut ops = Vec::new();
         loop {
+            // allow whitespace/newline-separated ops without ';'
+            match self.peek() {
+                Tok::Punct('}') | Tok::Eof => break,
+                Tok::Punct(';') => {
+                    self.next();
+                    continue;
+                }
+                _ => {}
+            }
             ops.push(self.parse_op()?);
             if matches!(self.peek(), Tok::Punct(';')) {
                 self.next();
-            } else {
-                break;
             }
         }
         Ok(ops)
     }
 
+    /// A guard condition without the leading at(...): atoms joined by &&.
+    fn parse_cond(&mut self) -> PResult<Guard> {
+        let mut g = self.parse_cond_atom()?;
+        while matches!(self.peek(), Tok::Punct('&')) {
+            self.next();
+            let a = self.parse_cond_atom()?;
+            g = Guard::And(Box::new(g), Box::new(a));
+        }
+        Ok(g)
+    }
+
+    fn parse_cond_atom(&mut self) -> PResult<Guard> {
+        // optional '!' negation
+        if matches!(self.peek(), Tok::Punct('!')) {
+            self.next();
+            return Ok(Guard::Not(Box::new(self.parse_cond_atom()?)));
+        }
+        self.eat_punct('(')?;
+        let path = self.parse_path()?;
+        let head = path[0].clone();
+        let loc = self.loc();
+        let atom = if path.len() == 1 {
+            match self.next() {
+                Tok::Kw("null") => Guard::IsNull(head),
+                Tok::Kw("notnull") => Guard::NotNull(head),
+                Tok::Punct('=') => match self.peek().clone() {
+                    Tok::Kw("null") => {
+                        self.next();
+                        Guard::IsNull(head)
+                    }
+                    _ => Guard::Eq(head, self.parse_value()?),
+                },
+                Tok::Punct('N') => match self.peek().clone() {
+                    Tok::Kw("null") => {
+                        self.next();
+                        Guard::NotNull(head)
+                    }
+                    _ => Guard::Ne(head, self.parse_value()?),
+                },
+                Tok::Punct(op @ ('<' | '>' | 'L' | 'G')) => {
+                    let v = self.parse_value()?;
+                    if v.as_num().is_none() {
+                        return Err(self.err_at(
+                            &loc,
+                            format!(
+                                "comparison rhs must be a number, got {v:?} in condition on '{head}'"
+                            ),
+                        ));
+                    }
+                    let cmp = match op {
+                        '<' => CmpOp::Lt,
+                        'L' => CmpOp::Le,
+                        '>' => CmpOp::Gt,
+                        'G' => CmpOp::Ge,
+                        _ => unreachable!(),
+                    };
+                    Guard::Cmp(head, cmp, v)
+                }
+                t => {
+                    return Err(self.err_at(
+                        &loc,
+                        format!(
+                            "bad condition atom on '{head}': expected =, !=, <, <=, >, >=, null or notnull, got {}",
+                            tok_desc(&t)
+                        ),
+                    ))
+                }
+            }
+        } else {
+            let path_str = path.join(".");
+            match self.next() {
+                Tok::Punct('N') => {
+                    self.eat_kw("null")?;
+                    Guard::NotNull(path_str)
+                }
+                Tok::Punct('=') => {
+                    self.eat_kw("null")?;
+                    Guard::IsNull(path_str)
+                }
+                t => {
+                    return Err(self.err_at(
+                        &loc,
+                        format!(
+                            "bad condition on field path '{path_str}': expected '= null' or '!= null', got {}",
+                            tok_desc(&t)
+                        ),
+                    ))
+                }
+            }
+        };
+        self.eat_punct(')')?;
+        Ok(atom)
+    }
+
+    fn parse_block_ops(&mut self) -> PResult<Vec<Op>> {
+        self.eat_punct('{')?;
+        let mut ops = Vec::new();
+        while !matches!(self.peek(), Tok::Punct('}')) {
+            ops.push(self.parse_op()?);
+            if matches!(self.peek(), Tok::Punct(';')) {
+                self.next();
+            }
+        }
+        self.eat_punct('}')?;
+        Ok(ops)
+    }
+
     fn parse_op(&mut self) -> PResult<Op> {
+        match self.peek().clone() {
+            Tok::Kw("if") => {
+                self.next();
+                let cond = self.parse_cond()?;
+                let then = self.parse_block_ops()?;
+                let els = if matches!(self.peek(), Tok::Kw("else")) {
+                    self.next();
+                    self.parse_block_ops()?
+                } else {
+                    Vec::new()
+                };
+                return Ok(Op::If {
+                    cond: Box::new(cond),
+                    then,
+                    els,
+                });
+            }
+            Tok::Kw("while") => {
+                self.next();
+                let inv = if matches!(self.peek(), Tok::Punct('[')) {
+                    self.next();
+                    self.eat_kw("inv")?;
+                    self.eat_punct(':')?;
+                    let c = self.parse_inv_list()?;
+                    self.eat_punct(']')?;
+                    Some(c)
+                } else {
+                    None
+                };
+                let cond = self.parse_cond()?;
+                let body = self.parse_block_ops()?;
+                return Ok(Op::While {
+                    cond: Box::new(cond),
+                    body,
+                    inv,
+                });
+            }
+            _ => {}
+        }
         match self.peek().clone() {
             Tok::Kw("goto") => {
                 self.next();
@@ -445,6 +834,11 @@ impl Parser {
             }
             Tok::Kw("call") => {
                 self.next();
+                // call *x — call the first-class fn held in var x
+                if matches!(self.peek(), Tok::Punct('*')) {
+                    self.next();
+                    return Ok(Op::CallVar(self.ident()?));
+                }
                 let f = if matches!(self.peek(), Tok::Punct('(')) {
                     self.next();
                     let f = self.ident()?;
@@ -463,13 +857,32 @@ impl Parser {
                 self.next();
                 self.eat_punct('(')?;
                 let v = self.ident()?;
-                let mut fields = Vec::new();
-                while matches!(self.peek(), Tok::Punct(',')) {
-                    self.next();
-                    fields.push(self.ident()?);
+                self.eat_punct(',')?;
+                let loc = self.loc();
+                match self.next() {
+                    // alloc(x, TypeName) — custom type: single ident followed by ')'
+                    Tok::Ident(t) if matches!(self.peek(), Tok::Punct(')')) => {
+                        self.eat_punct(')')?;
+                        Ok(Op::AllocTyped(v, t))
+                    }
+                    // alloc(x, f1, f2, …) — anonymous shape
+                    Tok::Ident(f0) => {
+                        let mut fields = vec![f0];
+                        while matches!(self.peek(), Tok::Punct(',')) {
+                            self.next();
+                            fields.push(self.ident()?);
+                        }
+                        self.eat_punct(')')?;
+                        Ok(Op::Alloc2(v, fields))
+                    }
+                    t => Err(self.err_at(
+                        &loc,
+                        format!(
+                            "bad alloc: expected a type name (alloc({v}, Type)) or field list (alloc({v}, f1, f2)), got {}",
+                            tok_desc(&t)
+                        ),
+                    )),
                 }
-                self.eat_punct(')')?;
-                Ok(Op::Alloc2(v, fields))
             }
             Tok::Kw("borrow") => {
                 self.next();
@@ -498,32 +911,75 @@ impl Parser {
             }
             Tok::Punct('*') => {
                 // goto *x handled only in goto; here: error
+                let loc = self.loc();
                 self.next();
-                Err("unexpected *".into())
+                Err(self.err_at(
+                    &loc,
+                    "unexpected '*': indirect goto must be written 'goto *x'".to_string(),
+                ))
             }
             Tok::Ident(dst) => {
                 self.next();
+                // field write: dst.field = value | dst.field = srcvar | dst.field = null
+                if matches!(self.peek(), Tok::Punct('.')) {
+                    let f = self.parse_path_tail()?;
+                    self.eat_punct('=')?;
+                    return match self.peek().clone() {
+                        Tok::Ident(src) => {
+                            self.next();
+                            Ok(Op::Write(dst, f, src))
+                        }
+                        Tok::Kw("null") => {
+                            self.next();
+                            Ok(Op::WriteNull(dst, f))
+                        }
+                        _ => {
+                            let v = self.parse_value()?;
+                            Ok(Op::WriteLit(dst, f, v))
+                        }
+                    };
+                }
                 match self.next() {
                     Tok::Punct('=') => {
-                        // dst = src.field  |  dst = move src  |  dst = int
+                        // dst = src.field  |  dst = move src[|.path]  |  dst = literal
+                        let loc = self.loc();
                         match self.peek().clone() {
                             Tok::Kw("move") => {
                                 self.next();
-                                Ok(Op::Move(dst, self.ident()?))
+                                let src = self.ident()?;
+                                // dst = move src  |  dst = move src.field.path
+                                if matches!(self.peek(), Tok::Punct('.')) {
+                                    let f = self.parse_path_tail()?;
+                                    Ok(Op::MoveField(dst, src, f))
+                                } else {
+                                    Ok(Op::Move(dst, src))
+                                }
                             }
-                            Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::Bool(_) | Tok::Sym(_) | Tok::Label(_) => {
+                            Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::Bool(_) | Tok::Sym(_) | Tok::Label(_) | Tok::Kw("fn") => {
                                 Ok(Op::Set(dst, self.parse_value()?))
                             }
                             Tok::Ident(src) => {
                                 self.next();
-                                let f = self.parse_path_tail()?;
-                                Ok(Op::Read(dst, src, f))
+                                // dst = src | dst = src.field.path
+                                if matches!(self.peek(), Tok::Punct('.')) {
+                                    let f = self.parse_path_tail()?;
+                                    Ok(Op::Read(dst, src, f))
+                                } else {
+                                    Ok(Op::Move(dst, src))
+                                }
                             }
-                            t => Err(format!("bad rhs {t:?}")),
+                            t => Err(self.err_at(
+                                &loc,
+                                format!(
+                                    "bad right-hand side for '{dst} =': expected a literal, 'move x', or 'x.field', got {}",
+                                    tok_desc(&t)
+                                ),
+                            )),
                         }
                     }
                     Tok::Punct('A') => {
-                        // dst += src.field  |  dst += int
+                        // dst += src.field  |  dst += number
+                        let loc = self.loc();
                         match self.peek().clone() {
                             Tok::Int(_) | Tok::Float(_) => {
                                 let v = self.parse_value()?;
@@ -534,17 +990,38 @@ impl Parser {
                                 let f = self.parse_path_tail()?;
                                 Ok(Op::AddFieldConst(dst, src, f))
                             }
-                            t => Err(format!("bad += rhs {t:?}")),
+                            t => Err(self.err_at(
+                                &loc,
+                                format!(
+                                    "bad right-hand side for '{dst} +=': expected a number or 'x.field', got {}",
+                                    tok_desc(&t)
+                                ),
+                            )),
                         }
                     }
-                    t => Err(format!("bad op after ident {t:?}")),
+                    t => Err(self.err_at(
+                        &self.loc(),
+                        format!(
+                            "bad op after '{dst}': expected '=', '+=', or '.field =', got {}",
+                            tok_desc(&t)
+                        ),
+                    )),
                 }
             }
-            t => Err(format!("bad op {t:?}")),
+            t => {
+                let loc = self.loc();
+                Err(self.err_at(
+                    &loc,
+                    format!(
+                        "expected an op (goto/call/ret/alloc/borrow/drop/move/if/while or assignment), got {}",
+                        tok_desc(&t)
+                    ),
+                ))
+            }
         }
     }
 }
 
 pub fn parse(src: &str) -> PResult<Program> {
-    Parser::new(src).parse_program()
+    Parser::new(src)?.parse_program()
 }

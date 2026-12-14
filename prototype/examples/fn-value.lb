@@ -1,0 +1,23 @@
+// First-class functions: cb = fn helper; call *cb.
+//
+// The callback is stored in a var, passed around like any value, and called
+// indirectly. n ends at 41+1 = 42 inside helper's frame; start then halts.
+
+fn helper = hstart
+fn other = ostart
+
+rule start {
+  when at(start)
+  => cb = fn helper; call *cb; goto(fin)
+}
+
+rule hstart {
+  when at(hstart)
+  => n = 41; n += 1; ret
+}
+
+rule ostart {
+  when at(ostart) => n = 0; ret
+}
+
+rule fin { when at(fin) => goto(end) }

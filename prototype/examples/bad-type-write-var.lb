@@ -1,0 +1,10 @@
+// NEGATIVE (compile-time): the source var's static sort is known (string),
+// so writing it into an int field must be rejected by the STATIC checker,
+// without ever running.
+
+type P = { x: int }
+
+rule start {
+  when at(start)
+  => alloc(p, P); s = "nope"; p.x = s; goto(end)
+}

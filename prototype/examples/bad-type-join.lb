@@ -1,0 +1,21 @@
+// NEGATIVE (compile-time): s is string on one path, int on the other, so at
+// the join its static sort is ⊤ (unknown) — writing ⊤ into an int field is
+// not provable and must be rejected statically.
+
+type P = { x: int }
+
+rule init {
+  when at(init) => c = 1; alloc(p, P); goto(split)
+}
+
+rule b1 {
+  when at(split) && c = 1 => s = "text"; goto(join)
+}
+
+rule b2 {
+  when at(split) && c != 1 => s = 42; goto(join)
+}
+
+rule j {
+  when at(join) => p.x = s; goto(end)   // s : ⊤ at the join → rejected statically
+}

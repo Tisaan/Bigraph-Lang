@@ -1,0 +1,19 @@
+// NEGATIVE: lattice join test. In one branch we borrow(h) (grade 1→ω);
+// at the join the grade must be ω (max), so drop(h) after the join is
+// rejected even though the other branch never borrowed.
+
+rule init {
+  when at(init) => alloc(h, next); c = 1; goto(split)
+}
+
+rule b1 {
+  when at(split) && c = 1 => borrow(r, h); goto(join)
+}
+
+rule b2 {
+  when at(split) && c != 1 => goto(join)
+}
+
+rule j {
+  when at(join) => drop(h); goto(end)   // must be rejected: join grade = ω
+}

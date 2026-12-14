@@ -16,7 +16,7 @@ use-after-free and double-free are unconstructible, statically *and* dynamically
 ./target/debug/lambda_bigraph run examples/bad-drop-borrow.lb  # rejected, exit 1
 ```
 
-Positive examples exit 0; the two `bad-*.lb` files are negative tests and exit 1
+Positive examples exit 0; the three `bad-*.lb` files are negative tests and exit 1
 with the static error on stderr.
 
 Z3 is taken from the Python `z3-solver` wheel (`pip install z3-solver`); `build.sh` wires
@@ -24,16 +24,27 @@ headers + dylib automatically. Rust via `rustup`.
 
 ## The language (v1 surface syntax)
 
-A program is a list of **rules** and optional **fn declarations**:
+A program is a list of **type declarations**, **fn declarations**, and **rules**:
 
 ```
+type List = { next: @List, val: int }   // custom type: fields with sorts; @T = pointer field
+
 fn helper = hstart                      // function whose entry is a rule label
 
-rule name [ inv: x:own, h:1, ... ] {   // optional invariant annotation (loop rules)
+rule name [ inv: x:own, h:1, ... ] {   // inv: optional (inferred if omitted)
   when at(label) && <guards>            // guards: null checks, comparisons, equality
   => op; op; op                         // effects, separated by ';'
 }
 ```
+
+**Implicit start/end:** if no rule named `start` exists, one is generated that jumps
+to the first rule; if no rule guards `at(end)`, an empty halt rule is added. So a
+program can be just a list of rules.
+
+**Inferred `inv:`:** if a rule omits `inv:`, the desugarer infers it from op usage —
+`alloc`/`drop`/`move`/`read`/`write` on `x` → `x:own`; `borrow(y,x)` → `y:ref, x:own`;
+`x = lit` → `x:const` (or `x:label` for `@lit`); and every own var is `1` (linear) unless
+some rule in the program borrows it. Explicit `inv:` still wins when present.
 
 ### Guards
 
@@ -51,37 +62,85 @@ Guards on the same `at(label)` must be mutually exclusive (checked with z3).
 | op | meaning |
 |---|---|
 | `goto lbl` / `goto(lbl)` / `goto *x` | jump (direct, or indirect through a label var) |
-| `call(f)` / `ret` | push/pop a frame; return to the op after the call |
-| `alloc(x, f1, f2, …)` | allocate a heap object, `x` becomes the owning handle |
+| `call(f)` / `call *x` / `ret` | call a declared fn directly, or a **first-class fn** held in var `x` (`cb = fn helper`); `ret` pops a frame |
+| `alloc(x, f1, f2, …)` | allocate an anonymous-shape object, `x` becomes the owning handle |
+| `alloc(x, T)` | allocate an object of **custom type `T`** (declared with `type T = { f: sort, … }`) |
 | `borrow(y, x)` or `y = &x` | shared borrow: joins `y`'s link with `x`'s (grade 1 → ω) |
-| `read(y, x, f)` — `y = x.f` | read a field (pointer reads yield a `ref`, never an `own`) |
-| `write(x, f, y)` | write a field |
+| `read(y, x, f)` — `y = x.f` | read a field; multi-hop paths (`h.next.val`) walk pointer links. Data fields copy the value; **pointer fields (`@T`) yield a `ref`** bound to the target's link |
+| `write(x, f, y)` / `x.f = y` / `x.f = <lit>` / `x.f = null` | write a field; on a pointer field, `x.f = y` joins the field port into `y`'s link (a real edge); `= null` clears it. Data fields are **sort-checked** against the type declaration (statically and at runtime) |
 | `move(y, x)` — `y = move x` | move the owning handle |
+| `y = move x.f.g` | move ownership out of a pointer-field path (list walk: `h = move h.next`) |
 | `drop(x)` | free — **only legal when the link is exactly `{own(x), selfOf}`** |
 | `x = lit` | assign a value: `42`, `2.5`, `"str"`, `true`, `'sym`, `@label` |
 | `x += n` | numeric add |
 | `x += h.next.val` | sugar: add a (data) field |
+| `if (cond) { … } else { … }` | **sugar** — desugars to guarded dispatch rules |
+| `while [inv: …] (cond) { … }` | **sugar** — desugars to a self-referential rule; `inv:` optional |
+
+`if`/`while` are pure syntax: `sugar.rs` expands them into plain rules with fresh
+labels before checking/running, so the semantics is unchanged by construction.
+Conditions are parenthesized atoms (`(x > 0) && (s = "hi")`, `!(x = null)`, …).
+
+Debug: `LB_TRACE=1` traces each executed op, `LB_DUMP=1` dumps the desugared rules.
+
+### Error messages
+
+Every error is meant to be actionable:
+
+- **Parse errors** carry `line L, col C:` and a readable token description, e.g.
+  `line 1, col 44: bad right-hand side for 'x +=': expected a number or 'x.field', got string "nope"`.
+- **Static errors** name the rule, the `at(label)` and the op index:
+  `rule start (at start, op #2 Drop("h")): drop(h): link grade is ω (shared), need exactly 1 (linear). a borrow on h is still live …`.
+  Guard-overlap errors print both offending guards; unknown `fn`/labels list the known ones.
+- **Runtime errors** are wrapped with the pc: `at pc=(start,2) in rule 'start' op Drop("h"): …`,
+  and the heap's drop/borrow failures explain the exact-link rule (§2) that blocked them.
 
 ### Values (`cnst` sort)
 
-`int` · `float` · `string` · `bool` · `symbol` (`'name`) · **`@label`** (first-class label)
+`int` · `float` · `string` · `bool` · `symbol` (`'name`) · **`@label`** (first-class label) · **`fn name`** (first-class function, called with `call *x`)
+
+### Custom types
+
+`type T = { f1: int, f2: @U, … }` declares an object shape. Field sorts are
+`int | float | string | bool | sym | @U` (pointer to type `U`). `alloc(x, T)`
+creates a `T`; every `x.f = …` write and `y = x.f` read is checked against the
+declared sort — **at compile time** (static sort lattice: each var carries a
+`Sort`; at a join, two different sorts join to ⊤ and ⊤ matches no field sort,
+so an unprovable write is rejected statically) and at runtime as a backstop.
+The checker also tracks var → type name in the lattice so field sorts stay
+resolvable at join points where the abstract heap is not joined. Pointer
+fields are real link-graph edges: `h.next = t` joins
+`Field(h, next)` into `t`'s link, so `h.next != null` guards and multi-hop reads
+work — and the §2 exact-link drop rule refuses to free an object while a
+`Field` port still points at it (`examples/bad-ptr-drop.lb`).
 
 ### Invariants (`inv:`)
 
 `inv:` annotations on a rule declare the pattern that must hold when the rule's
 label is reached — for loop rules this is the loop invariant, and it is what lets
 `drop(h)` type-check: `h:1` says the head link is *linear* (grade 1), i.e. no borrow
-is alive.
+is alive. In v1 they are **optional**: omitted ones are inferred (see above), and an
+explicit `inv:` overrides the inference.
 
 ## Examples
 
 | file | what it shows |
 |---|---|
 | `examples/list-sum.lb` | list traversal with invariant-licensed `drop` |
-| `examples/dispatch.lb` | all five value sorts in guards |
+| `examples/dispatch.lb` | all value sorts in guards |
 | `examples/call-and-labels.lb` | functions + first-class labels |
+| `examples/fn-value.lb` | **first-class functions**: `cb = fn helper; call *cb` |
+| `examples/typed-list.lb` | **custom type** `List` with a `@List` pointer field: real link edges, `h = move h.next` list walk, sum = 6, tail dropped |
+| `examples/sugar-if-while.lb` | `if`/`else` + `while` with `inv:` desugaring |
 | `examples/bad-drop-borrow.lb` | **rejected**: drop with live borrow (static + runtime) |
 | `examples/bad-double-drop.lb` | **rejected**: double free (static + runtime) |
+| `examples/bad-join-grade.lb` | **rejected statically**: a `borrow` on one incoming path raises the joined link grade to ω, so `drop` after the join is refused |
+| `examples/bad-type-write.lb` | **rejected statically**: writing a string into an `int` field |
+| `examples/bad-type-write-var.lb` | **rejected statically**: writing a `string` var into an `int` field |
+| `examples/bad-type-join.lb` | **rejected statically**: var sort is ⊤ at a join (string on one path, int on the other), so the field write is unprovable |
+| `examples/bad-type-ptr-mismatch.lb` | **rejected statically**: pointer field `@List` assigned an object of type `Other` |
+| `examples/bad-call-var.lb` | **rejected statically**: `call *x` where `x` holds an int, not a fn |
+| `examples/bad-ptr-drop.lb` | **rejected**: drop of an object still pointed to by a `Field` port (exact-link rule, §2) |
 
 ## Architecture
 
@@ -94,10 +153,27 @@ src/runner.rs    dynamic runner: pc = (label, op-index), matcher-enforced safety
 src/main.rs      built-in suite + `run <file>` CLI
 ```
 
+## Architecture notes (checker)
+
+The static checker is a **worklist fixpoint over labels**, not per-rule: each
+`at(label)` gets an abstract summary; rules are transfer functions; summaries
+**join on a true lattice** when several rules target the same label:
+
+- `grades`: var → link grade in the chain lattice `0 < 1 < ω` (null < linear < shared), join = `max` — a borrow on *any* incoming path makes the joined grade ω;
+- `alive`: own vars known live, join = union over vars that are own after the join;
+- literal values (`lit`): join keeps the value only if equal on both sides, else ⊤;
+- var kinds: join = meet (`own` survives only if own on both sides).
+
+`drop(x)` then requires grade(x) = 1 **and** x alive — so `bad-join-grade.lb`
+(one branch borrows `h`, the other doesn't) is rejected at the join, not just at
+runtime. `inv:` is *verified* against the incoming summary (and only seeds the
+entry label). Field writes/reads move real `Value`s (`h.val = 3`, `acc += h.val`),
+so examples actually compute — see `examples/compute.lb` (`acc` ends at 6).
+
 ## Known v1 limitations
 
-- Static checking is per-rule (each rule checked against a fresh abstract heap seeded
-  from its own `inv:`) — no inter-rule flow yet.
-- Object data fields aren't numerically modeled (`acc += h.next.val` is a no-op).
-- No I/O, no concurrency, no user-defined structured data beyond flat objects.
+- `inv:` inference is per-rule, not a real loop-invariant fixpoint (v2 item).
+- Custom types are checked per-object via `type_name`; there is no subtyping or
+  structural typing yet. Pointer fields support single edges (no arrays `T[n]`).
+- No I/O, no concurrency, no bounds safety (`obj[n]`), no cycle GC.
 - The Rocq machine-checked proof of the core calculus is not done yet (see §10 of the idea doc).

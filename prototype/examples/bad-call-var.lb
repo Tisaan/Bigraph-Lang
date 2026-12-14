@@ -1,0 +1,6 @@
+// NEGATIVE: call *cb where cb holds an int, not a fn — rejected statically.
+
+rule start {
+  when at(start)
+  => cb = 3; call *cb; goto(end)
+}

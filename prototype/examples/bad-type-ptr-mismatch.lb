@@ -1,0 +1,10 @@
+// NEGATIVE (compile-time): field next expects @List, but we assign an object
+// of type Other — rejected statically by the pointer-type check.
+
+type List = { next: @List, val: int }
+type Other = { y: int }
+
+rule start {
+  when at(start)
+  => alloc(h, List); alloc(o, Other); h.next = o; goto(end)  // @Other ≠ @List
+}
