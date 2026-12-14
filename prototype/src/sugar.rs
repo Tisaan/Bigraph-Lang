@@ -215,6 +215,7 @@ pub fn desugar(program: &Program) -> Program {
         rules: out,
         fns: program.fns.clone(),
         types: program.types.clone(),
+        priorities: program.priorities.clone(),
     };
     infer_inv(p)
 }

@@ -1,0 +1,12 @@
+// NEGATIVE (compile-time): the priority directive names rule 'ghost' which
+// does not exist — rejected.
+
+priority work: a > ghost
+
+rule start {
+  when at(start) => n = 1; goto(work)
+}
+
+rule a {
+  when at(work) && n = 1 => acc = 1; goto(end)
+}

@@ -1,0 +1,12 @@
+// NEGATIVE (compile-time): priority lists rule 'b' under label 'other', but
+// 'b' guards at(work), not at(other) — rejected.
+
+priority other: b
+
+rule start {
+  when at(start) => n = 1; goto(work)
+}
+
+rule b {
+  when at(work) => acc = 2; goto(end)
+}

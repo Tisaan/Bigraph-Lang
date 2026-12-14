@@ -5,6 +5,23 @@ pub struct Program {
     pub rules: Vec<Rule>,
     pub fns: Vec<FnDecl>,
     pub types: Vec<TypeDecl>,
+    /// Explicit rule priorities per state (§9.5): `priority lbl: r1 > r2 > …`.
+    /// Among rules whose guard is true at `lbl`, the one earliest in the list
+    /// fires. Rules not listed go last (source order). Overlapping guards
+    /// are only rejected between rules at the SAME priority level.
+    pub priorities: Vec<(String, Vec<String>)>,
+}
+
+impl Program {
+    /// Position of rule `name` in the priority list of `label` (0 = highest).
+    /// Unlisted rules sort after all listed ones, keeping source order.
+    pub fn priority_of(&self, label: &str, name: &str) -> usize {
+        self.priorities
+            .iter()
+            .find(|(l, _)| l == label)
+            .and_then(|(_, list)| list.iter().position(|n| n == name))
+            .unwrap_or(usize::MAX)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

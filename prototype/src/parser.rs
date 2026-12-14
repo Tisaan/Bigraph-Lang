@@ -109,6 +109,7 @@ fn lex(src: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
                     "else" => Some("else"),
                     "while" => Some("while"),
                     "type" => Some("type"),
+                    "priority" => Some("priority"),
                     _ => None,
                 };
                 match s.as_str() {
@@ -389,6 +390,7 @@ impl Parser {
         let mut rules = Vec::new();
         let mut fns = Vec::new();
         let mut types = Vec::new();
+        let mut priorities = Vec::new();
         while !matches!(self.peek(), Tok::Eof) {
             if matches!(self.peek(), Tok::Kw("fn")) {
                 self.next();
@@ -398,11 +400,32 @@ impl Parser {
                 fns.push(crate::ast::FnDecl { name, entry });
             } else if matches!(self.peek(), Tok::Kw("type")) {
                 types.push(self.parse_type_decl()?);
+            } else if matches!(self.peek(), Tok::Kw("priority")) {
+                priorities.push(self.parse_priority()?);
             } else {
                 rules.push(self.parse_rule()?);
             }
         }
-        Ok(Program { rules, fns, types })
+        Ok(Program { rules, fns, types, priorities })
+    }
+
+    /// `priority lbl : r1 > r2 > …` — explicit rule priority for one state
+    /// (§9.5). Rules earlier in the list fire first when several guards are
+    /// true at `lbl`; unlisted rules sort last in source order.
+    fn parse_priority(&mut self) -> PResult<(String, Vec<String>)> {
+        self.eat_kw("priority")?;
+        let label = self.ident()?;
+        self.eat_punct(':')?;
+        let mut order = Vec::new();
+        loop {
+            order.push(self.ident()?);
+            if matches!(self.peek(), Tok::Punct('>')) {
+                self.next();
+            } else {
+                break;
+            }
+        }
+        Ok((label, order))
     }
 
     /// `type Name = { field: sort, … }` or `type Name = Base { … }` (subtype) —

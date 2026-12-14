@@ -55,7 +55,17 @@ some rule in the program borrows it. Explicit `inv:` still wins when present.
 | `x < n`, `x <= n`, `x > n`, `x >= n` | numeric comparison (z3-checked) |
 | `x = lit` / `x != lit` | equality with a literal of any sort |
 
-Guards on the same `at(label)` must be mutually exclusive (checked with z3).
+Guards on the same `at(label)` must be mutually exclusive (checked with z3) —
+**or** disambiguated by an explicit priority directive (§9.5):
+
+```
+priority work: specific > fallback > catchall
+```
+
+Among rules whose guard is true at `work`, the one earliest in the list fires
+(unlisted rules sort last, in source order). Exclusivity (z3) is then only
+required between rules at the *same* priority level — so a catch-all
+(`when at(work)`) can coexist with specific handlers.
 
 ### Effects (ops)
 
@@ -150,6 +160,10 @@ explicit `inv:` overrides the inference.
 | `examples/bad-subtype.lb` | **rejected statically**: `@B` field assigned an unrelated type `S` |
 | `examples/bad-subtype-cycle.lb` | **rejected statically**: cyclic `extends` chain |
 | `examples/bad-dead-state.lb` | **rejected statically**: a state (`at(orphan)`) never targeted by any goto/fn/`@label` — dead rule (typo check) |
+| `examples/priority-catchall.lb` | **priorities (§9.5)**: `priority work: specific > fallback` lets overlapping guards coexist — highest priority fires; acc = 10 not 99 |
+| `examples/bad-priority-overlap.lb` | **rejected statically**: overlapping guards at the *same* priority level (no directive separates them) |
+| `examples/bad-priority-unknown.lb` | **rejected statically**: priority names a nonexistent rule |
+| `examples/bad-priority-wrong-label.lb` | **rejected statically**: priority lists a rule under the wrong label |
 
 ## Architecture
 

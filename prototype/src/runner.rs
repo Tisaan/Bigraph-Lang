@@ -83,7 +83,17 @@ impl Runner {
                     if known.is_empty() { "(none)".to_string() } else { known.join(", ") }
                 ));
             }
-            let rule = match candidates.iter().find(|r| self.eval_guard(program, &r.guard)) {
+            // Rule selection (§9.5): among candidates whose guard is true,
+            // pick the highest priority — explicit `priority lbl: a > b > …`
+            // first, then source order. `sort_by_key` is stable, so ties keep
+            // source order.
+            let mut true_rules: Vec<&Rule> = candidates
+                .iter()
+                .filter(|r| self.eval_guard(program, &r.guard))
+                .copied()
+                .collect();
+            true_rules.sort_by_key(|r| program.priority_of(&label, &r.name));
+            let rule = match true_rules.first() {
                 Some(r) => *r,
                 None => {
                     if std::env::var("LB_TRACE").is_ok() {

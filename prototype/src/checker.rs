@@ -78,6 +78,7 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
     }
 
     check_used_labels(program, &mut errors);
+    check_priorities(program, &mut errors);
 
     // Validate type declarations: `extends` must reference a declared type and
     // the extends graph must be acyclic (subtyping walks the chain).
@@ -282,7 +283,7 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
         }
     }
 
-    check_exclusivity(&program.rules, &mut errors);
+    check_exclusivity(program, &mut errors);
 
     if errors.is_empty() {
         Ok(())
@@ -1113,11 +1114,51 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program) -> Result<(), String>
     }
 }
 
-/// Rules sharing an at(label) must have mutually exclusive guards (Z3, §9.5).
-fn check_exclusivity(rules: &[Rule], errors: &mut Vec<String>) {
+/// Validate explicit priorities (§9.5): each `priority lbl: …` must name a
+/// declared state and only rules that actually guard `at(lbl)`; duplicates
+/// are rejected.
+fn check_priorities(program: &Program, errors: &mut Vec<String>) {
+    for (label, order) in &program.priorities {
+        if !program.rules.iter().any(|r| guard_label(&r.guard) == Some(label.clone())) {
+            errors.push(format!(
+                "priority {label}: no rule guards at({label}) — unknown state"
+            ));
+            continue;
+        }
+        let mut seen = HashSet::new();
+        for name in order {
+            if !seen.insert(name.clone()) {
+                errors.push(format!(
+                    "priority {label}: rule '{name}' listed twice"
+                ));
+                continue;
+            }
+            match program.rules.iter().find(|r| &r.name == name) {
+                None => errors.push(format!(
+                    "priority {label}: unknown rule '{name}' — declared rules: {}",
+                    program.rules.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", ")
+                )),
+                Some(r) if guard_label(&r.guard).as_deref() != Some(label.as_str()) => {
+                    errors.push(format!(
+                        "priority {label}: rule '{name}' guards at({}) not at({label})",
+                        guard_label(&r.guard).unwrap_or_default()
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Rules sharing an at(label) must have mutually exclusive guards (Z3, §9.5) —
+/// UNLESS an explicit `priority lbl: …` list disambiguates them: then only
+/// rules at the SAME priority level (both listed at the same position, or
+/// both unlisted) must be pairwise exclusive; rules at different levels may
+/// overlap because the higher-priority one fires first.
+fn check_exclusivity(program: &Program, errors: &mut Vec<String>) {
     use std::collections::HashMap as Map;
     let mut by_label: Map<String, Vec<&Rule>> = Map::new();
-    for r in rules {
+    for r in &program.rules {
         if let Some(l) = guard_label(&r.guard) {
             by_label.entry(l).or_default().push(r);
         }
@@ -1126,15 +1167,17 @@ fn check_exclusivity(rules: &[Rule], errors: &mut Vec<String>) {
         if rules.len() < 2 {
             continue;
         }
-        // compare every pair, not just adjacent windows — report each
-        // overlapping pair once
         for i in 0..rules.len() {
             for j in i + 1..rules.len() {
                 let (a, b) = (rules[i], rules[j]);
-                if !guards_exclusive(a, b) {
+                // same priority level? listed at the same index, or both unlisted
+                let pa = program.priority_of(label, &a.name);
+                let pb = program.priority_of(label, &b.name);
+                let same_level = pa == pb;
+                if same_level && !guards_exclusive(a, b) {
                     errors.push(format!(
-                        "rules '{an}' and '{bn}' both guard at({label}) but their guards can both be true at once — \
-                         guards on the same label must be mutually exclusive (checked with z3). \
+                        "rules '{an}' and '{bn}' both guard at({label}) at the same priority level but their guards can both be true at once — \
+                         make them mutually exclusive (checked with z3) or give one a higher priority with 'priority {label}: …'. \
                          guard of '{an}': {ag:?}; guard of '{bn}': {bg:?}",
                         an = a.name,
                         bn = b.name,
