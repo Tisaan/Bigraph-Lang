@@ -1,4 +1,4 @@
-// NEGATIVE (compile-time): 'a' and 'b' overlap (both true when n = 1) and are
+// NEGATIVE (compile-time): 'a' and 'b' overlap (both true when n == 1) and are
 // at the SAME priority level (both unlisted) — without a priority directive
 // separating them, the checker must reject the overlap.
 
@@ -7,7 +7,7 @@ rule start {
 }
 
 rule a {
-  when at(work) && n = 1 => acc = 1; goto(end)
+  when at(work) && n == 1 => acc = 1; goto(end)
 }
 
 rule b {

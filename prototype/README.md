@@ -53,9 +53,9 @@ some rule in the program borrows it. Explicit `inv:` still wins when present.
 | syntax | meaning |
 |---|---|
 | `at(lbl)` | program counter is at `lbl` (required) |
-| `x = null` / `x != null` | `x` is null / not null (also `x.field`) |
+| `x == null` / `x != null` | `x` is null / not null (also `x.field`) |
 | `x < n`, `x <= n`, `x > n`, `x >= n` | numeric comparison (z3-checked) |
-| `x = lit` / `x != lit` | equality with a literal of any sort |
+| `x == lit` / `x != lit` | equality with a literal of any sort (`=` alone is assignment in effects) |
 
 Guards on the same `at(label)` must be mutually exclusive (checked with z3) —
 **or** disambiguated by an explicit priority directive (§9.5):
@@ -91,7 +91,7 @@ required between rules at the *same* priority level — so a catch-all
 
 `if`/`while` are pure syntax: `sugar.rs` expands them into plain rules with fresh
 labels before checking/running, so the semantics is unchanged by construction.
-Conditions are parenthesized atoms (`(x > 0) && (s = "hi")`, `!(x = null)`, …).
+Conditions are parenthesized atoms (`(x > 0) && (s == "hi")`, `!(x == null)`, …).
 
 Debug: `LB_TRACE=1` traces each executed op, `LB_DUMP=1` dumps the desugared rules.
 
@@ -175,7 +175,18 @@ src/parser.rs    hand-rolled lexer + parser
 src/heap.rs      the bigraph: frames stack, objs, link partition; drop = exact-link match
 src/checker.rs   static checker: kinds + grades, z3 guard exclusivity
 src/runner.rs    dynamic runner: pc = (label, op-index), matcher-enforced safety
+src/opt.rs       optimization layer: precomputed rule/priority/type indexes
 src/main.rs      built-in suite + `run <file>` CLI
+
+`src/opt.rs` builds a `ProgramIndex` once per run: `at(label) → rules`,
+`(label, rule) → priority`, cached effective fields and the full `extends`
+subtype relation, and function entries. The runner uses it so each step is a
+constant-time lookup instead of rescanning all rules, the priority list, and
+each type's inheritance chain. The checker reuses the priority index for its
+guard-exclusivity pass. The lexer likewise computes line starts once and only
+formats locations on error paths (previously it rescanned the source for every
+token). None of this changes semantics — the indexes answer exactly the same
+questions as the old linear scans.
 ```
 
 ## Architecture notes (checker)

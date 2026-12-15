@@ -12,18 +12,6 @@ pub struct Program {
     pub priorities: Vec<(String, Vec<String>)>,
 }
 
-impl Program {
-    /// Position of rule `name` in the priority list of `label` (0 = highest).
-    /// Unlisted rules sort after all listed ones, keeping source order.
-    pub fn priority_of(&self, label: &str, name: &str) -> usize {
-        self.priorities
-            .iter()
-            .find(|(l, _)| l == label)
-            .and_then(|(_, list)| list.iter().position(|n| n == name))
-            .unwrap_or(usize::MAX)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnDecl {
     pub name: String,

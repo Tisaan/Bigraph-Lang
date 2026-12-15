@@ -12,6 +12,7 @@
 
 use crate::ast::*;
 use crate::heap::{Heap, Port};
+use crate::opt::ProgramIndex;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Abstract state at a label.
@@ -440,10 +441,13 @@ fn join(a: &Summary, b: &Summary) -> Summary {
             }
         }
     }
-    // alive: intersection over own vars, but only when the var exists in
-    // both summaries' vals (a var only in one branch is not "alive on all
-    // paths" in the drop-relevant sense — keep intersection of keys that
-    // are own in the joined kinds).
+    // alive: intersection over own vars. A var dropped on *any* incoming
+    // path must not be considered alive at the join — otherwise a second
+    // drop after the join would pass the static checker but fail at runtime
+    // (a use-after-free that the checker must make unconstructible).
+    // NOTE: do not "stay permissive" with a union here: grade join = max
+    // cannot compensate for a drop on one branch (grade 0 joined with 1 is
+    // still 1), so `alive` is the authoritative all-paths check.
     let own_keys: HashSet<&String> = out
         .kinds
         .iter()
@@ -456,15 +460,6 @@ fn join(a: &Summary, b: &Summary) -> Summary {
         .filter(|v| own_keys.contains(v))
         .cloned()
         .collect();
-    // A var allocated on only one incoming path is still alive wherever it
-    // is used (allocation dominates its uses within that path); to stay
-    // permissive, also keep alive entries present in either side when the
-    // var is own — the grade check (must be exactly 1) is the real guard.
-    for v in a.alive.union(&b.alive) {
-        if out.kinds.get(v) == Some(&VarKind::Own) {
-            out.alive.insert(v.clone());
-        }
-    }
     // sorts: lattice join — equal sorts keep, different sorts → ⊤ (dropped).
     // A var only present on one side is ⊤ on the other side, so the join is ⊤
     // too — unless both sides agree, a var's sort is unknown at the join.
@@ -1157,6 +1152,9 @@ fn check_priorities(program: &Program, errors: &mut Vec<String>) {
 /// overlap because the higher-priority one fires first.
 fn check_exclusivity(program: &Program, errors: &mut Vec<String>) {
     use std::collections::HashMap as Map;
+    // Optimization layer: priorities are looked up from the prebuilt index
+    // instead of scanning the program's priority list for every rule pair.
+    let index = ProgramIndex::new(program);
     let mut by_label: Map<String, Vec<&Rule>> = Map::new();
     for r in &program.rules {
         if let Some(l) = guard_label(&r.guard) {
@@ -1171,8 +1169,8 @@ fn check_exclusivity(program: &Program, errors: &mut Vec<String>) {
             for j in i + 1..rules.len() {
                 let (a, b) = (rules[i], rules[j]);
                 // same priority level? listed at the same index, or both unlisted
-                let pa = program.priority_of(label, &a.name);
-                let pb = program.priority_of(label, &b.name);
+                let pa = index.priority_of(label, &a.name);
+                let pb = index.priority_of(label, &b.name);
                 let same_level = pa == pb;
                 if same_level && !guards_exclusive(a, b) {
                     errors.push(format!(
@@ -1250,6 +1248,14 @@ fn guards_exclusive(a: &Rule, b: &Rule) -> bool {
     let mut null_atoms: std::collections::HashMap<String, z3::ast::Bool<'_>> =
         std::collections::HashMap::new();
 
+    /// Exact rational for a numeric guard literal. `from_real(ctx, v as i32, 1)`
+    /// truncates fractions and overflows large integers; two genuinely
+    /// overlapping guards could then be reported as exclusive (unsound).
+    fn real_const<'c>(ctx: &'c Context, v: f64) -> z3::ast::Real<'c> {
+        z3::ast::Real::from_real_str(ctx, &format!("{v}"), "1")
+            .unwrap_or_else(|| z3::ast::Real::from_real(ctx, v as i32, 1))
+    }
+
     fn add_guard<'c>(
         ctx: &'c Context,
         solver: &Solver<'c>,
@@ -1269,7 +1275,7 @@ fn guards_exclusive(a: &Rule, b: &Rule) -> bool {
                 .entry(v.clone())
                 .or_insert_with(|| z3::ast::Real::new_const(ctx, v.as_str()))
                 .clone();
-            let c = z3::ast::Real::from_real(ctx, nv as i32, 1);
+            let c = real_const(ctx, nv);
             let e = match op {
                 CmpOp::Lt => iv.lt(&c),
                 CmpOp::Le => iv.le(&c),
@@ -1288,7 +1294,7 @@ fn guards_exclusive(a: &Rule, b: &Rule) -> bool {
                         .entry(v.clone())
                         .or_insert_with(|| z3::ast::Real::new_const(ctx, v.as_str()))
                         .clone();
-                    solver.assert(&iv._eq(&z3::ast::Real::from_real(ctx, nv as i32, 1)));
+                    solver.assert(&iv._eq(&real_const(ctx, nv)));
                 }
                 None => {
                     let b = sort_atoms
@@ -1306,7 +1312,7 @@ fn guards_exclusive(a: &Rule, b: &Rule) -> bool {
                         .entry(v.clone())
                         .or_insert_with(|| z3::ast::Real::new_const(ctx, v.as_str()))
                         .clone();
-                    solver.assert(&iv._eq(&z3::ast::Real::from_real(ctx, nv as i32, 1)).not());
+                    solver.assert(&iv._eq(&real_const(ctx, nv)).not());
                 }
                 None => {
                     let b = sort_atoms
@@ -1340,5 +1346,50 @@ fn guards_exclusive(a: &Rule, b: &Rule) -> bool {
         SatResult::Unsat => true,  // no overlap — exclusive
         SatResult::Sat => false,   // overlap possible — not exclusive
         SatResult::Unknown => true // be permissive in v1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check_src(src: &str) -> Result<(), Vec<String>> {
+        let parsed = crate::parser::parse(src).expect("test source must parse");
+        check(&crate::sugar::desugar(&parsed))
+    }
+
+    #[test]
+    fn drop_after_a_join_is_rejected_if_one_branch_dropped() {
+        let err = check_src(
+            r#"
+            rule init { when at(init) => alloc(h, next); c = 1; goto(split) }
+            rule a { when at(split) && c == 1 => drop(h); goto(join) }
+            rule b { when at(split) && c != 1 => goto(join) }
+            rule j { when at(join) => drop(h); goto(end) }
+            "#,
+        )
+        .unwrap_err();
+        assert!(err.iter().any(|e| e.contains("drop(h)") && e.contains("alive")), "{err:?}");
+    }
+
+    #[test]
+    fn fractional_guards_are_compared_exactly_by_z3() {
+        let overlap = check_src(
+            r#"
+            rule start { when at(start) => x = 2.5; goto(work) }
+            rule a { when at(work) && x > 2.1 => acc = 1; goto(end) }
+            rule b { when at(work) && x < 2.9 => acc = 2; goto(end) }
+            "#,
+        );
+        assert!(overlap.is_err(), "x > 2.1 and x < 2.9 overlap at x = 2.5");
+
+        let disjoint = check_src(
+            r#"
+            rule start { when at(start) => x = 2.5; goto(work) }
+            rule a { when at(work) && x == 2.5 => acc = 1; goto(end) }
+            rule b { when at(work) && x == 2.6 => acc = 2; goto(end) }
+            "#,
+        );
+        assert!(disjoint.is_ok(), "distinct fractional literals must be exclusive: {disjoint:?}");
     }
 }

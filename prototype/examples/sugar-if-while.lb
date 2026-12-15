@@ -7,6 +7,6 @@ rule main {
      while (n > 0) {
        acc += 1; n += -1;
      };
-     if (acc = 3) { flag = 'yes } else { flag = 'no };
+     if (acc == 3) { flag = 'yes } else { flag = 'no };
      goto(end)
 }

@@ -1,6 +1,7 @@
 mod ast;
 mod checker;
 mod heap;
+mod opt;
 mod parser;
 mod runner;
 mod sugar;
@@ -15,7 +16,7 @@ rule start { when at(start) => acc = 0; alloc(h, next, val); goto(loop) }
 rule loop  [ inv: h:own, acc:const, h:1 ] {
   when at(loop) && h.next != null => acc += h.next.val; goto(loop)
 }
-rule exit  [ inv: h:own, acc:const, h:1 ] { when at(loop) && h.next = null => goto(free) }
+rule exit  [ inv: h:own, acc:const, h:1 ] { when at(loop) && h.next == null => goto(free) }
 rule free  [ inv: h:own, h:1 ] { when at(free) => drop(h); goto(done) }
 rule done  { when at(done) => goto(end) }
 "#,
@@ -39,10 +40,10 @@ rule done  { when at(done) => goto(end) }
         r#"
 rule start { when at(start) => mode = 'fast; x = 3; y = 2.5; s = "hi"; b = true; goto(work) }
 rule work  [ inv: mode:const, x:const, y:const, s:const, b:const ] {
-  when at(work) && mode = 'fast && b = true && x > 0 => acc = 0; acc += 1; goto(fin)
+  when at(work) && mode == 'fast && b == true && x > 0 => acc = 0; acc += 1; goto(fin)
 }
 rule slow  { when at(work) && mode != 'fast => acc = 0; goto(fin) }
-rule fin   { when at(fin) && y >= 2.5 && s = "hi" => goto(done) }
+rule fin   { when at(fin) && y >= 2.5 && s == "hi" => goto(done) }
 rule done  { when at(done) => goto(end) }
 "#,
     ),

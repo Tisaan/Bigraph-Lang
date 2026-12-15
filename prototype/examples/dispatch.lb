@@ -6,7 +6,7 @@ rule start {
 }
 
 rule work [ inv: mode:const, x:const, y:const, s:const, b:const ] {
-  when at(work) && mode = 'fast && b = true && x > 0
+  when at(work) && mode == 'fast && b == true && x > 0
   => acc = 0; acc += 1; goto(fin)
 }
 
@@ -16,7 +16,7 @@ rule slow {
 }
 
 rule fin {
-  when at(fin) && y >= 2.5 && s = "hi"
+  when at(fin) && y >= 2.5 && s == "hi"
   => goto(done)
 }
 

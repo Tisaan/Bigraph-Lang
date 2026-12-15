@@ -15,7 +15,7 @@ exclusive with z3:
 rule start {
   when at(start) => mode = 'fast; goto(work)
 }
-rule fast_path { when at(work) && mode = 'fast => acc = 1; goto(end) }
+rule fast_path { when at(work) && mode == 'fast => acc = 1; goto(end) }
 rule slow_path { when at(work) && mode != 'fast => acc = 2; goto(end) }
 ```
 
@@ -29,7 +29,7 @@ use a `priority` directive (§9.5):
 ```text
 priority work: specific > fallback
 
-rule specific { when at(work) && n = 1 => acc = 10; goto(end) }
+rule specific { when at(work) && n == 1 => acc = 10; goto(end) }
 rule fallback { when at(work)            => acc = 99; goto(end) }
 ```
 
@@ -43,13 +43,13 @@ States = labels; transitions = rules with guards on state variables:
 
 ```text
 rule start  { when at(start)  => state = 'idle;  goto(loop) }
-rule run    { when at(loop) && state = 'idle  => state = 'busy;  goto(loop) }
-rule stop   { when at(loop) && state = 'busy  => state = 'done;  goto(end) }
-rule idle   { when at(loop) && state = 'done  => acc = 0;          goto(end) }
+rule run    { when at(loop) && state == 'idle  => state = 'busy;  goto(loop) }
+rule stop   { when at(loop) && state == 'busy  => state = 'done;  goto(end) }
+rule idle   { when at(loop) && state == 'done  => acc = 0;          goto(end) }
 ```
 
 Rules sharing `at(loop)` must have exclusive guards (or priorities) — here
-the `state = …` equalities are provably disjoint by z3.
+the `state == …` equalities are provably disjoint by z3.
 
 ## 4. Error handling without exceptions
 
@@ -58,7 +58,7 @@ Model errors as a value + a guarded handler (with priority if needed):
 ```text
 priority handle: on_error > ok
 
-rule ok       { when at(handle) && err = 0    => acc = 42; goto(end) }
+rule ok       { when at(handle) && err == 0    => acc = 42; goto(end) }
 rule on_error { when at(handle)               => acc = -1; goto(end) }
 ```
 
@@ -74,7 +74,7 @@ rule sum {
   => acc += h.val; h = move h.next; goto(sum)
 }
 rule tail {
-  when at(sum) && h.next = null
+  when at(sum) && h.next == null
   => acc += h.val; drop(h); goto(end)
 }
 ```
@@ -131,7 +131,7 @@ See `examples/call-and-labels.lb`, `examples/fn-value.lb`.
 
 ```text
 while (n > 0) { acc += 1; n += -1 };
-if (acc = 3) { flag = 'yes } else { flag = 'no };
+if (acc == 3) { flag = 'yes } else { flag = 'no };
 ```
 
 Pure syntax: `sugar.rs` expands to guarded rules before checking. `inv:` on

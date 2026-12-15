@@ -24,7 +24,7 @@ fn tok_desc(t: &Tok) -> String {
         Tok::Float(f) => format!("float {f}"),
         Tok::Str(s) => format!("string \"{s}\""),
         Tok::Bool(b) => format!("{b}"),
-        Tok::Sym(s) => format!("symbol '{s}"),
+        Tok::Sym(s) => format!("symbol '{s}'"),
         Tok::Label(l) => format!("label @{l}"),
         Tok::Kw(k) => format!("keyword '{k}'"),
         Tok::Punct('>') => "'=>'".to_string(),
@@ -38,34 +38,42 @@ fn tok_desc(t: &Tok) -> String {
     }
 }
 
-/// 1-based (line, col) of byte offset `off` in `src`.
-fn line_col(src: &str, off: usize) -> (usize, usize) {
-    let mut line = 1;
-    let mut col = 1;
+/// Byte offsets of the first character of every line (including offset 0).
+/// Computed once per source so that error locations are O(log lines) instead
+/// of re-scanning the whole prefix for every token.
+fn line_starts(src: &str) -> Vec<usize> {
+    let mut starts = vec![0];
     for (i, c) in src.char_indices() {
-        if i >= off {
-            break;
-        }
         if c == '\n' {
-            line += 1;
-            col = 1;
-        } else {
-            col += 1;
+            starts.push(i + 1);
         }
     }
+    starts
+}
+
+/// 1-based (line, col) of byte offset `off`, using precomputed line starts.
+fn line_col(src: &str, starts: &[usize], off: usize) -> (usize, usize) {
+    let line = starts.partition_point(|&s| s <= off);
+    let start = starts[line - 1];
+    let col = src[start..off].chars().count() + 1;
     (line, col)
+}
+
+/// Format a located error message.
+fn at(src: &str, starts: &[usize], off: usize) -> String {
+    let (l, c) = line_col(src, starts, off);
+    format!("line {l}, col {c}")
 }
 
 /// Lex into tokens + byte offsets. Errors carry `line L, col C:` already.
 fn lex(src: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
+    let starts = line_starts(src);
+    // Lazy: only compute a location on the error paths, never per token.
+    let loc = |off: usize| at(src, &starts, off);
     let mut toks = Vec::new();
     let mut offs = Vec::new();
     let mut chars = src.char_indices().peekable();
     while let Some(&(off, c)) = chars.peek() {
-        let loc = {
-            let (l, co) = line_col(src, off);
-            format!("line {l}, col {co}")
-        };
         match c {
             c if c.is_whitespace() => {
                 chars.next();
@@ -143,13 +151,14 @@ fn lex(src: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
                             Some((_, other)) => s.push(other),
                             None => {
                                 return Err(format!(
-                                    "{loc}: unterminated string literal (escape at end of input)"
+                                    "{}: unterminated string literal (escape at end of input)",
+                                    loc(off)
                                 ))
                             }
                         },
                         Some((_, c)) => s.push(c),
                         None => {
-                            return Err(format!("{loc}: unterminated string literal"));
+                            return Err(format!("{}: unterminated string literal", loc(off)));
                         }
                     }
                 }
@@ -168,7 +177,7 @@ fn lex(src: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
                     }
                 }
                 if s.is_empty() {
-                    return Err(format!("{loc}: empty symbol literal (expected 'name)"));
+                    return Err(format!("{}: empty symbol literal (expected 'name)", loc(off)));
                 }
                 toks.push(Tok::Sym(s));
                 offs.push(off);
@@ -223,7 +232,7 @@ fn lex(src: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
                             offs.push(off);
                         }
                         Err(_) => {
-                            return Err(format!("{loc}: bad number literal '{s}'"));
+                            return Err(format!("{}: bad number literal '{s}'", loc(off)));
                         }
                     },
                 }
@@ -276,12 +285,13 @@ fn lex(src: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
                     }
                 }
                 if s.is_empty() {
-                    return Err(format!("{loc}: '@' must be followed by a label name"));
+                    return Err(format!("{}: '@' must be followed by a label name", loc(off)));
                 }
                 toks.push(Tok::Label(s));
                 offs.push(off);
             }
-            c if "(){}[]:;.,=<>!+*-".contains(c) => {
+            // A bare '&' is the borrow sugar (`y = &x`); '&&' is handled above.
+            c if "(){}[]:;.,=<>!+*-&".contains(c) => {
                 chars.next();
                 if c == '+' && chars.peek().map(|(_, c2)| *c2) == Some('=') {
                     chars.next();
@@ -292,7 +302,7 @@ fn lex(src: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
                 offs.push(off);
             }
             c => {
-                return Err(format!("{loc}: unexpected character {c:?}"));
+                return Err(format!("{}: unexpected character {c:?}", loc(off)));
             }
         }
     }
@@ -303,6 +313,8 @@ fn lex(src: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
 
 pub struct Parser {
     src: String,
+    /// Precomputed line starts for O(log lines) error locations.
+    starts: Vec<usize>,
     toks: Vec<Tok>,
     offs: Vec<usize>,
     pos: usize,
@@ -315,6 +327,7 @@ impl Parser {
         let (toks, offs) = lex(src)?;
         Ok(Parser {
             src: src.to_string(),
+            starts: line_starts(src),
             toks,
             offs,
             pos: 0,
@@ -324,8 +337,7 @@ impl Parser {
     /// `line L, col C` of the token at `pos`.
     fn loc(&self) -> String {
         let off = self.offs.get(self.pos).copied().unwrap_or(self.src.len());
-        let (l, c) = line_col(&self.src, off);
-        format!("line {l}, col {c}")
+        at(&self.src, &self.starts, off)
     }
 
     /// Build an error at the current token position: `line L, col C: msg`.
@@ -650,9 +662,15 @@ impl Parser {
                         self.eat_kw("null")?;
                         g = Guard::And(Box::new(g), Box::new(Guard::NotNull(path_str.clone())));
                     }
-                    Tok::Punct('=') | Tok::Punct('Q') => {
+                    Tok::Punct('Q') => {
                         self.eat_kw("null")?;
                         g = Guard::And(Box::new(g), Box::new(Guard::IsNull(path_str.clone())));
+                    }
+                    Tok::Punct('=') => {
+                        return Err(self.err_at(
+                            &loc,
+                            format!("equality in a guard is '==', not '=' — write '{path_str} == null'"),
+                        ));
                     }
                     t => {
                         return Err(self.err_at(
@@ -794,9 +812,15 @@ impl Parser {
                     self.eat_kw("null")?;
                     Guard::NotNull(path_str)
                 }
-                Tok::Punct('=') | Tok::Punct('Q') => {
+                Tok::Punct('Q') => {
                     self.eat_kw("null")?;
                     Guard::IsNull(path_str)
+                }
+                Tok::Punct('=') => {
+                    return Err(self.err_at(
+                        &loc,
+                        format!("equality in a condition is '==', not '=' — write '{path_str} == null'"),
+                    ));
                 }
                 t => {
                     return Err(self.err_at(
@@ -1019,6 +1043,12 @@ impl Parser {
                                     Ok(Op::Move(dst, src))
                                 }
                             }
+                            Tok::Punct('&') => {
+                                // dst = &src — sugar for borrow(dst, src)
+                                self.next(); // consume '&'
+                                let src = self.ident()?;
+                                Ok(Op::Borrow(dst, src))
+                            }
                             t => Err(self.err_at(
                                 &loc,
                                 format!(
@@ -1075,4 +1105,57 @@ impl Parser {
 
 pub fn parse(src: &str) -> PResult<Program> {
     Parser::new(src)?.parse_program()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::{Guard, Op, Value};
+
+    #[test]
+    fn equality_requires_double_equals() {
+        let p = parse(r#"rule start { when at(start) && x == 1 && s == "hi" => goto(end) }"#)
+            .expect("== guards must parse");
+        fn eq_atoms<'a>(g: &'a Guard, out: &mut Vec<(&'a str, &'a Value)>) {
+            match g {
+                Guard::And(a, b) => {
+                    eq_atoms(a, out);
+                    eq_atoms(b, out);
+                }
+                Guard::Eq(v, val) => out.push((v, val)),
+                _ => {}
+            }
+        }
+        let mut eqs = Vec::new();
+        eq_atoms(&p.rules[0].guard, &mut eqs);
+        assert!(eqs.iter().any(|(v, val)| *v == "x" && **val == Value::Int(1)));
+        assert!(eqs.iter().any(|(v, val)| *v == "s" && **val == Value::Str("hi".into())));
+
+        let err = parse("rule start { when at(start) && x = 1 => goto(end) }").unwrap_err();
+        assert!(err.contains("equality in a guard is '=='"), "{err}");
+    }
+
+    #[test]
+    fn field_paths_and_conditions_require_double_equals() {
+        let p = parse(
+            "rule start { when at(start) && h.next == null => r = &h; if (r != null) { goto(end) } }",
+        )
+        .expect("== null and borrow sugar must parse");
+        assert!(format!("{:?}", p.rules[0].guard).contains("IsNull(\"h.next\")"));
+        assert!(p.rules[0].effect.iter().any(|op| matches!(op, Op::Borrow(r, h) if r == "r" && h == "h")));
+
+        for src in [
+            "rule start { when at(start) && h.next = null => goto(end) }",
+            "rule start { when at(start) => if (x = 1) { goto(end) } }",
+        ] {
+            let err = parse(src).unwrap_err();
+            assert!(err.contains("equality in a") && err.contains("'=='"), "{err}");
+        }
+    }
+
+    #[test]
+    fn error_locations_are_line_and_column_accurate() {
+        let err = parse("rule start {\n  when at(start) && x = 1 => goto(end)\n}").unwrap_err();
+        assert!(err.starts_with("line 2, col 23:"), "{err}");
+    }
 }

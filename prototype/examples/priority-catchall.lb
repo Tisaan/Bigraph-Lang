@@ -1,5 +1,5 @@
 // POSITIVE: explicit priorities (§9.5). 'specific' and 'fallback' overlap
-// (both true when n = 1), which z3 cannot prove exclusive — but the
+// (both true when n == 1), which z3 cannot prove exclusive — but the
 // `priority` directive says specific fires first. Without the directive the
 // checker rejects the overlap; with it, only same-level pairs must be
 // exclusive. acc ends at 10 (specific path), not 99 (fallback path).
@@ -11,7 +11,7 @@ rule start {
 }
 
 rule specific {
-  when at(work) && n = 1 => acc = 10; goto(end)
+  when at(work) && n == 1 => acc = 10; goto(end)
 }
 
 rule fallback {

@@ -53,9 +53,10 @@ rule small {
 
 `n = 7`, so `small` fires: `acc = Int(2)`.
 
-Guard forms: `x = null` / `x != null`, numeric comparisons
+Guard forms: `x == null` / `x != null`, numeric comparisons
 (`x < n`, `x <= n`, `x > n`, `x >= n`), and equality with any literal
-(`x = 42`, `s = "hi"`, `b = true`, `mode = 'fast`).
+(`x == 42`, `s == "hi"`, `b == true`, `mode == 'fast`). A bare `=` is
+assignment (in effects), never equality.
 
 ## Step 3 — `if` / `while` sugar
 
@@ -71,7 +72,7 @@ rule init {
        acc += 1;
        n += -1;          // no '-=' op: add a negative number
      };
-     if (acc = 3) { flag = 'yes } else { flag = 'no };
+     if (acc == 3) { flag = 'yes } else { flag = 'no };
      goto(end)
 }
 ```
@@ -127,7 +128,7 @@ rule sum {
 }
 
 rule tail {
-  when at(sum) && h.next = null
+  when at(sum) && h.next == null
   => acc += h.val; drop(h); goto(end)           // last node: free it
 }
 ```
@@ -135,7 +136,7 @@ rule tail {
 This is `examples/typed-list.lb`, which prints `acc = Int(5)`. The loop
 `sum` fires while `h.next != null`, doing `acc += h.val; h = move h.next`
 each time, so it adds 3 then 2 (and moves past both); when `h` is the last
-node, `h.next = null` and the `tail` rule fires, adding the final node's
+node, `h.next == null` and the `tail` rule fires, adding the final node's
 value and dropping it. (Trace with `LB_TRACE=1` to watch the
 `AddFieldConst`/`MoveField`/`Goto` steps — that trace *is* the semantics.)
 Key mechanics:
@@ -158,7 +159,7 @@ priority work: specific > fallback
 
 rule init { when at(init) => n = 1; goto(work) }
 
-rule specific { when at(work) && n = 1 => acc = 10; goto(end) }
+rule specific { when at(work) && n == 1 => acc = 10; goto(end) }
 rule fallback { when at(work)            => acc = 99; goto(end) }
 ```
 

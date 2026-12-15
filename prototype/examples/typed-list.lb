@@ -26,6 +26,6 @@ rule sum {
 }
 
 rule tail {
-  when at(sum) && h.next = null
+  when at(sum) && h.next == null
   => acc += h.val; drop(h); goto(end)
 }

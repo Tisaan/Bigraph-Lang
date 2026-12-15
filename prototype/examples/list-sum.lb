@@ -12,7 +12,7 @@ rule loop {
 }
 
 rule exit {
-  when at(loop) && h.next = null => goto(free)
+  when at(loop) && h.next == null => goto(free)
 }
 
 rule free {
