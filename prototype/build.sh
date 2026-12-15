@@ -9,5 +9,12 @@ export BINDGEN_EXTRA_CLANG_ARGS="-I$Z3/include"
 export RUSTFLAGS="-L $Z3/lib"
 export DYLD_LIBRARY_PATH="$Z3/lib"
 cd "$(dirname "$0")"
+# Pick the binary matching the build profile (`./build.sh --release` works).
+PROFILE=debug
+for arg in "$@"; do
+    case "$arg" in
+        --release) PROFILE=release ;;
+    esac
+done
 cargo build "$@"
-DYLD_LIBRARY_PATH="$Z3/lib" ./target/debug/lambda_bigraph
+DYLD_LIBRARY_PATH="$Z3/lib" "./target/$PROFILE/lambda_bigraph"

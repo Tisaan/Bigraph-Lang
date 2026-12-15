@@ -54,7 +54,10 @@ impl Runner {
 
     /// Is field `f` of obj_id a pointer field (declared `@T`)?
     fn field_is_ptr(&self, index: &ProgramIndex, obj_id: Name, f: &str) -> bool {
-        matches!(self.field_sort_of(index, obj_id, f), Some(FieldSort::Ptr(_)))
+        matches!(
+            self.field_sort_of(index, obj_id, f),
+            Some(FieldSort::Ptr(_))
+        )
     }
 
     pub fn run(&mut self, program: &Program, max_steps: usize) -> Result<String, String> {
@@ -74,7 +77,17 @@ impl Runner {
                 return Ok(format!("halted at {label}"));
             }
             if trace && self.steps < 6 {
-                eprintln!("pc=({label},{opidx}) candidates={:?}", index.candidates(&label).iter().map(|&i| (&program.rules[i].name, format!("{:?}", program.rules[i].guard))).collect::<Vec<_>>());
+                eprintln!(
+                    "pc=({label},{opidx}) candidates={:?}",
+                    index
+                        .candidates(&label)
+                        .iter()
+                        .map(|&i| (
+                            &program.rules[i].name,
+                            format!("{:?}", program.rules[i].guard)
+                        ))
+                        .collect::<Vec<_>>()
+                );
             }
             // Optimization layer: O(1) candidate lookup instead of scanning
             // every rule in the program on every step.
@@ -84,10 +97,18 @@ impl Runner {
                 .map(|&i| &program.rules[i])
                 .collect();
             if candidates.is_empty() {
-                let known: Vec<&str> = program.rules.iter().filter_map(|r| guard_at_label(&r.guard)).collect();
+                let known: Vec<&str> = program
+                    .rules
+                    .iter()
+                    .filter_map(|r| guard_at_label(&r.guard))
+                    .collect();
                 return Err(format!(
                     "no rule guards at({label}) — stuck at pc=({label},{opidx}); labels with rules: {}",
-                    if known.is_empty() { "(none)".to_string() } else { known.join(", ") }
+                    if known.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        known.join(", ")
+                    }
                 ));
             }
             // Rule selection (§9.5): among candidates whose guard is true,
@@ -193,7 +214,11 @@ impl Runner {
             }
             Guard::Cmp(v, op, n) => {
                 let vn = self.var_num(v);
-                let cur = self.heap.get_value(vn).and_then(|x| x.as_num()).unwrap_or(0.0);
+                let cur = self
+                    .heap
+                    .get_value(vn)
+                    .and_then(|x| x.as_num())
+                    .unwrap_or(0.0);
                 let n = n.as_num().unwrap_or(0.0);
                 match op {
                     CmpOp::Lt => cur < n,
@@ -229,21 +254,31 @@ impl Runner {
                     Some(other) => {
                         return Err(format!(
                             "goto *{x}: {x} holds {other:?}, not a @label value"
-                        ))
+                        ));
                     }
-                    None => return Err(format!(
-                        "goto *{x}: {x} has no value — assign it with '{x} = @label' first"
-                    )),
+                    None => {
+                        return Err(format!(
+                            "goto *{x}: {x} has no value — assign it with '{x} = @label' first"
+                        ));
+                    }
                 }
             }
             Op::Call(f) => {
-                let entry = index.fn_entry(f).ok_or_else(|| {
-                    let known: Vec<&str> = program.fns.iter().map(|d| d.name.as_str()).collect();
-                    format!(
-                        "call: unknown fn '{f}' — declared fns: {}",
-                        if known.is_empty() { "(none)".to_string() } else { known.join(", ") }
-                    )
-                })?.to_string();
+                let entry = index
+                    .fn_entry(f)
+                    .ok_or_else(|| {
+                        let known: Vec<&str> =
+                            program.fns.iter().map(|d| d.name.as_str()).collect();
+                        format!(
+                            "call: unknown fn '{f}' — declared fns: {}",
+                            if known.is_empty() {
+                                "(none)".to_string()
+                            } else {
+                                known.join(", ")
+                            }
+                        )
+                    })?
+                    .to_string();
                 // return address = same rule, next op
                 self.heap.call(format!("{}#{}", rule.name, next_pc.1));
                 *next_pc = (entry, 0);
@@ -256,17 +291,21 @@ impl Runner {
                         return Err(format!(
                             "call *{x}: {x} holds {other:?} ({}), not a fn value — assign it with '{x} = fn name' first",
                             other.sort_name()
-                        ))
+                        ));
                     }
                     None => {
                         return Err(format!(
                             "call *{x}: {x} has no value — assign it with '{x} = fn name' first"
-                        ))
+                        ));
                     }
                 };
                 let entry = index
                     .fn_entry(&fname)
-                    .ok_or_else(|| format!("call *{x}: fn '{fname}' is not declared (add 'fn {fname} = label')"))?
+                    .ok_or_else(|| {
+                        format!(
+                            "call *{x}: fn '{fname}' is not declared (add 'fn {fname} = label')"
+                        )
+                    })?
                     .to_string();
                 self.heap.call(format!("{}#{}", rule.name, next_pc.1));
                 *next_pc = (entry, 0);
@@ -275,10 +314,12 @@ impl Runner {
                 match self.heap.ret() {
                     Some(ret) => {
                         // ret address is "rule#opidx"
-                        let (l, i) = ret
-                            .split_once('#')
-                            .ok_or_else(|| format!("internal: bad return address '{ret}' (expected 'label#opidx')"))?;
-                        let i: usize = i.parse().map_err(|_| format!("internal: bad op index in return address '{ret}'"))?;
+                        let (l, i) = ret.split_once('#').ok_or_else(|| {
+                            format!("internal: bad return address '{ret}' (expected 'label#opidx')")
+                        })?;
+                        let i: usize = i.parse().map_err(|_| {
+                            format!("internal: bad op index in return address '{ret}'")
+                        })?;
                         *next_pc = (l.to_string(), i);
                     }
                     None => *next_pc = ("end".to_string(), 0),
@@ -294,7 +335,11 @@ impl Runner {
                     let known: Vec<&str> = program.types.iter().map(|t| t.name.as_str()).collect();
                     return Err(format!(
                         "alloc({v}, {tname}): unknown type '{tname}' — declared types: {}",
-                        if known.is_empty() { "(none — add 'type {tname} = {{ … }}')".to_string() } else { known.join(", ") }
+                        if known.is_empty() {
+                            "(none — add 'type {tname} = {{ … }}')".to_string()
+                        } else {
+                            known.join(", ")
+                        }
                     ));
                 }
                 // Effective fields (inherited + own), from the cached index.
@@ -315,25 +360,25 @@ impl Runner {
             Op::Drop(x) => {
                 let n = self.var_num(x);
                 // matcher-enforced: fails if refs exist or the port is null
-                self.heap
-                    .drop(n)
-                    .map_err(|e| format!("drop({x}): {e}"))?;
+                self.heap.drop(n).map_err(|e| format!("drop({x}): {e}"))?;
             }
             Op::Read(dst, src, f) => {
                 let sn = self.var_num(src);
                 if self.heap.obj_of_var(sn).is_none() {
-                    return Err(format!("read {dst} = {src}.{f}: {src} is null or dangling — no live object (use-after-free blocked)"));
+                    return Err(format!(
+                        "read {dst} = {src}.{f}: {src} is null or dangling — no live object (use-after-free blocked)"
+                    ));
                 }
                 // pointer-field read: dst becomes a ref sharing the field's link
                 let last_seg = f.rsplit('.').next().unwrap_or(f);
-                if let Some(obj_id) = self.heap.obj_of_var(sn) {
-                    if self.field_is_ptr(index, obj_id, last_seg) {
-                        let dn = self.var_num(dst);
-                        self.heap
-                            .borrow_field(dn, obj_id, last_seg)
-                            .map_err(|e| format!("read {dst} = {src}.{f}: {e}"))?;
-                        return Ok(());
-                    }
+                if let Some(obj_id) = self.heap.obj_of_var(sn)
+                    && self.field_is_ptr(index, obj_id, last_seg)
+                {
+                    let dn = self.var_num(dst);
+                    self.heap
+                        .borrow_field(dn, obj_id, last_seg)
+                        .map_err(|e| format!("read {dst} = {src}.{f}: {e}"))?;
+                    return Ok(());
                 }
                 match self.heap.resolve_field(sn, f).cloned() {
                     Some(v) => {
@@ -343,7 +388,7 @@ impl Runner {
                     None => {
                         return Err(format!(
                             "read {dst} = {src}.{f}: no value in field '{f}' (null or unwritten)"
-                        ))
+                        ));
                     }
                 }
             }
@@ -373,26 +418,26 @@ impl Runner {
                         .heap
                         .obj_of_var(sn)
                         .and_then(|o| self.heap.objs.get(&o).and_then(|ob| ob.type_name.clone()));
-                    if let Some(tname) = src_type {
-                        if !index.is_subtype(&tname, &pt) {
-                            return Err(format!(
-                                "write {dst}.{f} = {src}: field '{last_seg}' expects @{pt} (or a subtype) but {src} holds an object of type {tname}"
-                            ));
-                        }
+                    if let Some(tname) = src_type
+                        && !index.is_subtype(&tname, &pt)
+                    {
+                        return Err(format!(
+                            "write {dst}.{f} = {src}: field '{last_seg}' expects @{pt} (or a subtype) but {src} holds an object of type {tname}"
+                        ));
                     }
                     self.heap.set_ptr_field(obj_id, last_seg, sn);
                 } else {
                     let sn = self.var_num(src);
                     if let Some(v) = self.heap.get_value(sn).cloned() {
                         // sort check at runtime
-                        if let Some(decl) = self.field_sort_of(index, obj_id, last_seg) {
-                            if !decl.matches_value(&v) {
-                                return Err(format!(
-                                    "write {dst}.{f} = {v:?}: field '{last_seg}' has sort {}, value has sort {}",
-                                    decl.name(),
-                                    v.sort_name()
-                                ));
-                            }
+                        if let Some(decl) = self.field_sort_of(index, obj_id, last_seg)
+                            && !decl.matches_value(&v)
+                        {
+                            return Err(format!(
+                                "write {dst}.{f} = {v:?}: field '{last_seg}' has sort {}, value has sort {}",
+                                decl.name(),
+                                v.sort_name()
+                            ));
                         }
                         self.heap.write_field(obj_id, last_seg, v);
                     }
@@ -410,20 +455,21 @@ impl Runner {
                     .obj_of_var(dn)
                     .ok_or_else(|| format!("write {dst}.{f} = {val:?}: no object behind {dst}"))?;
                 let last_seg = f.rsplit('.').next().unwrap_or(f);
-                if let Some(sort @ FieldSort::Ptr(_)) = self.field_sort_of(index, obj_id, last_seg) {
+                if let Some(sort @ FieldSort::Ptr(_)) = self.field_sort_of(index, obj_id, last_seg)
+                {
                     return Err(format!(
                         "write {dst}.{f} = {val:?}: field '{last_seg}' is a pointer ({}), assign an object var or null",
                         sort.name()
                     ));
                 }
-                if let Some(decl) = self.field_sort_of(index, obj_id, last_seg) {
-                    if !decl.matches_value(val) {
-                        return Err(format!(
-                            "write {dst}.{f} = {val:?}: field '{last_seg}' has sort {}, value has sort {}",
-                            decl.name(),
-                            val.sort_name()
-                        ));
-                    }
+                if let Some(decl) = self.field_sort_of(index, obj_id, last_seg)
+                    && !decl.matches_value(val)
+                {
+                    return Err(format!(
+                        "write {dst}.{f} = {val:?}: field '{last_seg}' has sort {}, value has sort {}",
+                        decl.name(),
+                        val.sort_name()
+                    ));
                 }
                 self.heap.write_field(obj_id, last_seg, val.clone());
             }
@@ -464,8 +510,14 @@ impl Runner {
             }
             Op::Add(v, val) => {
                 let n = self.var_num(v);
-                let cur = self.heap.get_value(n).and_then(|x| x.as_num()).unwrap_or(0.0);
-                let add = val.as_num().ok_or_else(|| format!("add {v} += {val:?}: rhs must be a number (int or float)"))?;
+                let cur = self
+                    .heap
+                    .get_value(n)
+                    .and_then(|x| x.as_num())
+                    .unwrap_or(0.0);
+                let add = val.as_num().ok_or_else(|| {
+                    format!("add {v} += {val:?}: rhs must be a number (int or float)")
+                })?;
                 let sum = cur + add;
                 let new = if sum.fract() == 0.0 && sum.abs() < 9.0e15 {
                     Value::Int(sum as i64)
@@ -482,13 +534,17 @@ impl Runner {
                         "add {v} += {src}.{f}: {src} is null or dangling — no live object to read '{f}' from (use-after-free blocked)"
                     ));
                 }
-                let cur = self.heap.get_value(n).and_then(|x| x.as_num()).unwrap_or(0.0);
+                let cur = self
+                    .heap
+                    .get_value(n)
+                    .and_then(|x| x.as_num())
+                    .unwrap_or(0.0);
                 let add = match self.heap.resolve_field(sn, f).and_then(|x| x.as_num()) {
                     Some(x) => x,
                     None => {
                         return Err(format!(
                             "add {v} += {src}.{f}: field '{f}' of {src} holds no numeric value (null or non-numeric)"
-                        ))
+                        ));
                     }
                 };
                 let sum = cur + add;
@@ -501,7 +557,9 @@ impl Runner {
             }
             // sugar ops never reach the runner — desugar first
             Op::If { .. } | Op::While { .. } => {
-                return Err("internal: if/while sugar op reached the runner (desugar first)".into())
+                return Err(
+                    "internal: if/while sugar op reached the runner (desugar first)".into(),
+                );
             }
         }
         Ok(())

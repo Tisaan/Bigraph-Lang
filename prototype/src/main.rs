@@ -96,12 +96,18 @@ fn main() -> ExitCode {
         let program = sugar::desugar(&parsed);
         if std::env::var("LB_DUMP").is_ok() {
             for r in &program.rules {
-                eprintln!("rule {} inv={:?} guard={:?} effect={:?}", r.name, r.inv, r.guard, r.effect);
+                eprintln!(
+                    "rule {} inv={:?} guard={:?} effect={:?}",
+                    r.name, r.inv, r.guard, r.effect
+                );
             }
         }
         let check = checker::check(&program);
         if std::env::var("LB_DUMP").is_ok() {
-            eprintln!("check: {:?}", check.as_ref().map(|_| ()).map_err(|e| e.len()));
+            eprintln!(
+                "check: {:?}",
+                check.as_ref().map(|_| ()).map_err(|e| e.len())
+            );
         }
         let should_pass = !name.contains("must fail");
         match (&check, should_pass) {
@@ -167,7 +173,10 @@ fn run_named(src: &str, name: &str) -> ExitCode {
     let program = sugar::desugar(&parsed);
     if std::env::var("LB_DUMP").is_ok() {
         for r in &program.rules {
-            eprintln!("rule {} inv={:?} guard={:?} effect={:?}", r.name, r.inv, r.guard, r.effect);
+            eprintln!(
+                "rule {} inv={:?} guard={:?} effect={:?}",
+                r.name, r.inv, r.guard, r.effect
+            );
         }
     }
     match checker::check(&program) {
@@ -183,13 +192,20 @@ fn run_named(src: &str, name: &str) -> ExitCode {
     let entry = if program.rules.iter().any(|r| r.name == "start") {
         "start"
     } else {
-        &program.rules.first().map(|r| r.name.clone()).unwrap_or_else(|| "end".into())
+        &program
+            .rules
+            .first()
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| "end".into())
     };
-    let mut r = runner::Runner::new(&entry);
+    let mut r = runner::Runner::new(entry);
     match r.run(&program, 100_000) {
         Ok(msg) => {
             println!("dynamic: {msg}");
-            if let Some(acc) = r.heap.get_value(*r.vars.get(&(0, "acc".to_string())).unwrap_or(&0)) {
+            if let Some(acc) = r
+                .heap
+                .get_value(*r.vars.get(&(0, "acc".to_string())).unwrap_or(&0))
+            {
                 println!("acc = {acc:?}");
             }
             ExitCode::SUCCESS

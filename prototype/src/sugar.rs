@@ -65,7 +65,12 @@ fn desugar_rule_ops_guarded(
     }
 
     /// Append a `goto target` to the last rule named `label` (avoids duplicate labels).
-    fn append_goto(rules: &mut Vec<Rule>, label: &str, target: String, inv: Option<Vec<InvConstraint>>) {
+    fn append_goto(
+        rules: &mut Vec<Rule>,
+        label: &str,
+        target: String,
+        inv: Option<Vec<InvConstraint>>,
+    ) {
         if let Some(r) = rules.iter_mut().rev().find(|r| r.name == label) {
             r.effect.push(Op::Goto(target));
             if r.inv.is_none() {
@@ -81,7 +86,6 @@ fn desugar_rule_ops_guarded(
         }
     }
 
-
     for op in ops {
         match op {
             Op::If { cond, then, els } => {
@@ -89,7 +93,14 @@ fn desugar_rule_ops_guarded(
                 let end = fresh(ctr, "ifend");
                 let then_lbl = fresh(ctr, "then");
                 let else_lbl = fresh(ctr, "else");
-                flush(&mut rules, &cur_label, &mut acc, inv, &mut cur_guard, Some(disp.clone()));
+                flush(
+                    &mut rules,
+                    &cur_label,
+                    &mut acc,
+                    inv,
+                    &mut cur_guard,
+                    Some(disp.clone()),
+                );
                 // dispatch: cond → then, else → else. Each dispatch rule gets a
                 // distinct rule name but shares the at() label via the guard.
                 let disp_t = fresh(ctr, "if_t");
@@ -129,7 +140,14 @@ fn desugar_rule_ops_guarded(
                 let head = fresh(ctr, "while");
                 let end = fresh(ctr, "wend");
                 let body_lbl = fresh(ctr, "wbody");
-                flush(&mut rules, &cur_label, &mut acc, inv, &mut cur_guard, Some(head.clone()));
+                flush(
+                    &mut rules,
+                    &cur_label,
+                    &mut acc,
+                    inv,
+                    &mut cur_guard,
+                    Some(head.clone()),
+                );
                 let loop_inv = winv.clone().or_else(|| inv.clone());
                 let head_t = fresh(ctr, "while_t");
                 let head_e = fresh(ctr, "while_e");
@@ -172,10 +190,10 @@ pub fn desugar(program: &Program) -> Program {
     let mut prog = program.clone();
     for r in &mut prog.rules {
         for op in &mut r.effect {
-            if let Op::AllocTyped(v, t) = op {
-                if !prog.types.iter().any(|td| &td.name == t) {
-                    *op = Op::Alloc2(v.clone(), vec![t.clone()]);
-                }
+            if let Op::AllocTyped(v, t) = op
+                && !prog.types.iter().any(|td| &td.name == t)
+            {
+                *op = Op::Alloc2(v.clone(), vec![t.clone()]);
             }
         }
     }
@@ -200,7 +218,11 @@ pub fn desugar(program: &Program) -> Program {
             name: "start".into(),
             inv: None,
             guard: Guard::At("start".into()),
-            effect: vec![Op::Goto(out.first().map(|r| r.name.clone()).unwrap_or_else(|| "end".into()))],
+            effect: vec![Op::Goto(
+                out.first()
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| "end".into()),
+            )],
         });
     }
     if !has_end {
@@ -244,7 +266,10 @@ fn infer_inv(mut p: Program) -> Program {
         }
         let mut inv: Vec<InvConstraint> = Vec::new();
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let push_kind = |inv: &mut Vec<InvConstraint>, seen: &mut std::collections::HashSet<String>, v: &str, k: VarKind| {
+        let push_kind = |inv: &mut Vec<InvConstraint>,
+                         seen: &mut std::collections::HashSet<String>,
+                         v: &str,
+                         k: VarKind| {
             if seen.insert(v.to_string()) {
                 inv.push(InvConstraint::Kind(v.to_string(), k));
             }

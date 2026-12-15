@@ -53,8 +53,7 @@ impl ProgramIndex {
             .collect();
 
         // --- types: effective fields, subtyping ---
-        let type_names: HashSet<String> =
-            program.types.iter().map(|t| t.name.clone()).collect();
+        let type_names: HashSet<String> = program.types.iter().map(|t| t.name.clone()).collect();
         let bases: HashMap<String, Option<String>> = program
             .types
             .iter()

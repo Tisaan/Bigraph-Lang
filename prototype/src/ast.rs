@@ -122,14 +122,14 @@ impl FieldSort {
     /// (result of `+=`, could be int or float) fits `float` but not `int`;
     /// `Top` (unknown) fits nothing — typed fields demand a provable sort.
     pub fn matches_sort(&self, s: Sort) -> bool {
-        match (self, s) {
-            (FieldSort::Int, Sort::Int) => true,
-            (FieldSort::Float, Sort::Int | Sort::Float | Sort::Num) => true,
-            (FieldSort::Str, Sort::Str) => true,
-            (FieldSort::Bool, Sort::Bool) => true,
-            (FieldSort::Sym, Sort::Sym) => true,
-            _ => false,
-        }
+        matches!(
+            (self, s),
+            (FieldSort::Int, Sort::Int)
+                | (FieldSort::Float, Sort::Int | Sort::Float | Sort::Num)
+                | (FieldSort::Str, Sort::Str)
+                | (FieldSort::Bool, Sort::Bool)
+                | (FieldSort::Sym, Sort::Sym)
+        )
     }
 }
 
@@ -148,7 +148,7 @@ pub enum Sort {
     Fn,
     /// numeric result of `+=` — int or float, not further distinguished
     Num,
-    /// unknown (join of different sorts, or never assigned a known value) 
+    /// unknown (join of different sorts, or never assigned a known value)
     Top,
 }
 
@@ -166,11 +166,7 @@ impl Sort {
     }
 
     pub fn join(a: Sort, b: Sort) -> Sort {
-        if a == b {
-            a
-        } else {
-            Sort::Top
-        }
+        if a == b { a } else { Sort::Top }
     }
 
     pub fn name(&self) -> &'static str {
@@ -287,26 +283,34 @@ pub enum Grade {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {
-    Goto(String),       // goto label (literal)
-    GotoVar(String),    // goto *x — jump to label held in var x
-    Call(String),       // call fn — push frame + return address, jump to entry
-    CallVar(String),    // call *x — call the fn held in var x (first-class fn)
-    Ret,                // ret — pop frame, resume at return address
-    Alloc2(String, Vec<String>),   // alloc(x, f1, f2, …) — anonymous shape
-    AllocTyped(String, String),    // alloc(x, T) — object of custom type T
-    Borrow(String, String),        // y := &x
-    Read(String, String, String),  // y := x.field
-    Write(String, String, String),// x.field := y (data field, or pointer field if the type says @T)
+    Goto(String),                      // goto label (literal)
+    GotoVar(String),                   // goto *x — jump to label held in var x
+    Call(String),                      // call fn — push frame + return address, jump to entry
+    CallVar(String),                   // call *x — call the fn held in var x (first-class fn)
+    Ret,                               // ret — pop frame, resume at return address
+    Alloc2(String, Vec<String>),       // alloc(x, f1, f2, …) — anonymous shape
+    AllocTyped(String, String),        // alloc(x, T) — object of custom type T
+    Borrow(String, String),            // y := &x
+    Read(String, String, String),      // y := x.field
+    Write(String, String, String), // x.field := y (data field, or pointer field if the type says @T)
     WriteLit(String, String, Value), // x.field := <literal> (sugar)
-    WriteNull(String, String),      // x.field := null (pointer field)
+    WriteNull(String, String),     // x.field := null (pointer field)
     Move(String, String),          // y := move x
     MoveField(String, String, String), // y := move x.f.g — move out of a pointer field path
     Drop(String),
     Set(String, Value),
-    Add(String, Value), // numeric only, checked
+    Add(String, Value),                    // numeric only, checked
     AddFieldConst(String, String, String), // acc += h.next.val (v1 sugar)
     /// Sugar: desugars to dispatch rules (see sugar.rs).
-    If { cond: Box<Guard>, then: Vec<Op>, els: Vec<Op> },
+    If {
+        cond: Box<Guard>,
+        then: Vec<Op>,
+        els: Vec<Op>,
+    },
     /// Sugar: `while [inv: ...] (cond) { body }` → self-referential rule.
-    While { cond: Box<Guard>, body: Vec<Op>, inv: Option<Vec<InvConstraint>> },
+    While {
+        cond: Box<Guard>,
+        body: Vec<Op>,
+        inv: Option<Vec<InvConstraint>>,
+    },
 }

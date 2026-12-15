@@ -58,3 +58,8 @@ dead-state check are implemented — see the AS-BUILT log in the idea doc.
 Not yet done: machine-checked (Rocq) proof of the core calculus, SMT-inferred loop
 invariants, I/O, concurrency, arrays/bounds, cycle GC. See §10 of the idea doc and
 `prototype/README.md` → Known v1 limitations.
+
+## Releases
+
+- **v0.1.0** (2026-12-15) — first tagged prototype release. See
+  [`CHANGELOG.md`](CHANGELOG.md) for the contents and fixes.

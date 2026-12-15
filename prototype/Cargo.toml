@@ -2,6 +2,8 @@
 name = "lambda_bigraph"
 version = "0.1.0"
 edition = "2024"
+description = "λ-bigraph: a rule-based systems-language prototype with pattern-matched memory safety"
+readme = "README.md"
 
 [dependencies]
 z3 = "0.12"

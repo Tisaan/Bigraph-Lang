@@ -12,9 +12,9 @@ pub use crate::ast::Value;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Port {
-    Own(Name),          // own(x) port of local var x
-    Ref(Name),          // ref(x) port
-    SelfOf(Name),       // obj's self port, keyed by obj id
+    Own(Name),           // own(x) port of local var x
+    Ref(Name),           // ref(x) port
+    SelfOf(Name),        // obj's self port, keyed by obj id
     Field(Name, String), // obj id, field name
 }
 
@@ -39,7 +39,6 @@ pub struct Frame {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Heap {
     // Default = empty heap (used as fixpoint seed)
-
     pub frames: Vec<Frame>, // stack; frames[0] is top-level (ret = None)
     pub objs: HashMap<Name, Obj>,
     /// link id -> set of ports. Empty sets are dead and ignored.
@@ -99,16 +98,13 @@ impl Heap {
     /// Object id behind var's own OR ref port (a borrow reads through ref).
     pub fn obj_of_var(&self, var: Name) -> Option<Name> {
         for p in [Port::Own(var), Port::Ref(var)] {
-            if let Some(li) = self.link_of(&p) {
-                if let Some(id) = self.links[li]
-                    .iter()
-                    .find_map(|q| match q {
-                        Port::SelfOf(id) => Some(*id),
-                        _ => None,
-                    })
-                {
-                    return Some(id);
-                }
+            if let Some(li) = self.link_of(&p)
+                && let Some(id) = self.links[li].iter().find_map(|q| match q {
+                    Port::SelfOf(id) => Some(*id),
+                    _ => None,
+                })
+            {
+                return Some(id);
             }
         }
         None
@@ -118,12 +114,10 @@ impl Heap {
     /// object, return that object's id; else None (field is null).
     pub fn follow_ptr_field(&self, obj_id: Name, f: &str) -> Option<Name> {
         let li = self.link_of(&Port::Field(obj_id, f.to_string()))?;
-        self.links[li]
-            .iter()
-            .find_map(|p| match p {
-                Port::SelfOf(id) => Some(*id),
-                _ => None,
-            })
+        self.links[li].iter().find_map(|p| match p {
+            Port::SelfOf(id) => Some(*id),
+            _ => None,
+        })
     }
 
     /// Is field `f` of obj `obj_id` a live pointer (non-null)?
@@ -154,9 +148,10 @@ impl Heap {
 
     /// call: push a new frame with return address `ret`.
     pub fn call(&mut self, ret: String) {
-        let mut f = Frame::default();
-        f.ret = Some(ret);
-        self.frames.push(f);
+        self.frames.push(Frame {
+            ret: Some(ret),
+            ..Frame::default()
+        });
     }
 
     /// ret: pop the frame; returns the return address of the popped frame.
@@ -242,9 +237,21 @@ impl Heap {
     }
 
     /// Allocate an object, optionally of a named custom type.
-    pub fn alloc_typed(&mut self, var: Name, fields: Vec<String>, type_name: Option<String>) -> Name {
+    pub fn alloc_typed(
+        &mut self,
+        var: Name,
+        fields: Vec<String>,
+        type_name: Option<String>,
+    ) -> Name {
         let id = self.fresh();
-        self.objs.insert(id, Obj { id, fields: fields.clone(), type_name });
+        self.objs.insert(
+            id,
+            Obj {
+                id,
+                fields: fields.clone(),
+                type_name,
+            },
+        );
         self.new_link_with([Port::Own(var), Port::SelfOf(id)]);
         for f in &fields {
             self.new_link_with([Port::Field(id, f.clone())]);
@@ -276,7 +283,11 @@ impl Heap {
         }
         let obj_id = match members.iter().find(|q| matches!(q, Port::SelfOf(_))) {
             Some(Port::SelfOf(id)) => *id,
-            _ => return Err(format!("drop(own port {var}): dangling — no live selfOf object on the link (use-after-free blocked, §2)")),
+            _ => {
+                return Err(format!(
+                    "drop(own port {var}): dangling — no live selfOf object on the link (use-after-free blocked, §2)"
+                ));
+            }
         };
         if let Some(obj) = self.objs.remove(&obj_id) {
             for f in &obj.fields {
@@ -315,9 +326,9 @@ impl Heap {
             .obj_of_var(src_var)
             .ok_or_else(|| format!("move {src_var}.{path}: {src_var} is null"))?;
         for seg in &parts[..parts.len() - 1] {
-            obj = self
-                .follow_ptr_field(obj, seg)
-                .ok_or_else(|| format!("move {src_var}.{path}: intermediate field '{seg}' is null"))?;
+            obj = self.follow_ptr_field(obj, seg).ok_or_else(|| {
+                format!("move {src_var}.{path}: intermediate field '{seg}' is null")
+            })?;
         }
         let f = parts[parts.len() - 1];
         // If dst == src (h = move h.next), the old handle is consumed by the
@@ -330,7 +341,9 @@ impl Heap {
         }
         let fli = self
             .link_of(&Port::Field(obj, f.to_string()))
-            .ok_or_else(|| format!("move {src_var}.{path}: field '{f}' is null — nothing to move"))?;
+            .ok_or_else(|| {
+                format!("move {src_var}.{path}: field '{f}' is null — nothing to move")
+            })?;
         let members = self.links[fli].clone();
         let target_own = members.iter().find_map(|p| match p {
             Port::Own(t) => Some(*t),
@@ -369,7 +382,11 @@ impl Heap {
 
     pub fn borrow(&mut self, y: Name, x: Name) -> Result<(), String> {
         let px = Port::Own(x);
-        let li = self.link_of(&px).ok_or_else(|| format!("borrow(ref port {y}, own port {x}): own({x}) is null — cannot borrow a null handle"))?;
+        let li = self.link_of(&px).ok_or_else(|| {
+            format!(
+                "borrow(ref port {y}, own port {x}): own({x}) is null — cannot borrow a null handle"
+            )
+        })?;
         self.join(Port::Ref(y), li); // ref(y) joins x's link — grade goes 1 → ω
         self.frame_mut().refs.insert(y);
         Ok(())

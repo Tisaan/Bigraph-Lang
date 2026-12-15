@@ -153,7 +153,7 @@ fn lex(src: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
                                 return Err(format!(
                                     "{}: unterminated string literal (escape at end of input)",
                                     loc(off)
-                                ))
+                                ));
                             }
                         },
                         Some((_, c)) => s.push(c),
@@ -177,7 +177,10 @@ fn lex(src: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
                     }
                 }
                 if s.is_empty() {
-                    return Err(format!("{}: empty symbol literal (expected 'name)", loc(off)));
+                    return Err(format!(
+                        "{}: empty symbol literal (expected 'name)",
+                        loc(off)
+                    ));
                 }
                 toks.push(Tok::Sym(s));
                 offs.push(off);
@@ -285,7 +288,10 @@ fn lex(src: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
                     }
                 }
                 if s.is_empty() {
-                    return Err(format!("{}: '@' must be followed by a label name", loc(off)));
+                    return Err(format!(
+                        "{}: '@' must be followed by a label name",
+                        loc(off)
+                    ));
                 }
                 toks.push(Tok::Label(s));
                 offs.push(off);
@@ -390,10 +396,7 @@ impl Parser {
         let loc = self.loc();
         match self.next() {
             Tok::Ident(s) => Ok(s),
-            t => Err(self.err_at(
-                &loc,
-                format!("expected identifier, got {}", tok_desc(&t)),
-            )),
+            t => Err(self.err_at(&loc, format!("expected identifier, got {}", tok_desc(&t)))),
         }
     }
     #[allow(dead_code)]
@@ -425,7 +428,12 @@ impl Parser {
                 rules.push(self.parse_rule()?);
             }
         }
-        Ok(Program { rules, fns, types, priorities })
+        Ok(Program {
+            rules,
+            fns,
+            types,
+            priorities,
+        })
     }
 
     /// `priority lbl : r1 > r2 > …` — explicit rule priority for one state
@@ -494,7 +502,11 @@ impl Parser {
             }
         }
         self.eat_punct('}')?;
-        Ok(TypeDecl { name, extends, fields })
+        Ok(TypeDecl {
+            name,
+            extends,
+            fields,
+        })
     }
 
     fn parse_rule(&mut self) -> PResult<Rule> {
@@ -516,7 +528,12 @@ impl Parser {
         self.eat_punct('>')?; // =>
         let effect = self.parse_ops()?;
         self.eat_punct('}')?;
-        Ok(Rule { name, inv, guard, effect })
+        Ok(Rule {
+            name,
+            inv,
+            guard,
+            effect,
+        })
     }
 
     fn parse_inv_list(&mut self) -> PResult<Vec<InvConstraint>> {
@@ -1128,8 +1145,14 @@ mod tests {
         }
         let mut eqs = Vec::new();
         eq_atoms(&p.rules[0].guard, &mut eqs);
-        assert!(eqs.iter().any(|(v, val)| *v == "x" && **val == Value::Int(1)));
-        assert!(eqs.iter().any(|(v, val)| *v == "s" && **val == Value::Str("hi".into())));
+        assert!(
+            eqs.iter()
+                .any(|(v, val)| *v == "x" && **val == Value::Int(1))
+        );
+        assert!(
+            eqs.iter()
+                .any(|(v, val)| *v == "s" && **val == Value::Str("hi".into()))
+        );
 
         let err = parse("rule start { when at(start) && x = 1 => goto(end) }").unwrap_err();
         assert!(err.contains("equality in a guard is '=='"), "{err}");
@@ -1142,14 +1165,22 @@ mod tests {
         )
         .expect("== null and borrow sugar must parse");
         assert!(format!("{:?}", p.rules[0].guard).contains("IsNull(\"h.next\")"));
-        assert!(p.rules[0].effect.iter().any(|op| matches!(op, Op::Borrow(r, h) if r == "r" && h == "h")));
+        assert!(
+            p.rules[0]
+                .effect
+                .iter()
+                .any(|op| matches!(op, Op::Borrow(r, h) if r == "r" && h == "h"))
+        );
 
         for src in [
             "rule start { when at(start) && h.next = null => goto(end) }",
             "rule start { when at(start) => if (x = 1) { goto(end) } }",
         ] {
             let err = parse(src).unwrap_err();
-            assert!(err.contains("equality in a") && err.contains("'=='"), "{err}");
+            assert!(
+                err.contains("equality in a") && err.contains("'=='"),
+                "{err}"
+            );
         }
     }
 

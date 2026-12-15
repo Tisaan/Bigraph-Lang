@@ -22,6 +22,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 /// - `alive`: own vars whose target object is known live (join = intersection,
 ///   conservative: drop requires alive)
 /// - `lit`: known literal values (join = keep only if equal, else ⊤)
+///
 /// The heap is kept for field values / structure but never joined directly.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Summary {
@@ -103,7 +104,12 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
                         if program.types.is_empty() {
                             "(none)".to_string()
                         } else {
-                            program.types.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", ")
+                            program
+                                .types
+                                .iter()
+                                .map(|t| t.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
                         }
                     ));
                     break;
@@ -115,13 +121,13 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
     // field sorts referencing types must name a declared type
     for td in &program.types {
         for (f, s) in &td.fields {
-            if let FieldSort::Ptr(pt) = s {
-                if program.type_decl(pt).is_none() {
-                    errors.push(format!(
-                        "type {}: field '{f}: @{pt}' references unknown type '{pt}'",
-                        td.name
-                    ));
-                }
+            if let FieldSort::Ptr(pt) = s
+                && program.type_decl(pt).is_none()
+            {
+                errors.push(format!(
+                    "type {}: field '{f}: @{pt}' references unknown type '{pt}'",
+                    td.name
+                ));
             }
         }
     }
@@ -195,10 +201,7 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
             let r = &program.rules[ri];
             let mut ctx = in_sum.clone();
             if std::env::var("LB_TRACE").is_ok() && !ctx.sorts.is_empty() {
-                eprintln!(
-                    "check rule {} at {label}: in sorts={:?}",
-                    r.name, ctx.sorts
-                );
+                eprintln!("check rule {} at {label}: in sorts={:?}", r.name, ctx.sorts);
             }
             // verify inv: annotation against the actual incoming summary,
             // except at the seeded entry label where inv IS the seed.
@@ -212,10 +215,7 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
             let mut ok = true;
             for (opi, op) in r.effect.iter().enumerate() {
                 if let Err(e) = check_op(&mut ctx, op, program) {
-                    let msg = format!(
-                        "rule {} (at {label}, op #{} {:?}): {e}",
-                        r.name, opi, op
-                    );
+                    let msg = format!("rule {} (at {label}, op #{} {:?}): {e}", r.name, opi, op);
                     // the fixpoint may revisit a rule with a richer summary and
                     // report the same op twice — dedupe identical messages
                     if !errors.contains(&msg) {
@@ -271,7 +271,10 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
                         ];
                         eprintln!(
                             "    changed {target}: differs in {:?}",
-                            why.iter().filter(|(_, d)| *d).map(|(n, _)| *n).collect::<Vec<_>>()
+                            why.iter()
+                                .filter(|(_, d)| *d)
+                                .map(|(n, _)| *n)
+                                .collect::<Vec<_>>()
                         );
                     }
                     *slot = merged;
@@ -425,20 +428,24 @@ fn join(a: &Summary, b: &Summary) -> Summary {
     // grades: max over union of keys
     let mut keys: HashSet<&String> = a.grades.keys().chain(b.grades.keys()).collect();
     for k in keys.drain() {
-        let g = a.grades.get(k).copied().unwrap_or(0).max(b.grades.get(k).copied().unwrap_or(0));
+        let g = a
+            .grades
+            .get(k)
+            .copied()
+            .unwrap_or(0)
+            .max(b.grades.get(k).copied().unwrap_or(0));
         if g > 0 {
             out.grades.insert(k.clone(), g);
         }
     }
     // also fold heap-derived grades for vars not in grades maps
     for (name, _) in out.vals.clone() {
-        if !out.grades.contains_key(&name) {
-            let ga = a.grade_of_var(&name);
-            let gb = b.grade_of_var(&name);
-            let g = ga.max(gb);
-            if g > 0 {
-                out.grades.insert(name, g);
+        let g = a.grade_of_var(&name).max(b.grade_of_var(&name));
+        match out.grades.entry(name) {
+            std::collections::hash_map::Entry::Vacant(e) if g > 0 => {
+                e.insert(g);
             }
+            _ => {}
         }
     }
     // alive: intersection over own vars. A var dropped on *any* incoming
@@ -496,44 +503,36 @@ fn join(a: &Summary, b: &Summary) -> Summary {
 /// Seed a summary from an inv: annotation (kinds allocate fresh heap vars).
 fn seed_inv(ctx: &mut Summary, inv: &[InvConstraint]) {
     for c in inv {
-        match c {
-            InvConstraint::Kind(v, k) => {
-                let n = ctx.heap.fresh();
-                ctx.vals.insert(v.clone(), n);
-                ctx.kinds.insert(v.clone(), *k);
-                match k {
-                    VarKind::Own => {
-                        ctx.heap.alloc(n, vec!["next".into(), "val".into()]);
-                        ctx.grades.insert(v.clone(), 1);
-                        ctx.alive.insert(v.clone());
-                    }
-                    VarKind::Ref => {
-                        ctx.heap.frame_mut().refs.insert(n);
-                    }
-                    VarKind::Const => {
-                        ctx.heap.frame_mut().consts.insert(n);
-                    }
-                    VarKind::Label => {
-                        ctx.heap.frame_mut().labels.insert(n);
-                    }
-                    VarKind::Fn => {
-                        ctx.heap.frame_mut().consts.insert(n);
-                    }
+        if let InvConstraint::Kind(v, k) = c {
+            let n = ctx.heap.fresh();
+            ctx.vals.insert(v.clone(), n);
+            ctx.kinds.insert(v.clone(), *k);
+            match k {
+                VarKind::Own => {
+                    ctx.heap.alloc(n, vec!["next".into(), "val".into()]);
+                    ctx.grades.insert(v.clone(), 1);
+                    ctx.alive.insert(v.clone());
+                }
+                VarKind::Ref => {
+                    ctx.heap.frame_mut().refs.insert(n);
+                }
+                VarKind::Const => {
+                    ctx.heap.frame_mut().consts.insert(n);
+                }
+                VarKind::Label => {
+                    ctx.heap.frame_mut().labels.insert(n);
+                }
+                VarKind::Fn => {
+                    ctx.heap.frame_mut().consts.insert(n);
                 }
             }
-            _ => {}
         }
     }
 }
 
 /// Declared sort of field `f` of obj `obj_id`, if the object's type declares
 /// it (effective fields: inherited from the `extends` chain, own overrides).
-fn field_sort_of(
-    program: &Program,
-    heap: &Heap,
-    obj_id: u32,
-    f: &str,
-) -> Option<FieldSort> {
+fn field_sort_of(program: &Program, heap: &Heap, obj_id: u32, f: &str) -> Option<FieldSort> {
     let tname = heap.objs.get(&obj_id)?.type_name.as_ref()?;
     program
         .effective_fields(tname)
@@ -546,12 +545,15 @@ fn field_sort_of(
 /// (unjoined) abstract heap, then from the lattice-level `types` map, which
 /// survives joins. Returns `None` when the type is statically unknown (⊤).
 fn type_of_var(program: &Program, ctx: &Summary, var: &str) -> Option<String> {
-    if let Some(&n) = ctx.vals.get(var) {
-        if let Some(obj_id) = ctx.heap.obj_of_var(n) {
-            if let Some(t) = ctx.heap.objs.get(&obj_id).and_then(|o| o.type_name.as_ref()) {
-                return Some(t.clone());
-            }
-        }
+    if let Some(&n) = ctx.vals.get(var)
+        && let Some(obj_id) = ctx.heap.obj_of_var(n)
+        && let Some(t) = ctx
+            .heap
+            .objs
+            .get(&obj_id)
+            .and_then(|o| o.type_name.as_ref())
+    {
+        return Some(t.clone());
     }
     let t = ctx.types.get(var)?;
     // only trust names that reference a declared type
@@ -564,12 +566,7 @@ fn type_of_var(program: &Program, ctx: &Summary, var: &str) -> Option<String> {
 
 /// Declared sort of field `f` of the object owned by var `var`, resolved via
 /// the heap or the lattice `types` map.
-fn field_sort_of_var(
-    program: &Program,
-    ctx: &Summary,
-    var: &str,
-    f: &str,
-) -> Option<FieldSort> {
+fn field_sort_of_var(program: &Program, ctx: &Summary, var: &str, f: &str) -> Option<FieldSort> {
     let tname = type_of_var(program, ctx, var)?;
     program
         .effective_fields(&tname)
@@ -590,12 +587,12 @@ fn verify_inv(ctx: &mut Summary, inv: &[InvConstraint], rule: &str, errors: &mut
     for c in inv {
         match c {
             InvConstraint::Kind(v, k) => {
-                if let Some(have) = ctx.kinds.get(v) {
-                    if have != k {
-                        errors.push(format!(
+                if let Some(have) = ctx.kinds.get(v)
+                    && have != k
+                {
+                    errors.push(format!(
                             "rule {rule}: inv: says '{v}:{k:?}' but the incoming flow says '{v}:{have:?}' — fix the inv: annotation or the ops that produce {v}"
                         ));
-                    }
                 }
             }
             InvConstraint::Grade(v, g) => {
@@ -617,7 +614,8 @@ fn verify_inv(ctx: &mut Summary, inv: &[InvConstraint], rule: &str, errors: &mut
                 // seed the grade into the summary too
                 match g {
                     Grade::Linear => {
-                        ctx.grades.insert(v.clone(), ctx.grades.get(v).copied().unwrap_or(1).max(1));
+                        ctx.grades
+                            .insert(v.clone(), ctx.grades.get(v).copied().unwrap_or(1).max(1));
                     }
                     Grade::Shared => {
                         ctx.grades.insert(v.clone(), 2);
@@ -638,7 +636,9 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program) -> Result<(), String>
             Some(k) => Err(format!(
                 "goto *{x}: {x} holds a {k:?}, not a label — assign it with '{x} = @label' first"
             )),
-            None => Err(format!("goto *{x}: {x} is never assigned a label on this path")),
+            None => Err(format!(
+                "goto *{x}: {x} is never assigned a label on this path"
+            )),
         },
         Op::Call(f) => {
             if !fns.iter().any(|d| d.name == *f) {
@@ -662,16 +662,16 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program) -> Result<(), String>
                     Some(Value::Fn(f)) => Err(format!(
                         "call *{x}: holds fn '{f}' but no 'fn {f} = label' declaration exists"
                     )),
-                    Some(other) => Err(format!(
-                        "call *{x}: holds {other:?}, not a fn value"
-                    )),
+                    Some(other) => Err(format!("call *{x}: holds {other:?}, not a fn value")),
                     None => Ok(()), // fn name not statically known — runtime will check
                 }
             }
             Some(k) => Err(format!(
                 "call *{x}: {x} holds a {k:?}, not a fn — assign it with '{x} = fn name' first"
             )),
-            None => Err(format!("call *{x}: {x} is never assigned a fn on this path")),
+            None => Err(format!(
+                "call *{x}: {x} is never assigned a fn on this path"
+            )),
         },
         Op::Alloc2(v, fields) => {
             let n = ctx.var_num(v, VarKind::Own);
@@ -716,8 +716,13 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program) -> Result<(), String>
                     None => {
                         return Err(format!(
                             "type {tname}: extends unknown type '{b}' — declared types: {}",
-                            program.types.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", ")
-                        ))
+                            program
+                                .types
+                                .iter()
+                                .map(|t| t.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
                     }
                     Some(bt) => base = bt.extends.as_deref(),
                 }
@@ -725,12 +730,12 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program) -> Result<(), String>
             // validate field sorts reference declared types (effective fields,
             // so inherited pointer fields are checked too)
             for (fname, sort) in program.effective_fields(tname) {
-                if let FieldSort::Ptr(pt) = &sort {
-                    if program.type_decl(pt).is_none() {
-                        return Err(format!(
-                            "type {tname}: field '{fname}: @{pt}' references unknown type '{pt}'"
-                        ));
-                    }
+                if let FieldSort::Ptr(pt) = &sort
+                    && program.type_decl(pt).is_none()
+                {
+                    return Err(format!(
+                        "type {tname}: field '{fname}: @{pt}' references unknown type '{pt}'"
+                    ));
                 }
             }
             let n = ctx.var_num(v, VarKind::Own);
@@ -778,8 +783,12 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program) -> Result<(), String>
             let grade = ctx.grade_of_var(x);
             if grade != 1 {
                 let why = match grade {
-                    0 => format!("the own port is null — {x} was never allocated or already dropped"),
-                    _ => format!("a reference on {x} is still live (borrow or pointer field obj.f, possibly on some incoming path) — the link is shared (ω), so drop cannot fire"),
+                    0 => {
+                        format!("the own port is null — {x} was never allocated or already dropped")
+                    }
+                    _ => format!(
+                        "a reference on {x} is still live (borrow or pointer field obj.f, possibly on some incoming path) — the link is shared (ω), so drop cannot fire"
+                    ),
                 };
                 return Err(format!(
                     "drop({x}): link grade is {}, need exactly 1 (linear). {why}",
@@ -878,12 +887,12 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program) -> Result<(), String>
                     // compile-time check: the pointee's type must be a SUBTYPE
                     // of the field's declared target type @pt — via heap or `types`
                     let src_type = type_of_var(program, ctx, src);
-                    if let Some(tname) = src_type {
-                        if !program.is_subtype(&tname, &pt) {
-                            return Err(format!(
-                                "write {dst}.{field} = {src}: field '{last_seg}' expects @{pt} (or a subtype) but {src} holds an object of type {tname}"
-                            ));
-                        }
+                    if let Some(tname) = src_type
+                        && !program.is_subtype(&tname, &pt)
+                    {
+                        return Err(format!(
+                            "write {dst}.{field} = {src}: field '{last_seg}' expects @{pt} (or a subtype) but {src} holds an object of type {tname}"
+                        ));
                     }
                     if let Some(obj_id) = obj_id {
                         ctx.heap.set_ptr_field(obj_id, last_seg, sn);
@@ -909,17 +918,17 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program) -> Result<(), String>
                             s.name()
                         ));
                     }
-                    if let (Some(obj_id), Some(&sn)) = (obj_id, ctx.vals.get(src)) {
-                        if let Some(v) = ctx.heap.get_value(sn).cloned() {
-                            ctx.heap.write_field(obj_id, last_seg, v);
-                        }
+                    if let (Some(obj_id), Some(&sn)) = (obj_id, ctx.vals.get(src))
+                        && let Some(v) = ctx.heap.get_value(sn).cloned()
+                    {
+                        ctx.heap.write_field(obj_id, last_seg, v);
                     }
                 }
                 None => {
-                    if let (Some(obj_id), Some(&sn)) = (obj_id, ctx.vals.get(src)) {
-                        if let Some(v) = ctx.heap.get_value(sn).cloned() {
-                            ctx.heap.write_field(obj_id, last_seg, v);
-                        }
+                    if let (Some(obj_id), Some(&sn)) = (obj_id, ctx.vals.get(src))
+                        && let Some(v) = ctx.heap.get_value(sn).cloned()
+                    {
+                        ctx.heap.write_field(obj_id, last_seg, v);
                     }
                 }
             }
@@ -981,7 +990,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program) -> Result<(), String>
                     return Err(format!(
                         "write {dst}.{field} = null: field '{last_seg}' is a data field of sort {}, not a pointer — null only applies to @T fields",
                         sort.name()
-                    ))
+                    ));
                 }
                 None => {
                     if let Some(obj_id) = obj_id {
@@ -1025,12 +1034,12 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program) -> Result<(), String>
             // In the abstract heap the field link may be absent (lattice-level
             // var); perform the move only when the heap knows the structure,
             // otherwise just rewire the own ports abstractly.
-            if let Some(obj_id) = ctx.heap.obj_of_var(sn) {
-                if ctx.heap.follow_ptr_field(obj_id, last_seg).is_some() {
-                    ctx.heap
-                        .move_field(sn, path, dn)
-                        .map_err(|e| format!("{dst} = move {src}.{path}: {e}"))?;
-                }
+            if let Some(obj_id) = ctx.heap.obj_of_var(sn)
+                && ctx.heap.follow_ptr_field(obj_id, last_seg).is_some()
+            {
+                ctx.heap
+                    .move_field(sn, path, dn)
+                    .map_err(|e| format!("{dst} = move {src}.{path}: {e}"))?;
             }
             // after the move, dst owns what src.f pointed at: grade 1 (linear)
             // unless borrowed; src loses its handle
@@ -1047,12 +1056,12 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program) -> Result<(), String>
                 Value::Fn(_) => VarKind::Fn,
                 _ => VarKind::Const,
             };
-            if let Value::Fn(f) = val {
-                if !fns.iter().any(|d| &d.name == f) {
-                    return Err(format!(
-                        "{v} = fn {f}: fn '{f}' is not declared — add 'fn {f} = label'"
-                    ));
-                }
+            if let Value::Fn(f) = val
+                && !fns.iter().any(|d| &d.name == f)
+            {
+                return Err(format!(
+                    "{v} = fn {f}: fn '{f}' is not declared — add 'fn {f} = label'"
+                ));
             }
             let n = ctx.var_num(v, kind);
             ctx.heap.set_value(n, val.clone());
@@ -1063,10 +1072,14 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program) -> Result<(), String>
         Op::Add(v, val) => {
             let n = ctx.var_num(v, VarKind::Const);
             ctx.sorts.insert(v.clone(), Sort::Num);
-            let cur = ctx.heap.get_value(n).and_then(|x| x.as_num()).unwrap_or(0.0);
-            let add = val
-                .as_num()
-                .ok_or_else(|| format!("add {v} += {val:?}: rhs must be a number (int or float), got {val:?}"))?;
+            let cur = ctx
+                .heap
+                .get_value(n)
+                .and_then(|x| x.as_num())
+                .unwrap_or(0.0);
+            let add = val.as_num().ok_or_else(|| {
+                format!("add {v} += {val:?}: rhs must be a number (int or float), got {val:?}")
+            })?;
             let sum = cur + add;
             let new = if sum.fract() == 0.0 && sum.abs() < 9.0e15 {
                 Value::Int(sum as i64)
@@ -1087,19 +1100,18 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program) -> Result<(), String>
                 ));
             }
             // real data flow: acc += h.val adds the field's literal
-            if let Some(fv) = ctx.heap.resolve_field(sn, field).cloned() {
-                if let (Some(cur), Some(add)) =
+            if let Some(fv) = ctx.heap.resolve_field(sn, field).cloned()
+                && let (Some(cur), Some(add)) =
                     (ctx.heap.get_value(n).and_then(|x| x.as_num()), fv.as_num())
-                {
-                    let sum = cur + add;
-                    let new = if sum.fract() == 0.0 && sum.abs() < 9.0e15 {
-                        Value::Int(sum as i64)
-                    } else {
-                        Value::Float(sum)
-                    };
-                    ctx.heap.set_value(n, new.clone());
-                    ctx.lit.insert(v.clone(), new);
-                }
+            {
+                let sum = cur + add;
+                let new = if sum.fract() == 0.0 && sum.abs() < 9.0e15 {
+                    Value::Int(sum as i64)
+                } else {
+                    Value::Float(sum)
+                };
+                ctx.heap.set_value(n, new.clone());
+                ctx.lit.insert(v.clone(), new);
             }
             Ok(())
         }
@@ -1114,7 +1126,11 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program) -> Result<(), String>
 /// are rejected.
 fn check_priorities(program: &Program, errors: &mut Vec<String>) {
     for (label, order) in &program.priorities {
-        if !program.rules.iter().any(|r| guard_label(&r.guard) == Some(label.clone())) {
+        if !program
+            .rules
+            .iter()
+            .any(|r| guard_label(&r.guard) == Some(label.clone()))
+        {
             errors.push(format!(
                 "priority {label}: no rule guards at({label}) — unknown state"
             ));
@@ -1123,15 +1139,18 @@ fn check_priorities(program: &Program, errors: &mut Vec<String>) {
         let mut seen = HashSet::new();
         for name in order {
             if !seen.insert(name.clone()) {
-                errors.push(format!(
-                    "priority {label}: rule '{name}' listed twice"
-                ));
+                errors.push(format!("priority {label}: rule '{name}' listed twice"));
                 continue;
             }
             match program.rules.iter().find(|r| &r.name == name) {
                 None => errors.push(format!(
                     "priority {label}: unknown rule '{name}' — declared rules: {}",
-                    program.rules.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", ")
+                    program
+                        .rules
+                        .iter()
+                        .map(|r| r.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 )),
                 Some(r) if guard_label(&r.guard).as_deref() != Some(label.as_str()) => {
                     errors.push(format!(
@@ -1236,8 +1255,8 @@ fn guard_constraints(
 fn guards_exclusive(a: &Rule, b: &Rule) -> bool {
     // v1: use z3 over the Cmp constraints; null/notnull handled symbolically
     // as booleans. If z3 says SAT for (guards_a ∧ guards_b), not exclusive.
-    use z3::{Config, Context, SatResult, Solver};
     use z3::ast::Ast;
+    use z3::{Config, Context, SatResult, Solver};
 
     let cfg = Config::new();
     let ctx = Context::new(&cfg);
@@ -1343,9 +1362,9 @@ fn guards_exclusive(a: &Rule, b: &Rule) -> bool {
     add_guard(&ctx, &solver, &b.guard, &mut var_atoms, &mut null_atoms);
 
     match solver.check() {
-        SatResult::Unsat => true,  // no overlap — exclusive
-        SatResult::Sat => false,   // overlap possible — not exclusive
-        SatResult::Unknown => true // be permissive in v1
+        SatResult::Unsat => true,   // no overlap — exclusive
+        SatResult::Sat => false,    // overlap possible — not exclusive
+        SatResult::Unknown => true, // be permissive in v1
     }
 }
 
@@ -1369,7 +1388,11 @@ mod tests {
             "#,
         )
         .unwrap_err();
-        assert!(err.iter().any(|e| e.contains("drop(h)") && e.contains("alive")), "{err:?}");
+        assert!(
+            err.iter()
+                .any(|e| e.contains("drop(h)") && e.contains("alive")),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -1390,6 +1413,9 @@ mod tests {
             rule b { when at(work) && x == 2.6 => acc = 2; goto(end) }
             "#,
         );
-        assert!(disjoint.is_ok(), "distinct fractional literals must be exclusive: {disjoint:?}");
+        assert!(
+            disjoint.is_ok(),
+            "distinct fractional literals must be exclusive: {disjoint:?}"
+        );
     }
 }
