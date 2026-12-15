@@ -4,8 +4,8 @@ This tutorial builds a small program step by step. Each step is a complete,
 runnable `.lb` file; run it with:
 
 ```sh
-cd prototype
-./target/debug/lambda_bigraph run <file>.lb     # after ./build.sh
+./build.sh                                      # build once
+./target/debug/lambda_bigraph run <file>.lb     # from the repo root
 ```
 
 Positive programs print `static check: OK`, then `dynamic: halted at …` (and
@@ -229,12 +229,12 @@ case (assigning an unrelated type to a `@B` field).
 
 ## Where to go next
 
-- **Language reference** — `../prototype/README.md` (full op/guard table, error
+- **Language reference** — `language-reference.md` (full op/guard table, error
   formats, checker notes).
 - **Task recipes** — `guides.md` (dispatch tables, state machines, error
   handling, list/tree patterns).
 - **Why it works** — `safety-model.md` (the bigraph model of memory, link
   grades, the exact-link drop rule) and the full design doc
   `../ideas/bigraph-memory-safety.md`.
-- **All runnable programs** — `../prototype/examples/*.lb` (24 files:
+- **All runnable programs** — `../examples/*.lb` (24 files:
   positive + negative).

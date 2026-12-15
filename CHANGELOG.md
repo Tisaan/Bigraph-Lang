@@ -27,7 +27,7 @@ First tagged release of the λ-bigraph prototype.
 
 ### Engineering
 
-- Optimization layer (`prototype/src/opt.rs`): precomputed rule/priority/type
+- Optimization layer (`src/opt.rs`): precomputed rule/priority/type
   indexes reused by the runner and checker; lexer line/column locations are
   computed lazily from precomputed line starts.
 - rustfmt applied; clippy clean with `-D warnings`; 7 regression tests.
@@ -35,5 +35,5 @@ First tagged release of the λ-bigraph prototype.
 
 ### Known limitations
 
-See `prototype/README.md` → Known v1 limitations (no Rocq proof, no SMT
+See `docs/language-reference.md` → Known v1 limitations (no Rocq proof, no SMT
 invariant inference, no I/O/concurrency/arrays/cycle GC).

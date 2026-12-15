@@ -18,13 +18,12 @@ exactly `{own(x), selfOf(s)}`. Use-after-free and double-free are therefore
 |---|---|
 | [`docs/`](docs/) | **start here**: [tutorial](docs/tutorial.md) (9 steps), [guides](docs/guides.md) (task recipes), [safety model](docs/safety-model.md) |
 | [`ideas/bigraph-memory-safety.md`](ideas/bigraph-memory-safety.md) | the full design doc: core calculus, safety theorems, pattern types, restriction set, SMT division of labor, rule-based control flow, build plan |
-| [`prototype/`](prototype/) | working Rust prototype: parser, static checker (z3), bigraph heap, dynamic runner; [language reference](prototype/README.md) |
-| `prototype/examples/*.lb` | 24 runnable programs, incl. 15 negative tests (exit 1) |
+| [`src/`](src/) | working Rust prototype: parser, static checker (z3), bigraph heap, dynamic runner; [language reference](docs/language-reference.md) |
+| `examples/*.lb` | 24 runnable programs, incl. 15 negative tests (exit 1) |
 
 ## Quick start
 
 ```sh
-cd prototype
 pip install z3-solver        # provides libz3 + headers
 ./build.sh                   # builds and runs the 6-case built-in suite
 ./target/debug/lambda_bigraph run examples/list-sum.lb
@@ -46,7 +45,7 @@ rule free [ inv: h:own, h:1 ] {
 
 Values: `int · float · string · bool · symbol ('name) · @label` (first-class labels,
 `goto *x`). Functions: `fn f = entry_label` + `call(f)` / `ret`. Full reference in
-[`prototype/README.md`](prototype/README.md).
+[language reference](docs/language-reference.md).
 
 ## Status
 
@@ -57,7 +56,7 @@ rule priorities (`priority lbl: a > b`), compile-time sort checks at joins, and 
 dead-state check are implemented — see the AS-BUILT log in the idea doc.
 Not yet done: machine-checked (Rocq) proof of the core calculus, SMT-inferred loop
 invariants, I/O, concurrency, arrays/bounds, cycle GC. See §10 of the idea doc and
-`prototype/README.md` → Known v1 limitations.
+`docs/language-reference.md` → Known v1 limitations.
 
 ## Releases
 

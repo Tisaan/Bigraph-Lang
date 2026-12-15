@@ -1,7 +1,7 @@
 # Guides — task-oriented recipes for λ-bigraph
 
 Each recipe is a self-contained pattern. All snippets are validated against
-the prototype (`prototype/`); the referenced `examples/*.lb` files run as-is.
+the prototype (source in `src/`); the referenced `examples/*.lb` files run as-is.
 Run any of them with `./target/debug/lambda_bigraph run <file>`.
 
 ---

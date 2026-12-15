@@ -19,7 +19,7 @@ A program state is a bigraph:
   that references the same target. `links: {x, s, y}` means `own(x)` and
   `ref(y)` both point at the object whose `self` port is `s`.
 
-In the prototype (`prototype/src/heap.rs`) this is literally
+In the prototype (`src/heap.rs`) this is literally
 `Heap { objs, links: Vec<HashSet<Port>>, port_link, … }` with
 `Port::{Own, Ref, SelfOf, Field}`.
 
@@ -97,6 +97,6 @@ fires and exclusivity is only required within the same priority level
 - Design doc with the full calculus and safety theorems:
   [`../ideas/bigraph-memory-safety.md`](../ideas/bigraph-memory-safety.md)
 - Prototype reference (ops, guards, errors, checker internals):
-  [`../prototype/README.md`](../prototype/README.md)
+  [`language-reference.md`](language-reference.md)
 - Hands-on walkthrough: [`tutorial.md`](tutorial.md) · task recipes:
   [`guides.md`](guides.md)
