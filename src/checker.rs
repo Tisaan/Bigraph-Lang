@@ -65,17 +65,18 @@ impl Summary {
 
 pub fn check(program: &Program) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
-    let labels: Vec<&str> = program.rules.iter().map(|r| r.name.as_str()).collect();
 
+    // Functions are independent of rules: only their signatures and bodies
+    // are validated (no entry-label check). Duplicate names are rejected.
+    let mut fn_names = HashSet::new();
     for f in &program.fns {
-        if !labels.contains(&f.entry.as_str()) {
-            errors.push(format!(
-                "fn {}: unknown entry label '{}' — no rule guards at({}); known labels: {}",
-                f.name,
-                f.entry,
-                f.entry,
-                labels.join(", ")
-            ));
+        if !fn_names.insert(f.name.as_str()) {
+            errors.push(format!("fn {}: declared twice", f.name));
+        }
+        for (p, _, _) in &f.sig.params {
+            if f.sig.params.iter().filter(|(n, _, _)| n == p).count() > 1 {
+                errors.push(format!("fn {}: parameter '{p}' declared twice", f.name));
+            }
         }
     }
 
@@ -180,6 +181,17 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
     // `start` itself also needs a (trivial) summary so its rule can run.
     summaries.insert(entry.clone(), Summary::default());
     worklist.push_back(entry.clone());
+    // Function bodies are checked from their declared parameter kinds/sorts:
+    // they have no caller-specific state precondition.
+    for f in &program.fns {
+        let label = fn_label(&f.name);
+        if by_label.contains_key(&label) {
+            let mut seed = Summary::default();
+            seed_fn_params(&mut seed, f);
+            summaries.insert(label.clone(), seed);
+            worklist.push_back(label);
+        }
+    }
 
     let max_iter = 10_000;
     let mut iter = 0;
@@ -214,7 +226,7 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
             }
             let mut ok = true;
             for (opi, op) in r.effect.iter().enumerate() {
-                if let Err(e) = check_op(&mut ctx, op, program) {
+                if let Err(e) = check_op(&mut ctx, op, program, &label) {
                     let msg = format!("rule {} (at {label}, op #{} {:?}): {e}", r.name, opi, op);
                     // the fixpoint may revisit a rule with a richer summary and
                     // report the same op twice — dedupe identical messages
@@ -306,7 +318,7 @@ fn check_used_labels(program: &Program, errors: &mut Vec<String>) {
     used.insert("end".to_string());
     used.insert("done".to_string());
     for f in &program.fns {
-        used.insert(f.entry.clone());
+        used.insert(fn_label(&f.name)); // function bodies are called, not goto'd
     }
     for r in &program.rules {
         for t in goto_targets(&r.effect) {
@@ -323,7 +335,7 @@ fn check_used_labels(program: &Program, errors: &mut Vec<String>) {
     let has_indirect = program.rules.iter().any(|r| {
         r.effect
             .iter()
-            .any(|o| matches!(o, Op::GotoVar(_) | Op::CallVar(_)))
+            .any(|o| matches!(o, Op::GotoVar(_) | Op::CallVar { .. }))
     });
     if has_indirect {
         for r in &program.rules {
@@ -530,6 +542,44 @@ fn seed_inv(ctx: &mut Summary, inv: &[InvConstraint]) {
     }
 }
 
+/// Seed a function-body summary from its declared parameters.
+fn seed_fn_params(ctx: &mut Summary, decl: &FnDecl) {
+    for (name, kind, sort) in &decl.sig.params {
+        let n = ctx.heap.fresh();
+        ctx.vals.insert(name.clone(), n);
+        ctx.kinds.insert(name.clone(), *kind);
+        match kind {
+            VarKind::Own => {
+                ctx.heap.alloc(n, Vec::new());
+                ctx.grades.insert(name.clone(), 1);
+                ctx.alive.insert(name.clone());
+            }
+            VarKind::Ref => {
+                ctx.heap.frame_mut().refs.insert(n);
+                ctx.grades.insert(name.clone(), 2);
+            }
+            VarKind::Const => {
+                ctx.heap.frame_mut().consts.insert(n);
+                if let Some(s) = sort {
+                    ctx.sorts.insert(name.clone(), *s);
+                }
+            }
+            VarKind::Label => {
+                ctx.heap.frame_mut().labels.insert(n);
+                if let Some(s) = sort {
+                    ctx.sorts.insert(name.clone(), *s);
+                }
+            }
+            VarKind::Fn => {
+                ctx.heap.frame_mut().consts.insert(n);
+                if let Some(s) = sort {
+                    ctx.sorts.insert(name.clone(), *s);
+                }
+            }
+        }
+    }
+}
+
 /// Declared sort of field `f` of obj `obj_id`, if the object's type declares
 /// it (effective fields: inherited from the `extends` chain, own overrides).
 fn field_sort_of(program: &Program, heap: &Heap, obj_id: u32, f: &str) -> Option<FieldSort> {
@@ -627,10 +677,124 @@ fn verify_inv(ctx: &mut Summary, inv: &[InvConstraint], rule: &str, errors: &mut
     }
 }
 
-fn check_op(ctx: &mut Summary, op: &Op, program: &Program) -> Result<(), String> {
+/// Sort compatibility for call arguments and return values: equality, plus
+/// int widening into float (same rule as data-field writes).
+fn sort_fits(want: Sort, got: Sort) -> bool {
+    want == got || (want == Sort::Float && matches!(got, Sort::Int | Sort::Num))
+}
+
+/// Apply a call's signature to the caller's abstract state: check arguments,
+/// transfer ownership of `own` handles, and bind the result into `dst`.
+fn apply_call(
+    ctx: &mut Summary,
+    sig: &FnSig,
+    args: &[Arg],
+    dst: &Option<String>,
+    what: &str,
+) -> Result<(), String> {
+    if sig.params.len() != args.len() {
+        return Err(format!(
+            "{what}: expects {} argument(s), got {}",
+            sig.params.len(),
+            args.len()
+        ));
+    }
+    for (arg, (pname, pkind, psort)) in args.iter().zip(&sig.params) {
+        match arg {
+            Arg::Lit(v) => {
+                let have = match v {
+                    Value::Label(_) => VarKind::Label,
+                    Value::Fn(_) => VarKind::Fn,
+                    _ => VarKind::Const,
+                };
+                if have != *pkind {
+                    return Err(format!(
+                        "{what}: literal {v:?} has kind {have:?}, expected {pkind:?} for parameter '{pname}'"
+                    ));
+                }
+                if let Some(want) = psort {
+                    let got = Sort::of_value(v);
+                    if !sort_fits(*want, got) {
+                        return Err(format!(
+                            "{what}: literal {v:?} has sort {}, expected {}",
+                            got.name(),
+                            want.name()
+                        ));
+                    }
+                }
+            }
+            Arg::Var(a) => {
+                let have = ctx.kinds.get(a).copied().ok_or_else(|| {
+                    format!("{what}: argument '{a}' is never assigned on this path")
+                })?;
+                if have != *pkind {
+                    return Err(format!(
+                        "{what}: argument '{a}' has kind {have:?}, expected {pkind:?} for parameter '{pname}'"
+                    ));
+                }
+                match pkind {
+                    VarKind::Own => {
+                        if ctx.grade_of_var(a) != 1 || !ctx.alive.contains(a) {
+                            return Err(format!(
+                                "{what}: argument '{a}' must be a live, unborrowed own handle (grade 1)"
+                            ));
+                        }
+                        ctx.grades.insert(a.clone(), 0);
+                        ctx.alive.remove(a);
+                        ctx.types.remove(a);
+                    }
+                    VarKind::Ref => {
+                        ctx.grades.insert(a.clone(), 2);
+                    }
+                    VarKind::Const | VarKind::Label | VarKind::Fn => {
+                        if let Some(want) = psort {
+                            let got = ctx
+                                .sorts
+                                .get(a)
+                                .copied()
+                                .or_else(|| ctx.lit.get(a).map(Sort::of_value))
+                                .unwrap_or(Sort::Top);
+                            if !sort_fits(*want, got) {
+                                return Err(format!(
+                                    "{what}: argument '{a}' has static sort {}, expected {}",
+                                    got.name(),
+                                    want.name()
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(d) = dst {
+        match &sig.ret {
+            Some((kind, sort)) => {
+                ctx.kinds.insert(d.clone(), *kind);
+                ctx.grades.remove(d);
+                ctx.alive.remove(d);
+                ctx.types.remove(d);
+                ctx.lit.remove(d);
+                if let Some(s) = sort {
+                    ctx.sorts.insert(d.clone(), *s);
+                } else {
+                    ctx.sorts.remove(d);
+                }
+            }
+            None => {
+                return Err(format!(
+                    "{what}: function returns unit; cannot assign its result"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Result<(), String> {
     let fns = &program.fns;
     match op {
-        Op::Goto(_) | Op::Ret => Ok(()),
+        Op::Goto(_) => Ok(()),
         Op::GotoVar(x) => match ctx.kinds.get(x) {
             Some(VarKind::Label) => Ok(()),
             Some(k) => Err(format!(
@@ -640,39 +804,109 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program) -> Result<(), String>
                 "goto *{x}: {x} is never assigned a label on this path"
             )),
         },
-        Op::Call(f) => {
-            if !fns.iter().any(|d| d.name == *f) {
+        Op::Call { name, args, dst } => {
+            let Some(decl) = fns.iter().find(|d| &d.name == name) else {
                 let known: Vec<&str> = fns.iter().map(|d| d.name.as_str()).collect();
                 return Err(format!(
-                    "call: unknown fn '{f}' — declared fns: {}",
+                    "call: unknown fn '{name}' — declared fns: {}",
                     if known.is_empty() {
                         "(none)".to_string()
                     } else {
                         known.join(", ")
                     }
                 ));
-            }
-            Ok(())
+            };
+            apply_call(ctx, &decl.sig, args, dst, &format!("call({name})"))
         }
-        Op::CallVar(x) => match ctx.kinds.get(x) {
-            Some(VarKind::Fn) => {
-                // the held fn name must be declared
-                match ctx.lit.get(x) {
-                    Some(Value::Fn(f)) if fns.iter().any(|d| &d.name == f) => Ok(()),
-                    Some(Value::Fn(f)) => Err(format!(
-                        "call *{x}: holds fn '{f}' but no 'fn {f} = label' declaration exists"
-                    )),
-                    Some(other) => Err(format!("call *{x}: holds {other:?}, not a fn value")),
-                    None => Ok(()), // fn name not statically known — runtime will check
+        Op::CallVar { var, args, dst } => match ctx.kinds.get(var).copied() {
+            Some(VarKind::Fn) => match ctx.lit.get(var) {
+                Some(Value::Fn(f)) => {
+                    let Some(decl) = fns.iter().find(|d| &d.name == f) else {
+                        return Err(format!(
+                            "call *{var}: holds fn '{f}' but no 'fn {f}(...) -> T' declaration exists"
+                        ));
+                    };
+                    apply_call(ctx, &decl.sig, args, dst, &format!("call *{var}"))
                 }
-            }
+                // Target unknown: degrade all arguments and the result to ⊤,
+                // but do not reject — dynamic dispatch is intentionally allowed.
+                Some(_) | None => {
+                    for a in args {
+                        if let Arg::Var(a) = a {
+                            ctx.grades.remove(a);
+                            ctx.alive.remove(a);
+                            ctx.types.remove(a);
+                            ctx.sorts.remove(a);
+                            ctx.lit.remove(a);
+                        }
+                    }
+                    if let Some(d) = dst {
+                        ctx.kinds.insert(d.clone(), VarKind::Const);
+                        ctx.sorts.remove(d);
+                        ctx.lit.remove(d);
+                    }
+                    Ok(())
+                }
+            },
             Some(k) => Err(format!(
-                "call *{x}: {x} holds a {k:?}, not a fn — assign it with '{x} = fn name' first"
+                "call *{var}: {var} holds a {k:?}, not a fn — assign it with '{var} = fn name' first"
             )),
             None => Err(format!(
-                "call *{x}: {x} is never assigned a fn on this path"
+                "call *{var}: {var} is never assigned a fn on this path"
             )),
         },
+        Op::Ret(rv) => {
+            let Some(fname) = fn_name_of_label(label) else {
+                return Err("ret outside a function body — functions return from calls".into());
+            };
+            let Some(decl) = fns.iter().find(|f| f.name == fname) else {
+                return Ok(());
+            };
+            match (&decl.sig.ret, rv) {
+                (None, None) => Ok(()),
+                (None, Some(_)) => Err(format!(
+                    "fn {fname}: signature returns unit but `ret` has a value"
+                )),
+                (Some(_), None) => Err(format!(
+                    "fn {fname}: signature promises a return value but `ret` has none"
+                )),
+                (Some((kind, sort)), Some(value)) => {
+                    let (have_kind, have_sort) = match value {
+                        RetVal::Var(v) => (
+                            ctx.kinds.get(v).copied(),
+                            ctx.sorts
+                                .get(v)
+                                .copied()
+                                .or_else(|| ctx.lit.get(v).map(Sort::of_value)),
+                        ),
+                        RetVal::Lit(x) => (
+                            Some(match x {
+                                Value::Label(_) => VarKind::Label,
+                                Value::Fn(_) => VarKind::Fn,
+                                _ => VarKind::Const,
+                            }),
+                            Some(Sort::of_value(x)),
+                        ),
+                    };
+                    if have_kind != Some(*kind) {
+                        return Err(format!(
+                            "fn {fname}: returns {:?}, but signature promises {kind:?}",
+                            have_kind
+                        ));
+                    }
+                    if let (Some(want), Some(got)) = (sort, have_sort)
+                        && !sort_fits(*want, got)
+                    {
+                        return Err(format!(
+                            "fn {fname}: returns static sort {}, but signature promises {}",
+                            got.name(),
+                            want.name()
+                        ));
+                    }
+                    Ok(())
+                }
+            }
+        }
         Op::Alloc2(v, fields) => {
             let n = ctx.var_num(v, VarKind::Own);
             // idempotent for the fixpoint: if the abstract heap already has an
@@ -1060,7 +1294,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program) -> Result<(), String>
                 && !fns.iter().any(|d| &d.name == f)
             {
                 return Err(format!(
-                    "{v} = fn {f}: fn '{f}' is not declared — add 'fn {f} = label'"
+                    "{v} = fn {f}: fn '{f}' is not declared — add 'fn {f}(...) -> T {{ ... }}'"
                 ));
             }
             let n = ctx.var_num(v, kind);
@@ -1071,7 +1305,14 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program) -> Result<(), String>
         }
         Op::Add(v, val) => {
             let n = ctx.var_num(v, VarKind::Const);
-            ctx.sorts.insert(v.clone(), Sort::Num);
+            // Precise when the addend is a literal: int + int stays int at
+            // runtime, so returned/argument values keep their declared sort.
+            let s = match val {
+                Value::Int(_) => Sort::Int,
+                Value::Float(_) => Sort::Float,
+                _ => Sort::Num,
+            };
+            ctx.sorts.insert(v.clone(), s);
             let cur = ctx
                 .heap
                 .get_value(n)

@@ -312,6 +312,174 @@ impl Runner {
         }
     }
 
+    /// Push a frame, bind arguments into it (copying values, moving own
+    /// handles, sharing refs) and jump to the function's unguarded body.
+    #[allow(clippy::too_many_arguments)]
+    fn do_call(
+        &mut self,
+        fname: &str,
+        args: &[Arg],
+        dst: &Option<String>,
+        rule: &Rule,
+        next_pc: &mut (String, usize),
+        index: &ProgramIndex,
+    ) -> Result<(), String> {
+        let decl = index.fn_decl(fname).ok_or_else(|| {
+            let known: Vec<&str> = index.fn_names().collect();
+            format!(
+                "call: unknown fn '{fname}' — declared fns: {}",
+                if known.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    known.join(", ")
+                }
+            )
+        })?;
+        if decl.sig.params.len() != args.len() {
+            return Err(format!(
+                "call({fname}): expects {} argument(s), got {}",
+                decl.sig.params.len(),
+                args.len()
+            ));
+        }
+        // Caller var ids must be resolved before the frame push changes depth.
+        let caller_ids: Vec<Option<u32>> = args
+            .iter()
+            .map(|a| match a {
+                Arg::Var(v) => Some(self.var_num(v)),
+                Arg::Lit(_) => None,
+            })
+            .collect();
+        let params: Vec<(String, VarKind)> = decl
+            .sig
+            .params
+            .iter()
+            .map(|(n, k, _)| (n.clone(), *k))
+            .collect();
+        self.heap.call(
+            format!("{}#{}", rule.name, next_pc.1),
+            dst.clone(),
+            fname.to_string(),
+        );
+        for (i, (pname, kind)) in params.iter().enumerate() {
+            let to = self.var_num(pname);
+            match (&args[i], caller_ids[i]) {
+                (Arg::Lit(v), _) => {
+                    if matches!(kind, VarKind::Own | VarKind::Ref) {
+                        return Err(format!(
+                            "call({fname}): parameter '{pname}' needs a handle variable, not a literal"
+                        ));
+                    }
+                    self.heap.set_value(to, v.clone());
+                }
+                (Arg::Var(name), Some(from)) => match kind {
+                    VarKind::Own => self.heap.transfer_own(from, to)?,
+                    VarKind::Ref => self
+                        .heap
+                        .borrow(to, from)
+                        .map_err(|e| format!("call({fname}): argument '{name}': {e}"))?,
+                    VarKind::Const | VarKind::Label | VarKind::Fn => {
+                        if let Some(v) = self.heap.get_value(from).cloned() {
+                            self.heap.set_value(to, v);
+                        }
+                    }
+                },
+                (Arg::Var(_), None) => unreachable!(),
+            }
+        }
+        *next_pc = (crate::ast::fn_label(fname), 0);
+        Ok(())
+    }
+
+    /// Return from a function frame, optionally binding a result in the caller.
+    fn do_ret(
+        &mut self,
+        rv: &Option<RetVal>,
+        index: &ProgramIndex,
+        next_pc: &mut (String, usize),
+    ) -> Result<(), String> {
+        let Some(frame) = self.heap.frames.last() else {
+            *next_pc = ("end".to_string(), 0);
+            return Ok(());
+        };
+        let fname = frame.fn_name.clone();
+        let ret_dst = frame.ret_dst.clone();
+
+        // Determine the returned kind/sort from the function signature.
+        let kind = match fname.as_deref().and_then(|n| index.fn_decl(n)) {
+            Some(decl) => decl.sig.ret.map(|(k, _)| k),
+            None => None,
+        };
+        let has_value = rv.is_some();
+        if has_value != kind.is_some() {
+            return Err(format!(
+                "ret in fn '{}': return value does not match the signature",
+                fname.as_deref().unwrap_or("?")
+            ));
+        }
+
+        let depth = self.heap.frames.len() - 1;
+        // Resolve/bind the caller's destination var at caller depth (before pop).
+        let dst_id = if depth >= 1 {
+            ret_dst.as_ref().map(|d| {
+                if let Some(&n) = self.vars.get(&(depth - 1, d.clone())) {
+                    n
+                } else {
+                    let n = self.heap.fresh();
+                    self.vars.insert((depth - 1, d.clone()), n);
+                    n
+                }
+            })
+        } else {
+            None
+        };
+
+        let mut value: Option<Value> = None;
+        if let Some(rv) = rv {
+            match rv {
+                RetVal::Lit(v) => value = Some(v.clone()),
+                RetVal::Var(v) => {
+                    let src = *self
+                        .vars
+                        .get(&(depth, v.clone()))
+                        .ok_or_else(|| format!("ret {v}: no variable '{v}' in this frame"))?;
+                    match kind {
+                        Some(VarKind::Own) => {
+                            let d = dst_id.ok_or_else(|| {
+                                "returning an own handle requires `dst = call(...)`".to_string()
+                            })?;
+                            self.heap.transfer_own(src, d)?;
+                        }
+                        Some(VarKind::Ref) => {
+                            return Err(
+                                "cannot return a borrow from a function (it would dangle)".into()
+                            );
+                        }
+                        _ => value = self.heap.get_value(src).cloned(),
+                    }
+                }
+            }
+        }
+
+        let ret = self.heap.ret();
+        if let (Some(v), Some(d)) = (value, dst_id) {
+            self.heap.set_value(d, v);
+        }
+        match ret {
+            Some(ret) => {
+                let (l, i) = ret.split_once('#').ok_or_else(|| {
+                    format!("internal: bad return address '{ret}' (expected 'label#opidx')")
+                })?;
+                let i: usize = i
+                    .parse()
+                    .map_err(|_| format!("internal: bad op index in return address '{ret}'"))?;
+                *next_pc = (l.to_string(), i);
+            }
+            None => *next_pc = ("end".to_string(), 0),
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn exec_op(
         &mut self,
@@ -339,68 +507,26 @@ impl Runner {
                     }
                 }
             }
-            Op::Call(f) => {
-                let entry = index
-                    .fn_entry(f)
-                    .ok_or_else(|| {
-                        let known: Vec<&str> =
-                            program.fns.iter().map(|d| d.name.as_str()).collect();
-                        format!(
-                            "call: unknown fn '{f}' — declared fns: {}",
-                            if known.is_empty() {
-                                "(none)".to_string()
-                            } else {
-                                known.join(", ")
-                            }
-                        )
-                    })?
-                    .to_string();
-                // return address = same rule, next op
-                self.heap.call(format!("{}#{}", rule.name, next_pc.1));
-                *next_pc = (entry, 0);
-            }
-            Op::CallVar(x) => {
-                let n = self.var_num(x);
+            Op::Call { name, args, dst } => self.do_call(name, args, dst, rule, next_pc, index)?,
+            Op::CallVar { var, args, dst } => {
+                let n = self.var_num(var);
                 let fname = match self.heap.get_value(n) {
                     Some(Value::Fn(f)) => f.clone(),
                     Some(other) => {
                         return Err(format!(
-                            "call *{x}: {x} holds {other:?} ({}), not a fn value — assign it with '{x} = fn name' first",
+                            "call *{var}: {var} holds {other:?} ({}), not a fn value — assign it with '{var} = fn name' first",
                             other.sort_name()
                         ));
                     }
                     None => {
                         return Err(format!(
-                            "call *{x}: {x} has no value — assign it with '{x} = fn name' first"
+                            "call *{var}: {var} has no value — assign it with '{var} = fn name' first"
                         ));
                     }
                 };
-                let entry = index
-                    .fn_entry(&fname)
-                    .ok_or_else(|| {
-                        format!(
-                            "call *{x}: fn '{fname}' is not declared (add 'fn {fname} = label')"
-                        )
-                    })?
-                    .to_string();
-                self.heap.call(format!("{}#{}", rule.name, next_pc.1));
-                *next_pc = (entry, 0);
+                self.do_call(&fname, args, dst, rule, next_pc, index)?;
             }
-            Op::Ret => {
-                match self.heap.ret() {
-                    Some(ret) => {
-                        // ret address is "rule#opidx"
-                        let (l, i) = ret.split_once('#').ok_or_else(|| {
-                            format!("internal: bad return address '{ret}' (expected 'label#opidx')")
-                        })?;
-                        let i: usize = i.parse().map_err(|_| {
-                            format!("internal: bad op index in return address '{ret}'")
-                        })?;
-                        *next_pc = (l.to_string(), i);
-                    }
-                    None => *next_pc = ("end".to_string(), 0),
-                }
-            }
+            Op::Ret(rv) => self.do_ret(rv, index, next_pc)?,
             Op::Alloc2(v, fields) => {
                 let n = self.var_num(v);
                 self.heap.alloc(n, fields.clone());

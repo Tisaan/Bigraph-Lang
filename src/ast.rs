@@ -12,10 +12,34 @@ pub struct Program {
     pub priorities: Vec<(String, Vec<String>)>,
 }
 
+/// A function signature. Return type is explicit: `None` means unit, otherwise
+/// the kind plus the static sort of the returned value (for typed call results
+/// and dynamic calls through a function value).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FnSig {
+    /// parameter name, kind and (for value parameters) static sort
+    pub params: Vec<(String, VarKind, Option<Sort>)>,
+    pub ret: Option<(VarKind, Option<Sort>)>,
+}
+
+/// A function is independent of rules: it has its own typed parameters,
+/// optional return and a body, and no `at(label)` precondition.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnDecl {
     pub name: String,
-    pub entry: String, // entry label
+    pub sig: FnSig,
+    pub body: Vec<Op>,
+}
+
+/// Reserved label of the unguarded rule generated for a function body.
+pub fn fn_label(name: &str) -> String {
+    format!("__fn_{name}")
+}
+
+/// Inverse of `fn_label`, used by the checker to find a function's signature
+/// while checking its body.
+pub fn fn_name_of_label(label: &str) -> Option<&str> {
+    label.strip_prefix("__fn_")
 }
 
 /// A custom type: a named object shape with typed fields (§9.1 extension).
@@ -246,6 +270,20 @@ pub enum Guard {
     Ne(String, Value),
 }
 
+/// A call argument: a variable of the caller's frame or a literal value.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Arg {
+    Var(String),
+    Lit(Value),
+}
+
+/// Value returned by `ret`, either a variable of the current frame or a literal.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RetVal {
+    Var(String),
+    Lit(Value),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CmpOp {
     Lt,
@@ -283,15 +321,26 @@ pub enum Grade {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {
-    Goto(String),                      // goto label (literal)
-    GotoVar(String),                   // goto *x — jump to label held in var x
-    Call(String),                      // call fn — push frame + return address, jump to entry
-    CallVar(String),                   // call *x — call the fn held in var x (first-class fn)
-    Ret,                               // ret — pop frame, resume at return address
-    Alloc2(String, Vec<String>),       // alloc(x, f1, f2, …) — anonymous shape
-    AllocTyped(String, String),        // alloc(x, T) — object of custom type T
-    Borrow(String, String),            // y := &x
-    Read(String, String, String),      // y := x.field
+    Goto(String),    // goto label (literal)
+    GotoVar(String), // goto *x — jump to label held in var x
+    /// `call(f, args)` / `dst = call(f, args)` — arguments/result cross frames.
+    Call {
+        name: String,
+        args: Vec<Arg>,
+        dst: Option<String>,
+    },
+    /// `call *x(args)` / `dst = call *x(args)` — dynamic target, typed signature.
+    CallVar {
+        var: String,
+        args: Vec<Arg>,
+        dst: Option<String>,
+    },
+    /// `ret` / `ret v` — pop frame, optionally binding a result in the caller.
+    Ret(Option<RetVal>),
+    Alloc2(String, Vec<String>),  // alloc(x, f1, f2, …) — anonymous shape
+    AllocTyped(String, String),   // alloc(x, T) — object of custom type T
+    Borrow(String, String),       // y := &x
+    Read(String, String, String), // y := x.field
     Write(String, String, String), // x.field := y (data field, or pointer field if the type says @T)
     WriteLit(String, String, Value), // x.field := <literal> (sugar)
     WriteNull(String, String),     // x.field := null (pointer field)

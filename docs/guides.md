@@ -118,14 +118,19 @@ type Holder = { next: @B }
 ## 8. Functions and first-class labels/fns
 
 ```text
-fn helper = hstart
-rule init  { when at(init) => cb = fn helper; call *cb; cont = @after; call(helper); goto *cont }
-rule hstart { when at(hstart) => acc += 1; ret }
-rule after  { when at(after) => goto(end) }
+fn helper(n: int) -> int { n += 1; ret n }
+rule init {
+  when at(init)
+  => cb = fn helper; cont = @after;
+     acc = call(helper, 41); acc = call *cb (acc); goto *cont
+}
+rule after { when at(after) => goto(end) }
 ```
 
-`call(f)`/`call *x` push a frame; `ret` pops to the stored return address.
-See `examples/call-and-labels.lb`, `examples/fn-value.lb`.
+Functions are independent of rules (no `at()` precondition). Calls pass
+arguments and bind results (`dst = call(...)`); `ret v` returns to the caller.
+`call *x` dispatches through a typed function value. See
+`examples/call-and-labels.lb`, `examples/fn-value.lb`.
 
 ## 9. Control flow with `if` / `while` sugar
 

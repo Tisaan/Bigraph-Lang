@@ -301,16 +301,41 @@ fn transfer(program: &Program, effects: &[Op], facts: &mut Facts) -> Transfer {
                     out.indirect_actions.push((opidx, None));
                 }
             }
-            Op::CallVar(x) => {
-                if let Some(Value::Fn(f)) = facts.lit.get(x) {
+            Op::CallVar { var, args, dst } => {
+                if let Some(Value::Fn(f)) = facts.lit.get(var) {
                     if program.fns.iter().any(|d| &d.name == f) {
-                        out.indirect_actions
-                            .push((opidx, Some(Op::Call(f.clone()))));
+                        out.indirect_actions.push((
+                            opidx,
+                            Some(Op::Call {
+                                name: f.clone(),
+                                args: args.clone(),
+                                dst: dst.clone(),
+                            }),
+                        ));
                     } else {
                         out.indirect_actions.push((opidx, None));
                     }
                 } else {
                     out.indirect_actions.push((opidx, None));
+                }
+                for a in args {
+                    if let Arg::Var(a) = a {
+                        facts.lit.remove(a);
+                    }
+                }
+                if let Some(d) = dst {
+                    facts.lit.remove(d);
+                }
+            }
+            Op::Call { args, dst, .. } => {
+                // Arguments move and the result is unknown at comptime.
+                for a in args {
+                    if let Arg::Var(a) = a {
+                        facts.lit.remove(a);
+                    }
+                }
+                if let Some(d) = dst {
+                    facts.lit.remove(d);
                 }
             }
             // These make a variable's value unknown. `Add` is deliberately
@@ -327,8 +352,7 @@ fn transfer(program: &Program, effects: &[Op], facts: &mut Facts) -> Transfer {
             }
             // indirect control flow / calls without a static target carry no
             // facts; field writes don't change scalar literal facts.
-            Op::Call(_)
-            | Op::Ret
+            Op::Ret(_)
             | Op::Borrow(_, _)
             | Op::Write(_, _, _)
             | Op::WriteLit(_, _, _)
@@ -445,9 +469,8 @@ mod tests {
     fn resolves_indirect_goto_and_call() {
         let (_program, p) = compile(
             r#"
-            fn helper = hstart
+            fn helper() -> unit { ret }
             rule start { when at(start) => tgt = @after; cb = fn helper; call *cb; goto *tgt }
-            rule hstart { when at(hstart) => ret }
             rule after { when at(after) => goto(end) }
             "#,
         );
@@ -457,7 +480,11 @@ mod tests {
         );
         assert_eq!(
             p.replacement_op("start", "start", 2),
-            Some(&Op::Call("helper".into()))
+            Some(&Op::Call {
+                name: "helper".into(),
+                args: vec![],
+                dst: None,
+            })
         );
     }
 

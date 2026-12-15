@@ -49,12 +49,12 @@ rule done  { when at(done) => goto(end) }
 "#,
     ),
     (
-        "fn call/ret + first-class label (ok)",
+        "fn args/ret + dynamic call + first-class label (ok)",
         r#"
-fn helper = hstart
-rule start { when at(start) => cont = @after; call(helper); goto *cont }
+fn helper(n: int) -> int { n += 1; ret n }
+fn other(n: int) -> int { n += 10; ret n }
+rule start { when at(start) => cont = @after; acc = call(helper, 41); cb = fn other; acc = call *cb (acc); goto *cont }
 rule after { when at(after) => goto(done) }
-rule hstart { when at(hstart) => n = 41; n += 1; ret }
 rule done  { when at(done) => goto(end) }
 "#,
     ),

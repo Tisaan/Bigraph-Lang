@@ -212,6 +212,17 @@ pub fn desugar(program: &Program) -> Program {
             &mut ctr,
         ));
     }
+    // Functions compile to unguarded rules at reserved labels. They are not
+    // user-visible states and carry no `at()` precondition, so a function can
+    // be called from any program state.
+    for f in &program.fns {
+        out.extend(desugar_rule_ops(
+            &crate::ast::fn_label(&f.name),
+            &f.body,
+            &None,
+            &mut ctr,
+        ));
+    }
     // Sugar: implicit `start` and `end`.
     if !has_start {
         out.push(Rule {

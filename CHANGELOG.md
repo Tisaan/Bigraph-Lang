@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.1 — 2026-12-15
+
+Breaking change: functions are independent of rules.
+
+- `fn name = label` is now a **parse error**; functions no longer alias rule
+  labels and have no `at()` precondition.
+- New declaration `fn name(p1: T, …) -> R { ops }` with explicit parameters,
+  return type and body. `call(f, args)` / `dst = call(f, args)` and
+  `call *cb(args)` / `dst = call *cb(args)` pass values by copy, `own` handles
+  by move and `ref` handles by borrowing; `ret v` binds into the caller's `dst`.
+- Call results and function values carry signatures, so dynamic dispatch
+  (`call *cb`) is statically checked. Returning a borrow is rejected.
+- Function bodies compile to unguarded rules at reserved labels; the checker
+  seeds them from declared parameters. The built-in suite and `call-and-labels`
+  / `fn-value` examples were migrated; docs and the design log updated.
+- Verified: 14 unit tests, 6-case suite, 24 examples.
+
 ## 0.2.0 — 2026-12-15
 
 Comptime path specialization.

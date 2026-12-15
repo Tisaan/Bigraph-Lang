@@ -190,17 +190,17 @@ detected.
 ## Step 8 — functions and first-class values
 
 ```text
-fn helper = hstart
+fn helper(n: int) -> int {
+  n += 1;
+  ret n                    // result goes to the caller's destination
+}
 
 rule init {
   when at(init)
-  => cb = fn helper;      // first-class function value
-     call *cb;              // call through the variable
+  => cb = fn helper;          // first-class function value
+     acc = call(helper, 41);  // direct call with an argument
+     acc = call *cb (acc);    // call through the variable
      goto(end)
-}
-
-rule hstart {
-  when at(hstart) => acc = 41; acc += 1; ret
 }
 ```
 

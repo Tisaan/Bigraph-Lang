@@ -415,11 +415,7 @@ impl Parser {
         let mut priorities = Vec::new();
         while !matches!(self.peek(), Tok::Eof) {
             if matches!(self.peek(), Tok::Kw("fn")) {
-                self.next();
-                let name = self.ident()?;
-                self.eat_punct('=')?;
-                let entry = self.ident()?;
-                fns.push(crate::ast::FnDecl { name, entry });
+                fns.push(self.parse_fn_decl()?);
             } else if matches!(self.peek(), Tok::Kw("type")) {
                 types.push(self.parse_type_decl()?);
             } else if matches!(self.peek(), Tok::Kw("priority")) {
@@ -434,6 +430,141 @@ impl Parser {
             types,
             priorities,
         })
+    }
+
+    /// `fn name(p1: T, …) -> R { ops }` — a function with its own typed body,
+    /// independent of rule labels.
+    fn parse_fn_decl(&mut self) -> PResult<FnDecl> {
+        self.eat_kw("fn")?;
+        let name = self.ident()?;
+        if matches!(self.peek(), Tok::Punct('=')) {
+            let loc = self.loc();
+            return Err(self.err_at(
+                &loc,
+                "`fn name = label` is no longer supported — functions are independent of rule labels; write `fn name(params) -> Ret { ... }`",
+            ));
+        }
+        self.eat_punct('(')?;
+        let mut params = Vec::new();
+        if !matches!(self.peek(), Tok::Punct(')')) {
+            loop {
+                let pname = self.ident()?;
+                self.eat_punct(':')?;
+                let (kind, sort) = self.parse_fn_type()?;
+                params.push((pname, kind, sort));
+                if matches!(self.peek(), Tok::Punct(',')) {
+                    self.next();
+                } else {
+                    break;
+                }
+            }
+        }
+        self.eat_punct(')')?;
+        let ret = if matches!(self.peek(), Tok::Punct('-')) {
+            self.next(); // '-'
+            self.eat_punct('>')?; // '->'
+            if matches!(self.peek(), Tok::Ident(s) if s == "unit") {
+                self.next();
+                None
+            } else {
+                Some(self.parse_fn_type()?)
+            }
+        } else {
+            None
+        };
+        let body = self.parse_block_ops()?;
+        Ok(FnDecl {
+            name,
+            sig: FnSig { params, ret },
+            body,
+        })
+    }
+
+    /// Parse a type in a function signature: data sorts, `own`/`ref`/`const`
+    /// handles, `label`, `fn`, or `unit` (only as a return type).
+    fn parse_fn_type(&mut self) -> PResult<(VarKind, Option<Sort>)> {
+        let loc = self.loc();
+        match self.next() {
+            Tok::Ident(s) => match s.as_str() {
+                "int" => Ok((VarKind::Const, Some(Sort::Int))),
+                "float" => Ok((VarKind::Const, Some(Sort::Float))),
+                "string" | "str" => Ok((VarKind::Const, Some(Sort::Str))),
+                "bool" => Ok((VarKind::Const, Some(Sort::Bool))),
+                "sym" => Ok((VarKind::Const, Some(Sort::Sym))),
+                "label" => Ok((VarKind::Label, Some(Sort::Label))),
+                _ => Err(self.err_at(
+                    &loc,
+                    format!("unknown function type '{s}' — expected int, float, string, bool, sym, label, fn, own, ref, const or unit"),
+                )),
+            },
+            Tok::Kw("own") => Ok((VarKind::Own, None)),
+            Tok::Kw("ref") => Ok((VarKind::Ref, None)),
+            Tok::Kw("const") => Ok((VarKind::Const, None)),
+            Tok::Kw("fn") => Ok((VarKind::Fn, Some(Sort::Fn))),
+            t => Err(self.err_at(
+                &loc,
+                format!("expected a function type, got {}", tok_desc(&t)),
+            )),
+        }
+    }
+
+    fn parse_arg(&mut self) -> PResult<Arg> {
+        Ok(match self.peek().clone() {
+            Tok::Int(_)
+            | Tok::Float(_)
+            | Tok::Str(_)
+            | Tok::Bool(_)
+            | Tok::Sym(_)
+            | Tok::Label(_)
+            | Tok::Kw("fn") => Arg::Lit(self.parse_value()?),
+            _ => Arg::Var(self.ident()?),
+        })
+    }
+
+    /// Shared `call` parser: `call(f, args)`, `call f(args)`, `call *x(args)`.
+    fn parse_call_tail(&mut self) -> PResult<(bool, String, Vec<Arg>)> {
+        let indirect = if matches!(self.peek(), Tok::Punct('*')) {
+            self.next();
+            true
+        } else {
+            false
+        };
+        // Old-style `call(f, args)` keeps the name inside the parentheses.
+        let in_parens = matches!(self.peek(), Tok::Punct('('));
+        if in_parens {
+            self.next();
+        }
+        let name = self.ident()?;
+        let mut args = Vec::new();
+        if in_parens || matches!(self.peek(), Tok::Punct('(')) {
+            if in_parens {
+                if matches!(self.peek(), Tok::Punct(',')) {
+                    self.next();
+                    loop {
+                        args.push(self.parse_arg()?);
+                        if matches!(self.peek(), Tok::Punct(',')) {
+                            self.next();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                self.next(); // '(' after a bare function name
+                if !matches!(self.peek(), Tok::Punct(')')) {
+                    loop {
+                        args.push(self.parse_arg()?);
+                        if matches!(self.peek(), Tok::Punct(',')) {
+                            self.next();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            self.eat_punct(')')?;
+        }
+        Ok((indirect, name, args))
     }
 
     /// `priority lbl : r1 > r2 > …` — explicit rule priority for one state
@@ -926,24 +1057,48 @@ impl Parser {
             }
             Tok::Kw("call") => {
                 self.next();
-                // call *x — call the first-class fn held in var x
-                if matches!(self.peek(), Tok::Punct('*')) {
-                    self.next();
-                    return Ok(Op::CallVar(self.ident()?));
-                }
-                let f = if matches!(self.peek(), Tok::Punct('(')) {
-                    self.next();
-                    let f = self.ident()?;
-                    self.eat_punct(')')?;
-                    f
+                let (indirect, name, args) = self.parse_call_tail()?;
+                if indirect {
+                    Ok(Op::CallVar {
+                        var: name,
+                        args,
+                        dst: None,
+                    })
                 } else {
-                    self.ident()?
-                };
-                Ok(Op::Call(f))
+                    Ok(Op::Call {
+                        name,
+                        args,
+                        dst: None,
+                    })
+                }
             }
             Tok::Kw("ret") => {
                 self.next();
-                Ok(Op::Ret)
+                let rv = match self.peek().clone() {
+                    Tok::Punct('}') | Tok::Punct(';') | Tok::Eof => None,
+                    Tok::Ident(s) => {
+                        self.next();
+                        Some(RetVal::Var(s))
+                    }
+                    Tok::Int(_)
+                    | Tok::Float(_)
+                    | Tok::Str(_)
+                    | Tok::Bool(_)
+                    | Tok::Sym(_)
+                    | Tok::Label(_)
+                    | Tok::Kw("fn") => Some(RetVal::Lit(self.parse_value()?)),
+                    t => {
+                        let loc = self.loc();
+                        return Err(self.err_at(
+                            &loc,
+                            format!(
+                                "bad return value: expected a variable or literal, got {}",
+                                tok_desc(&t)
+                            ),
+                        ));
+                    }
+                };
+                Ok(Op::Ret(rv))
             }
             Tok::Kw("alloc") => {
                 self.next();
@@ -1036,6 +1191,23 @@ impl Parser {
                         // dst = src.field  |  dst = move src[|.path]  |  dst = literal
                         let loc = self.loc();
                         match self.peek().clone() {
+                            Tok::Kw("call") => {
+                                self.next();
+                                let (indirect, name, args) = self.parse_call_tail()?;
+                                if indirect {
+                                    Ok(Op::CallVar {
+                                        var: name,
+                                        args,
+                                        dst: Some(dst),
+                                    })
+                                } else {
+                                    Ok(Op::Call {
+                                        name,
+                                        args,
+                                        dst: Some(dst),
+                                    })
+                                }
+                            }
                             Tok::Kw("move") => {
                                 self.next();
                                 let src = self.ident()?;
@@ -1069,7 +1241,7 @@ impl Parser {
                             t => Err(self.err_at(
                                 &loc,
                                 format!(
-                                    "bad right-hand side for '{dst} =': expected a literal, 'move x', or 'x.field', got {}",
+                                    "bad right-hand side for '{dst} =': expected a literal, 'move x', 'x.field', '&x', or 'call f(...)', got {}",
                                     tok_desc(&t)
                                 ),
                             )),
@@ -1182,6 +1354,41 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    #[test]
+    fn old_fn_form_is_a_breaking_error() {
+        let err = parse("fn helper = hstart").unwrap_err();
+        assert!(err.contains("no longer supported"), "{err}");
+        assert!(err.contains("fn name(params) -> Ret"), "{err}");
+    }
+
+    #[test]
+    fn functions_parse_signature_arguments_and_returns() {
+        let p = parse(
+            "fn add(n: int) -> int { n += 1; ret n }\nrule start { when at(start) => acc = call(add, 41); cb = fn add; r = call *cb (acc); goto(end) }",
+        )
+        .unwrap();
+        assert_eq!(p.fns[0].sig.params.len(), 1);
+        assert_eq!(p.fns[0].sig.ret, Some((VarKind::Const, Some(Sort::Int))));
+        assert!(
+            p.rules[0]
+                .effect
+                .iter()
+                .any(|op| matches!(op, Op::Call { dst: Some(d), .. } if d == "acc"))
+        );
+        assert!(
+            p.rules[0]
+                .effect
+                .iter()
+                .any(|op| matches!(op, Op::CallVar { dst: Some(d), .. } if d == "r"))
+        );
+        assert!(
+            p.fns[0]
+                .body
+                .iter()
+                .any(|op| matches!(op, Op::Ret(Some(RetVal::Var(v))) if v == "n"))
+        );
     }
 
     #[test]

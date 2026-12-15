@@ -1,20 +1,18 @@
-// Functions (call/ret) + first-class labels (x = @lbl; goto *x).
+// Functions with arguments/return + first-class labels (x = @lbl; goto *x).
 //
-// start calls helper; helper runs in its own frame and returns;
+// start calls helper with 41, helper returns 42 into acc in its own frame;
 // start then jumps indirectly through the label it saved.
 
-fn helper = hstart
+fn helper(n: int) -> int {
+  n += 1;
+  ret n
+}
 
 rule start {
   when at(start)
-  => cont = @after; call(helper); goto *cont
+  => cont = @after; acc = call(helper, 41); goto *cont
 }
 
 rule after { when at(after) => goto(done) }
-
-rule hstart {
-  when at(hstart)
-  => n = 41; n += 1; ret
-}
 
 rule done { when at(done) => goto(end) }

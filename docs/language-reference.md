@@ -31,7 +31,9 @@ A program is a list of **type declarations**, **fn declarations**, and **rules**
 ```
 type List = { next: @List, val: int }   // custom type: fields with sorts; @T = pointer field
 
-fn helper = hstart                      // function whose entry is a rule label
+fn helper(n: int) -> int {              // independent of rules: no at() precondition
+  n += 1; ret n
+}
 
 rule name [ inv: x:own, h:1, ... ] {   // inv: optional (inferred if omitted)
   when at(label) && <guards>            // guards: null checks, comparisons, equality
@@ -42,6 +44,23 @@ rule name [ inv: x:own, h:1, ... ] {   // inv: optional (inferred if omitted)
 **Implicit start/end:** if no rule named `start` exists, one is generated that jumps
 to the first rule; if no rule guards `at(end)`, an empty halt rule is added. So a
 program can be just a list of rules.
+
+**Functions** are independent of rules — they have no `at()` precondition and
+can be called from any state:
+
+```
+fn add(n: int) -> int { n += 1; ret n }
+
+rule start { when at(start) => acc = call(add, 41); cb = fn add; r = call *cb (acc); goto(end) }
+```
+
+Parameter and return types are `int | float | string | bool | sym | label | fn |
+own | ref`, with `-> unit` for no return. Calls pass values by copy, `own`
+handles by move and `ref` handles by borrowing; the checker verifies arity,
+kinds and sorts, and `ret v` is checked against the declared return type. A
+function value (`fn add`) carries that signature, so `call *cb` is statically
+checked even when the target is chosen at runtime. The old `fn f = label` form
+is a **breaking error**.
 
 **Inferred `inv:`:** if a rule omits `inv:`, the desugarer infers it from op usage —
 `alloc`/`drop`/`move`/`read`/`write` on `x` → `x:own`; `borrow(y,x)` → `y:ref, x:own`;
@@ -74,7 +93,9 @@ required between rules at the *same* priority level — so a catch-all
 | op | meaning |
 |---|---|
 | `goto lbl` / `goto(lbl)` / `goto *x` | jump (direct, or indirect through a label var) |
-| `call(f)` / `call *x` / `ret` | call a declared fn directly, or a **first-class fn** held in var `x` (`cb = fn helper`); `ret` pops a frame |
+| `call(f, args)` / `dst = call(f, args)` | call a declared fn with arguments; the result binds to `dst` |
+| `call *x(args)` / `dst = call *x(args)` | call a **first-class fn** held in var `x` (`cb = fn helper`); checked against the fn value's signature |
+| `ret` / `ret v` | return from the function, optionally binding `v` in the caller's `dst` |
 | `alloc(x, f1, f2, …)` | allocate an anonymous-shape object, `x` becomes the owning handle |
 | `alloc(x, T)` | allocate an object of **custom type `T`** (declared with `type T = { f: sort, … }`) |
 | `borrow(y, x)` or `y = &x` | shared borrow: joins `y`'s link with `x`'s (grade 1 → ω) |

@@ -29,6 +29,10 @@ pub struct Obj {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Frame {
     pub ret: Option<String>, // return address label (None = top-level)
+    /// Caller variable that receives this call's result (`dst = call(...)`).
+    pub ret_dst: Option<String>,
+    /// Function whose body this frame runs (`None` for the top-level frame).
+    pub fn_name: Option<String>,
     pub owns: HashSet<Name>,
     pub refs: HashSet<Name>,
     pub consts: HashSet<Name>,
@@ -146,10 +150,12 @@ impl Heap {
         self.frames.last_mut().expect("frame stack non-empty")
     }
 
-    /// call: push a new frame with return address `ret`.
-    pub fn call(&mut self, ret: String) {
+    /// call: push a new frame with return address and result destination.
+    pub fn call(&mut self, ret: String, ret_dst: Option<String>, fn_name: String) {
         self.frames.push(Frame {
             ret: Some(ret),
+            ret_dst,
+            fn_name: Some(fn_name),
             ..Frame::default()
         });
     }
@@ -297,6 +303,24 @@ impl Heap {
         self.remove_from_link(&Port::SelfOf(obj_id));
         self.remove_from_link(&p); // own(x) becomes null
         self.frame_mut().owns.remove(&var);
+        Ok(())
+    }
+
+    /// Move an own handle across a frame boundary (call argument or return
+    /// value). The top frame is the destination; the one below is the source.
+    pub fn transfer_own(&mut self, from: Name, to: Name) -> Result<(), String> {
+        let li = self.port_link.remove(&Port::Own(from)).ok_or_else(|| {
+            format!("cannot pass own port {from}: it is null (already moved or dropped)")
+        })?;
+        self.remove_from_link(&Port::Own(to));
+        self.links[li].remove(&Port::Own(from));
+        self.links[li].insert(Port::Own(to));
+        self.port_link.insert(Port::Own(to), li);
+        if self.frames.len() >= 2 {
+            let callee = self.frames.len() - 1;
+            self.frames[callee - 1].owns.remove(&from);
+            self.frames[callee].owns.insert(to);
+        }
         Ok(())
     }
 

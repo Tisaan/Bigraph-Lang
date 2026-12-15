@@ -8,7 +8,7 @@
 //! indexes only answer the same questions the linear scans answered, in O(1)
 //! (O(log n) for lookups) instead of O(#rules + #types) per step.
 
-use crate::ast::{FieldSort, Guard, Program};
+use crate::ast::{FieldSort, FnDecl, Guard, Program};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug)]
@@ -17,8 +17,8 @@ pub struct ProgramIndex {
     by_label: HashMap<String, Vec<usize>>,
     /// `(label, rule)` -> explicit priority rank (0 = highest).
     priority: HashMap<String, HashMap<String, usize>>,
-    /// `fn name` -> entry label.
-    fn_entries: HashMap<String, String>,
+    /// `fn name` -> declaration (signature plus body).
+    fn_decls: HashMap<String, FnDecl>,
     /// Type name -> effective fields (inherited first, own overrides).
     fields: HashMap<String, Vec<(String, FieldSort)>>,
     /// Nominal subtyping, fully materialized for declared types.
@@ -46,10 +46,10 @@ impl ProgramIndex {
         }
 
         // --- functions ---
-        let fn_entries: HashMap<String, String> = program
+        let fn_decls: HashMap<String, FnDecl> = program
             .fns
             .iter()
-            .map(|f| (f.name.clone(), f.entry.clone()))
+            .map(|f| (f.name.clone(), f.clone()))
             .collect();
 
         // --- types: effective fields, subtyping ---
@@ -88,7 +88,7 @@ impl ProgramIndex {
         Self {
             by_label,
             priority,
-            fn_entries,
+            fn_decls,
             fields,
             subtypes,
             type_names,
@@ -109,8 +109,12 @@ impl ProgramIndex {
             .unwrap_or(usize::MAX)
     }
 
-    pub fn fn_entry(&self, name: &str) -> Option<&str> {
-        self.fn_entries.get(name).map(String::as_str)
+    pub fn fn_decl(&self, name: &str) -> Option<&FnDecl> {
+        self.fn_decls.get(name)
+    }
+
+    pub fn fn_names(&self) -> impl Iterator<Item = &str> {
+        self.fn_decls.keys().map(String::as_str)
     }
 
     pub fn has_type(&self, name: &str) -> bool {
@@ -194,12 +198,16 @@ mod tests {
                     name: "fallback".into(),
                     inv: None,
                     guard: Guard::At("work".into()),
-                    effect: vec![Op::Ret],
+                    effect: vec![Op::Ret(None)],
                 },
             ],
             fns: vec![crate::ast::FnDecl {
                 name: "helper".into(),
-                entry: "hstart".into(),
+                sig: crate::ast::FnSig {
+                    params: vec![],
+                    ret: None,
+                },
+                body: vec![Op::Ret(None)],
             }],
             types: vec![
                 crate::ast::TypeDecl {
@@ -226,7 +234,7 @@ mod tests {
         assert_eq!(idx.priority_of("work", "specific"), 0);
         assert_eq!(idx.priority_of("work", "fallback"), 1);
         assert_eq!(idx.priority_of("work", "unlisted"), usize::MAX);
-        assert_eq!(idx.fn_entry("helper"), Some("hstart"));
+        assert!(idx.fn_decl("helper").is_some());
     }
 
     #[test]

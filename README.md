@@ -44,7 +44,9 @@ rule free [ inv: h:own, h:1 ] {
 ```
 
 Values: `int · float · string · bool · symbol ('name) · @label` (first-class labels,
-`goto *x`). Functions: `fn f = entry_label` + `call(f)` / `ret`. Full reference in
+`goto *x`). Functions are independent of rules: `fn f(p: int) -> int { …; ret v }`
+with `dst = call(f, args)` or `dst = call *cb (args)` for first-class functions.
+Full reference in
 [language reference](docs/language-reference.md).
 
 ## Status
@@ -61,6 +63,9 @@ invariants, I/O, concurrency, arrays/bounds, cycle GC. See §10 of the idea doc 
 
 ## Releases
 
+- **v0.2.1** (2026-12-15) — **breaking**: `fn f = label` is an error; functions
+  are independent declarations with typed parameters, returns and `dst = call(...)`
+  / `call *cb(...)`.
 - **v0.2.0** (2026-12-15) — comptime path specialization: literal-fact dispatch
   pruning, direct dispatch, static indirect control flow, pinned selection,
   priority-ordered/CSE guard evaluation and Z3 dead-branch pruning. See
