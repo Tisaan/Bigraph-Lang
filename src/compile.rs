@@ -1,29 +1,38 @@
 //! Comptime path specialization (v0.2).
 //!
-//! The checker already computes abstract facts per label. This pass uses a
-//! smaller, deliberately simple fact lattice — known literal values of
-//! variables — to prune rule dispatch *before* the program runs:
+//! This pass computes a dispatch plan once, before the program runs:
 //!
-//! - a guard that is statically false at a label is removed from that label's
-//!   candidate set;
-//! - if exactly one candidate remains and its guard is statically true, the
-//!   runner skips guard evaluation and priority sorting entirely for that
-//!   label (a compiled direct dispatch);
-//! - everything else falls back to the ordinary dynamic matcher.
+//! 1. **Literal-fact fixpoint** over the goto CFG (keep-if-equal at joins)
+//!    decides which guards can fire at each label.
+//! 2. **Z3 dead-branch elimination**: a guard proven unsatisfiable under the
+//!    incoming facts is pruned (stronger than literal-only pruning).
+//! 3. **Direct dispatch**: when one candidate remains with a statically true
+//!    guard, guard evaluation and priority sorting are skipped entirely.
+//! 4. **Static indirect control flow**: `goto *x` / `call *x` become direct
+//!    `goto` / `call` when `x` holds a compile-time constant label/fn.
+//! 5. **Priority-ordered dispatch with CSE**: remaining labels are evaluated
+//!    in compile-time priority order (stop at the first true rule) and shared
+//!    guard atoms are evaluated only once per step.
+//! 6. **Pinned selection**: a rule that cannot write any variable its guard
+//!    (or a competing guard) reads keeps its selection for the whole rule body.
 //!
 //! Safety is never weakened: `drop`/`borrow`/field checks still run in the
-//! runtime matcher (§2). This pass only removes work that is provably
-//! redundant, and its facts are a *conservative* keep-if-equal join — at a
-//! merge a variable is only known if every incoming path gives the same value.
+//! runtime matcher (§2). Unknown values, joins at ⊤ and indirect flow with no
+//! static target all fall back to the ordinary dynamic path.
 
 use crate::ast::*;
-use std::collections::{HashMap, VecDeque};
+use crate::checker::guard_satisfiable;
+use crate::opt::ProgramIndex;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Variables with a statically known literal value.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Facts {
     pub lit: HashMap<String, Value>,
 }
+
+/// (label, rule, op index) → statically resolved indirect control-flow op.
+type IndirectTargets = HashMap<(String, String, usize), Op>;
 
 /// Dispatch decisions computed once from the desugared program.
 #[derive(Debug, Default)]
@@ -32,43 +41,71 @@ pub struct CompiledPlan {
     live: HashMap<String, Vec<usize>>,
     /// Labels whose dispatch is fully decided: one rule, guard statically true.
     fixed: HashMap<String, usize>,
+    /// Priority-sorted candidate indices for labels still decided at runtime.
+    dispatch: HashMap<String, Vec<usize>>,
+    /// (label, rule name, op index) → statically resolved replacement op.
+    indirect: HashMap<(String, String, usize), Op>,
+    /// (label, rule name) whose selection can be reused across its ops.
+    pinned: HashSet<(String, String)>,
 }
 
 impl CompiledPlan {
     /// Analyze `program` and build the dispatch plan.
     pub fn build(program: &Program) -> Self {
-        let facts = analyze(program);
+        let index = ProgramIndex::new(program);
+        let (facts, indirect) = analyze(program);
         let mut live = HashMap::new();
         let mut fixed = HashMap::new();
+        let mut dispatch = HashMap::new();
+        let mut pinned = HashSet::new();
 
         for (label, idxs) in candidates_by_label(program) {
+            let assumptions: Vec<(String, Value)> = match facts.get(&label) {
+                Some(f) => f.lit.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                None => Vec::new(),
+            };
             let mut possible = Vec::new();
             let mut knowingly_true = Vec::new();
             for i in idxs {
-                match guard_truth(&program.rules[i].guard, &label, &facts) {
-                    Some(false) => {} // statically impossible — prune
-                    Some(true) => {
-                        possible.push(i);
-                        knowingly_true.push(i);
-                    }
-                    None => possible.push(i),
+                let r = &program.rules[i];
+                let truth = guard_truth(&r.guard, &label, &facts);
+                if truth == Some(false) || !guard_satisfiable(&r.guard, &assumptions) {
+                    continue; // proven dead at this label — prune
+                }
+                possible.push(i);
+                if truth == Some(true) {
+                    knowingly_true.push(i);
                 }
             }
-            // Defensive: if the analysis says every guard is false, keep the
-            // original candidates — never change observable behaviour on the
-            // basis of a contradictory (possibly imprecise) fact set.
+            // Defensive: if every guard was proven false, keep the original
+            // candidates — never change behaviour on a contradictory analysis.
             if possible.is_empty() {
                 continue;
             }
+            let mut ordered = possible.clone();
+            ordered.sort_by_key(|&i| index.priority_of(&label, &program.rules[i].name));
+            dispatch.insert(label.clone(), ordered);
+
             if let [only] = possible.as_slice()
                 && knowingly_true.contains(only)
             {
                 fixed.insert(label.clone(), *only);
             }
+            for &i in &possible {
+                if can_pin(&program.rules[i], &label, program) {
+                    pinned.insert((label.clone(), program.rules[i].name.clone()));
+                }
+            }
             live.insert(label, possible);
         }
 
-        Self { live, fixed }
+        Self {
+            live,
+            fixed,
+            dispatch,
+            indirect,
+            pinned,
+        }
     }
 
     /// Rule index whose dispatch is fully decided at comptime, if any.
@@ -79,6 +116,23 @@ impl CompiledPlan {
     /// Pruned candidate indices, if facts were known at this label.
     pub fn live_rules(&self, label: &str) -> Option<&[usize]> {
         self.live.get(label).map(Vec::as_slice)
+    }
+
+    /// Candidates in firing order (highest priority first, stable source order
+    /// for ties) for labels still decided at runtime.
+    pub fn dispatch_order(&self, label: &str) -> Option<&[usize]> {
+        self.dispatch.get(label).map(Vec::as_slice)
+    }
+
+    /// Statically resolved replacement for an indirect control-flow op.
+    pub fn replacement_op(&self, label: &str, rule: &str, opidx: usize) -> Option<&Op> {
+        self.indirect
+            .get(&(label.to_string(), rule.to_string(), opidx))
+    }
+
+    /// Can this rule's selection be reused across its whole effect?
+    pub fn is_pinned(&self, label: &str, rule: &str) -> bool {
+        self.pinned.contains(&(label.to_string(), rule.to_string()))
     }
 }
 
@@ -130,8 +184,76 @@ fn guard_truth_in(g: &Guard, label: &str, facts: &Facts) -> Option<bool> {
                 CmpOp::Ge => cur >= rhs,
             })
         }),
+        // Nullness and field paths are dynamic state, not literal facts.
         Guard::IsNull(_) | Guard::NotNull(_) => None,
     }
+}
+
+/// Variables and dotted field paths read by a guard.
+fn guard_reads(g: &Guard, vars: &mut HashSet<String>, fields: &mut HashSet<String>) {
+    match g {
+        Guard::At(_) => {}
+        Guard::And(a, b) => {
+            guard_reads(a, vars, fields);
+            guard_reads(b, vars, fields);
+        }
+        Guard::Not(inner) => guard_reads(inner, vars, fields),
+        Guard::Eq(v, _) | Guard::Ne(v, _) | Guard::Cmp(v, _, _) => {
+            vars.insert(v.clone());
+        }
+        Guard::IsNull(p) | Guard::NotNull(p) => {
+            vars.insert(p.split('.').next().unwrap_or(p).to_string());
+            if p.contains('.') {
+                fields.insert(p.clone());
+            }
+        }
+    }
+}
+
+/// Variables and dotted field paths written by an effect.
+fn effect_writes(effects: &[Op], vars: &mut HashSet<String>, fields: &mut HashSet<String>) {
+    for op in effects {
+        match op {
+            Op::Move(dst, src) => {
+                vars.insert(dst.clone());
+                vars.insert(src.clone()); // src becomes null
+            }
+            Op::Set(v, _)
+            | Op::Add(v, _)
+            | Op::AddFieldConst(v, _, _)
+            | Op::Read(v, _, _)
+            | Op::MoveField(v, _, _)
+            | Op::Alloc2(v, _)
+            | Op::AllocTyped(v, _)
+            | Op::Drop(v)
+            | Op::Borrow(v, _) => {
+                vars.insert(v.clone());
+            }
+            Op::Write(dst, f, _) | Op::WriteLit(dst, f, _) | Op::WriteNull(dst, f) => {
+                vars.insert(dst.clone());
+                fields.insert(format!("{}.{}", dst, f.rsplit('.').next().unwrap_or(f)));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A selection can be pinned only when no guard at this label can change while
+/// the rule runs: no read variable or field is written by the effect.
+fn can_pin(rule: &Rule, label: &str, program: &Program) -> bool {
+    let mut reads_v = HashSet::new();
+    let mut reads_f = HashSet::new();
+    for r in program
+        .rules
+        .iter()
+        .filter(|r| guard_label(&r.guard) == Some(label))
+    {
+        guard_reads(&r.guard, &mut reads_v, &mut reads_f);
+    }
+    let mut writes_v = HashSet::new();
+    let mut writes_f = HashSet::new();
+    effect_writes(&rule.effect, &mut writes_v, &mut writes_f);
+    reads_v.is_disjoint(&writes_v) && reads_f.is_disjoint(&writes_f)
 }
 
 /// Keep-if-equal join: a variable survives only with the same value on every
@@ -146,10 +268,18 @@ fn join(a: &Facts, b: &Facts) -> Facts {
     Facts { lit }
 }
 
-/// Apply a rule's effects to the facts, returning its direct `goto` targets.
-fn transfer(effects: &[Op], facts: &mut Facts) -> Vec<String> {
-    let mut targets = Vec::new();
-    for op in effects {
+#[derive(Default)]
+struct Transfer {
+    /// Direct `goto` targets for fact propagation.
+    targets: Vec<String>,
+    /// Per-op resolution: `None` clears a stale resolution on later visits.
+    indirect_actions: Vec<(usize, Option<Op>)>,
+}
+
+/// Apply a rule's effects to the facts, collecting control-flow information.
+fn transfer(program: &Program, effects: &[Op], facts: &mut Facts) -> Transfer {
+    let mut out = Transfer::default();
+    for (opidx, op) in effects.iter().enumerate() {
         match op {
             Op::Set(v, val) => {
                 facts.lit.insert(v.clone(), val.clone());
@@ -159,6 +289,28 @@ fn transfer(effects: &[Op], facts: &mut Facts) -> Vec<String> {
                     facts.lit.insert(dst.clone(), v);
                 } else {
                     facts.lit.remove(dst);
+                }
+            }
+            Op::Goto(l) => out.targets.push(l.clone()),
+            Op::GotoVar(x) => {
+                if let Some(Value::Label(l)) = facts.lit.get(x) {
+                    out.indirect_actions
+                        .push((opidx, Some(Op::Goto(l.clone()))));
+                    out.targets.push(l.clone());
+                } else {
+                    out.indirect_actions.push((opidx, None));
+                }
+            }
+            Op::CallVar(x) => {
+                if let Some(Value::Fn(f)) = facts.lit.get(x) {
+                    if program.fns.iter().any(|d| &d.name == f) {
+                        out.indirect_actions
+                            .push((opidx, Some(Op::Call(f.clone()))));
+                    } else {
+                        out.indirect_actions.push((opidx, None));
+                    }
+                } else {
+                    out.indirect_actions.push((opidx, None));
                 }
             }
             // These make a variable's value unknown. `Add` is deliberately
@@ -173,10 +325,11 @@ fn transfer(effects: &[Op], facts: &mut Facts) -> Vec<String> {
             | Op::Drop(v) => {
                 facts.lit.remove(v);
             }
-            Op::Goto(l) => targets.push(l.clone()),
-            // indirect control flow / calls: no static target, no facts carried
-            Op::GotoVar(_) | Op::CallVar(_) | Op::Call(_) | Op::Ret => {}
-            Op::Borrow(_, _)
+            // indirect control flow / calls without a static target carry no
+            // facts; field writes don't change scalar literal facts.
+            Op::Call(_)
+            | Op::Ret
+            | Op::Borrow(_, _)
             | Op::Write(_, _, _)
             | Op::WriteLit(_, _, _)
             | Op::WriteNull(_, _)
@@ -184,10 +337,10 @@ fn transfer(effects: &[Op], facts: &mut Facts) -> Vec<String> {
             | Op::While { .. } => {}
         }
     }
-    targets
+    out
 }
 
-fn analyze(program: &Program) -> HashMap<String, Facts> {
+fn analyze(program: &Program) -> (HashMap<String, Facts>, IndirectTargets) {
     let by_label = candidates_by_label(program);
     let entry = program
         .rules
@@ -199,6 +352,7 @@ fn analyze(program: &Program) -> HashMap<String, Facts> {
 
     let mut states: HashMap<String, Facts> = HashMap::new();
     states.insert(entry.clone(), Facts::default());
+    let mut indirect: IndirectTargets = HashMap::new();
     let mut work = VecDeque::from([entry]);
     let mut iter = 0;
     while let Some(label) = work.pop_front() {
@@ -210,8 +364,21 @@ fn analyze(program: &Program) -> HashMap<String, Facts> {
             continue;
         };
         for &ri in by_label.get(&label).map(Vec::as_slice).unwrap_or(&[]) {
+            let rule = &program.rules[ri];
             let mut out = in_facts.clone();
-            for target in transfer(&program.rules[ri].effect, &mut out) {
+            let t = transfer(program, &rule.effect, &mut out);
+            for (opidx, resolved) in t.indirect_actions {
+                let key = (label.clone(), rule.name.clone(), opidx);
+                match resolved {
+                    Some(op) => {
+                        indirect.insert(key, op);
+                    }
+                    None => {
+                        indirect.remove(&key);
+                    }
+                }
+            }
+            for target in t.targets {
                 let merged = match states.get(&target) {
                     None => out.clone(),
                     Some(old) => join(old, &out),
@@ -225,7 +392,7 @@ fn analyze(program: &Program) -> HashMap<String, Facts> {
             }
         }
     }
-    states
+    (states, indirect)
 }
 
 #[cfg(test)]
@@ -272,5 +439,48 @@ mod tests {
             "#,
         );
         assert!(p.fixed_rule("join").is_none(), "c is unknown at the join");
+    }
+
+    #[test]
+    fn resolves_indirect_goto_and_call() {
+        let (_program, p) = compile(
+            r#"
+            fn helper = hstart
+            rule start { when at(start) => tgt = @after; cb = fn helper; call *cb; goto *tgt }
+            rule hstart { when at(hstart) => ret }
+            rule after { when at(after) => goto(end) }
+            "#,
+        );
+        assert_eq!(
+            p.replacement_op("start", "start", 3),
+            Some(&Op::Goto("after".into()))
+        );
+        assert_eq!(
+            p.replacement_op("start", "start", 2),
+            Some(&Op::Call("helper".into()))
+        );
+    }
+
+    #[test]
+    fn pins_only_rules_that_do_not_write_guard_inputs() {
+        let (_program, p) = compile(
+            r#"
+            rule start { when at(start) && flag == 1 => acc = 0; acc += 2; goto(end) }
+            rule other { when at(other) && c == 1 => c = 2; goto(end) }
+            "#,
+        );
+        assert!(p.is_pinned("start", "start"));
+        assert!(!p.is_pinned("other", "other"), "c is written by the rule");
+    }
+
+    #[test]
+    fn z3_prunes_contradictory_guards() {
+        let (_program, p) = compile(
+            r#"
+            rule start { when at(start) => goto(work) }
+            rule dead { when at(work) && x == 1 && x == 2 => acc = 1; goto(end) }
+            "#,
+        );
+        assert!(p.live_rules("work").is_none(), "x cannot be both 1 and 2");
     }
 }

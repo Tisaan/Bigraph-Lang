@@ -1252,35 +1252,43 @@ fn guard_constraints(
     }
 }
 
-fn guards_exclusive(a: &Rule, b: &Rule) -> bool {
-    // v1: use z3 over the Cmp constraints; null/notnull handled symbolically
-    // as booleans. If z3 says SAT for (guards_a ∧ guards_b), not exclusive.
-    use z3::ast::Ast;
-    use z3::{Config, Context, SatResult, Solver};
+/// Shared Z3 encoding of guard constraints, used both for rule-exclusivity
+/// and for comptime dead-branch pruning in `compile.rs`.
+mod z3util {
+    use super::*;
+    use std::collections::HashMap;
+    use z3::ast::{Ast, Bool, Real};
+    use z3::{Context, Solver};
 
-    let cfg = Config::new();
-    let ctx = Context::new(&cfg);
-    let solver = Solver::new(&ctx);
-
-    let mut var_atoms: std::collections::HashMap<String, z3::ast::Real<'_>> =
-        std::collections::HashMap::new();
-    let mut null_atoms: std::collections::HashMap<String, z3::ast::Bool<'_>> =
-        std::collections::HashMap::new();
-
-    /// Exact rational for a numeric guard literal. `from_real(ctx, v as i32, 1)`
-    /// truncates fractions and overflows large integers; two genuinely
-    /// overlapping guards could then be reported as exclusive (unsound).
-    fn real_const<'c>(ctx: &'c Context, v: f64) -> z3::ast::Real<'c> {
-        z3::ast::Real::from_real_str(ctx, &format!("{v}"), "1")
-            .unwrap_or_else(|| z3::ast::Real::from_real(ctx, v as i32, 1))
+    pub(super) struct Atoms<'c> {
+        pub vars: HashMap<String, Real<'c>>,
+        pub nulls: HashMap<String, Bool<'c>>,
+        pub sorts: HashMap<String, Bool<'c>>,
     }
 
-    fn add_guard<'c>(
+    impl<'c> Atoms<'c> {
+        pub fn new() -> Self {
+            Self {
+                vars: HashMap::new(),
+                nulls: HashMap::new(),
+                sorts: HashMap::new(),
+            }
+        }
+    }
+
+    /// Exact rational for a numeric literal: `v as i32` truncates fractions
+    /// and overflows large integers, which could make overlapping guards look
+    /// exclusive (unsound).
+    fn real_const<'c>(ctx: &'c Context, v: f64) -> Real<'c> {
+        Real::from_real_str(ctx, &format!("{v}"), "1")
+            .unwrap_or_else(|| Real::from_real(ctx, v as i32, 1))
+    }
+
+    pub(super) fn assert_guard<'c>(
         ctx: &'c Context,
         solver: &Solver<'c>,
         g: &Guard,
-        var_atoms: &mut std::collections::HashMap<String, z3::ast::Real<'c>>,
-        null_atoms: &mut std::collections::HashMap<String, z3::ast::Bool<'c>>,
+        atoms: &mut Atoms<'c>,
     ) {
         let mut cmps = Vec::new();
         let mut eqs = Vec::new();
@@ -1290,9 +1298,10 @@ fn guards_exclusive(a: &Rule, b: &Rule) -> bool {
         guard_constraints(g, &mut cmps, &mut eqs, &mut nes, &mut nulls, &mut notnulls);
         for (v, op, n) in cmps {
             let nv = n.as_num().unwrap_or(0.0);
-            let iv = var_atoms
+            let iv = atoms
+                .vars
                 .entry(v.clone())
-                .or_insert_with(|| z3::ast::Real::new_const(ctx, v.as_str()))
+                .or_insert_with(|| Real::new_const(ctx, v.as_str()))
                 .clone();
             let c = real_const(ctx, nv);
             let e = match op {
@@ -1303,22 +1312,22 @@ fn guards_exclusive(a: &Rule, b: &Rule) -> bool {
             };
             solver.assert(&e);
         }
-        // Eq/Ne on numeric literals → constraints; on other sorts → booleans
-        let mut sort_atoms: std::collections::HashMap<String, z3::ast::Bool<'c>> =
-            std::collections::HashMap::new();
+        // Eq/Ne on numeric literals → Real constraints; other sorts → booleans
         for (v, val) in eqs {
             match val.as_num() {
                 Some(nv) => {
-                    let iv = var_atoms
+                    let iv = atoms
+                        .vars
                         .entry(v.clone())
-                        .or_insert_with(|| z3::ast::Real::new_const(ctx, v.as_str()))
+                        .or_insert_with(|| Real::new_const(ctx, v.as_str()))
                         .clone();
                     solver.assert(&iv._eq(&real_const(ctx, nv)));
                 }
                 None => {
-                    let b = sort_atoms
+                    let b = atoms
+                        .sorts
                         .entry(v.clone())
-                        .or_insert_with(|| z3::ast::Bool::new_const(ctx, format!("eq_{v}")))
+                        .or_insert_with(|| Bool::new_const(ctx, format!("eq_{v}")))
                         .clone();
                     solver.assert(&b);
                 }
@@ -1327,39 +1336,76 @@ fn guards_exclusive(a: &Rule, b: &Rule) -> bool {
         for (v, val) in nes {
             match val.as_num() {
                 Some(nv) => {
-                    let iv = var_atoms
+                    let iv = atoms
+                        .vars
                         .entry(v.clone())
-                        .or_insert_with(|| z3::ast::Real::new_const(ctx, v.as_str()))
+                        .or_insert_with(|| Real::new_const(ctx, v.as_str()))
                         .clone();
                     solver.assert(&iv._eq(&real_const(ctx, nv)).not());
                 }
                 None => {
-                    let b = sort_atoms
+                    let b = atoms
+                        .sorts
                         .entry(v.clone())
-                        .or_insert_with(|| z3::ast::Bool::new_const(ctx, format!("eq_{v}")))
+                        .or_insert_with(|| Bool::new_const(ctx, format!("eq_{v}")))
                         .clone();
                     solver.assert(&b.not());
                 }
             }
         }
         for v in nulls {
-            let b = null_atoms
+            let b = atoms
+                .nulls
                 .entry(v.clone())
-                .or_insert_with(|| z3::ast::Bool::new_const(ctx, format!("isnull_{v}")))
+                .or_insert_with(|| Bool::new_const(ctx, format!("isnull_{v}")))
                 .clone();
             solver.assert(&b);
         }
         for v in notnulls {
-            let b = null_atoms
+            let b = atoms
+                .nulls
                 .entry(v.clone())
-                .or_insert_with(|| z3::ast::Bool::new_const(ctx, format!("isnull_{v}")))
+                .or_insert_with(|| Bool::new_const(ctx, format!("isnull_{v}")))
                 .clone();
             solver.assert(&b.not());
         }
     }
+}
 
-    add_guard(&ctx, &solver, &a.guard, &mut var_atoms, &mut null_atoms);
-    add_guard(&ctx, &solver, &b.guard, &mut var_atoms, &mut null_atoms);
+/// Can `g` be true given the comptime literal facts? `Unknown` is treated as
+/// SAT (conservative): only a proven UNSAT prunes a branch.
+pub(crate) fn guard_satisfiable(g: &Guard, assumptions: &[(String, Value)]) -> bool {
+    use z3::{Config, Context, SatResult, Solver};
+
+    let cfg = Config::new();
+    let ctx = Context::new(&cfg);
+    let solver = Solver::new(&ctx);
+    let mut atoms = z3util::Atoms::new();
+    // Literal facts are encoded with the very same Eq constraint as a guard.
+    for (v, val) in assumptions {
+        z3util::assert_guard(
+            &ctx,
+            &solver,
+            &Guard::Eq(v.clone(), val.clone()),
+            &mut atoms,
+        );
+    }
+    z3util::assert_guard(&ctx, &solver, g, &mut atoms);
+
+    !matches!(solver.check(), SatResult::Unsat)
+}
+
+fn guards_exclusive(a: &Rule, b: &Rule) -> bool {
+    // v1: use z3 over the guard constraints; if SAT, the guards overlap.
+    use z3::{Config, Context, SatResult, Solver};
+
+    let cfg = Config::new();
+    let ctx = Context::new(&cfg);
+    let solver = Solver::new(&ctx);
+    let mut atoms = z3util::Atoms::new();
+
+    z3util::assert_guard(&ctx, &solver, &a.guard, &mut atoms);
+    z3util::assert_guard(&ctx, &solver, &b.guard, &mut atoms);
 
     match solver.check() {
         SatResult::Unsat => true,   // no overlap — exclusive

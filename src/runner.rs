@@ -19,6 +19,9 @@ pub struct Runner {
     /// (frame_depth, name) -> heap var id
     pub vars: HashMap<(usize, String), u32>,
     pub steps: usize,
+    /// (frame depth, label, rule) whose selection is pinned across its ops.
+    /// Comptime analysis proved no guard input changes during the rule body.
+    active: Option<(usize, String, String)>,
 }
 
 impl Runner {
@@ -28,6 +31,7 @@ impl Runner {
             pc: (entry.to_string(), 0),
             vars: HashMap::new(),
             steps: 0,
+            active: None,
         }
     }
 
@@ -67,6 +71,7 @@ impl Runner {
         let index = ProgramIndex::new(program);
         let plan = CompiledPlan::build(program);
         let trace = std::env::var("LB_TRACE").is_ok();
+        self.active = None; // re-established when a rule is selected at op #0
         loop {
             if self.steps >= max_steps {
                 return Err(format!(
@@ -120,21 +125,48 @@ impl Runner {
                     }
                 ));
             }
-            let rule = if let Some(ri) = fixed {
+            let depth = self.heap.frames.len() - 1;
+            let pinned_name = if opidx > 0 {
+                match &self.active {
+                    Some((d, l, name)) if *d == depth && l == &label => Some(name.clone()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let pinned = pinned_name
+                .as_deref()
+                .and_then(|n| program.rules.iter().find(|r| r.name == n));
+            let rule = if let Some(r) = pinned {
+                r
+            } else if let Some(ri) = fixed {
                 &program.rules[ri]
             } else {
-                // Rule selection (§9.5): among candidates whose guard is true,
-                // pick the highest priority — explicit `priority lbl: a > b > …`
-                // first, then source order. `sort_by_key` is stable, so ties
-                // keep source order.
-                let mut true_rules: Vec<&Rule> = candidates
-                    .iter()
-                    .filter(|r| self.eval_guard(&index, &r.guard))
-                    .copied()
-                    .collect();
-                true_rules.sort_by_key(|r| index.priority_of(&label, &r.name));
-                match true_rules.first() {
-                    Some(r) => *r,
+                // Firing order is precomputed at comptime. Evaluate guards in
+                // that order, stopping at the first true one; cache shared
+                // atoms so repeated sub-guards are evaluated only once.
+                let mut cache: Vec<(Guard, bool)> = Vec::new();
+                let mut chosen = None;
+                if let Some(order) = plan.dispatch_order(&label) {
+                    for &ri in order {
+                        let r = &program.rules[ri];
+                        if self.eval_guard_cached(&index, &r.guard, &mut cache) {
+                            chosen = Some(r);
+                            break;
+                        }
+                    }
+                } else {
+                    let mut ordered: Vec<&Rule> = candidates.clone();
+                    ordered.sort_by_key(|r| index.priority_of(&label, &r.name));
+                    for r in ordered {
+                        if self.eval_guard_cached(&index, &r.guard, &mut cache) {
+                            chosen = Some(r);
+                            break;
+                        }
+                    }
+                }
+                match chosen {
+                    Some(r) => r,
                     None => {
                         if trace {
                             for c in &candidates {
@@ -153,6 +185,9 @@ impl Runner {
                     }
                 }
             };
+            if opidx == 0 && plan.is_pinned(&label, &rule.name) {
+                self.active = Some((depth, label.clone(), rule.name.clone()));
+            }
             if opidx >= rule.effect.len() {
                 // rule exhausted: advance to the rule's final goto target, or halt
                 if let Some(Op::Goto(l)) = rule.effect.last() {
@@ -162,7 +197,11 @@ impl Runner {
                 }
                 continue;
             }
-            let op = rule.effect[opidx].clone();
+            // A statically resolved `goto *x` / `call *x` runs as a direct op.
+            let op = plan
+                .replacement_op(&label, &rule.name, opidx)
+                .cloned()
+                .unwrap_or_else(|| rule.effect[opidx].clone());
             if trace {
                 eprintln!("step {}: {} op#{opidx} {op:?}", self.steps, rule.name);
             }
@@ -246,6 +285,30 @@ impl Runner {
             }
             Guard::Ne(v, val) => !self.eval_guard(index, &Guard::Eq(v.clone(), val.clone())),
             Guard::Not(inner) => !self.eval_guard(index, inner),
+        }
+    }
+
+    /// Guard evaluation with common atoms cached for one dispatch step.
+    fn eval_guard_cached(
+        &mut self,
+        index: &ProgramIndex,
+        g: &Guard,
+        cache: &mut Vec<(Guard, bool)>,
+    ) -> bool {
+        match g {
+            Guard::At(l) => self.pc.0 == *l,
+            Guard::And(a, b) => {
+                self.eval_guard_cached(index, a, cache) && self.eval_guard_cached(index, b, cache)
+            }
+            Guard::Not(inner) => !self.eval_guard_cached(index, inner, cache),
+            atom => {
+                if let Some((_, v)) = cache.iter().find(|(k, _)| k == atom) {
+                    return *v;
+                }
+                let v = self.eval_guard(index, atom);
+                cache.push((atom.clone(), v));
+                v
+            }
         }
     }
 

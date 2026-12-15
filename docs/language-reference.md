@@ -194,10 +194,15 @@ questions as the old linear scans.
 fixpoint over the goto CFG (keep-if-equal at joins) decides which guards can
 fire at each label. Statically false candidates are pruned, and when one
 candidate remains with a statically true guard the runner skips guard
-evaluation and priority sorting (direct dispatch). Null checks, indirect jumps
-and joins with conflicting facts stay dynamic. `Add` is not folded, so loops
-converge. Runtime safety checks — the exact-link `drop`, borrows, field sorts
-and subtyping — are unchanged: the matcher remains the backstop.
+evaluation and priority sorting (direct dispatch). It also prunes guards Z3
+proves unsatisfiable, resolves `goto *x` / `call *x` when the target is a known
+constant, pins a rule's selection across its ops when no guard input changes,
+and evaluates remaining guards in priority order with shared atoms cached.
+Null checks, unresolvable indirect jumps and joins with conflicting facts stay
+dynamic. `Add` is not folded, so loops converge. Runtime safety checks — the
+exact-link `drop`, borrows, field sorts and subtyping — are unchanged: the
+matcher remains the backstop. The [optimization roadmap](optimization-roadmap.md)
+records the larger changes still to come.
 
 ## Architecture notes (checker)
 

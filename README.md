@@ -61,7 +61,10 @@ invariants, I/O, concurrency, arrays/bounds, cycle GC. See §10 of the idea doc 
 
 ## Releases
 
-- **v0.2.0** (2026-12-15) — comptime path specialization (literal-fact dispatch
-  pruning; direct dispatch for statically decided labels).
+- **v0.2.0** (2026-12-15) — comptime path specialization: literal-fact dispatch
+  pruning, direct dispatch, static indirect control flow, pinned selection,
+  priority-ordered/CSE guard evaluation and Z3 dead-branch pruning. See
+  [`docs/optimization-roadmap.md`](docs/optimization-roadmap.md) for the bigger
+  items left for later.
 - **v0.1.0** (2026-12-15) — first tagged prototype release. See
   [`CHANGELOG.md`](CHANGELOG.md) for the contents and fixes.
