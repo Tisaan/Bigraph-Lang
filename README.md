@@ -52,13 +52,16 @@ Values: `int · float · string · bool · symbol ('name) · @label` (first-clas
 Prototype v1: static + dynamic checking agree on the test suite (safe programs run;
 drop-with-borrow and double-drop are rejected on both layers). Custom types with
 nominal subtyping (`type D = B { … }`), first-class functions/labels, explicit
-rule priorities (`priority lbl: a > b`), compile-time sort checks at joins, and a
-dead-state check are implemented — see the AS-BUILT log in the idea doc.
+rule priorities (`priority lbl: a > b`), compile-time sort checks at joins, a
+dead-state check, and comptime dispatch specialization are implemented — see the
+AS-BUILT log in the idea doc and `src/compile.rs`.
 Not yet done: machine-checked (Rocq) proof of the core calculus, SMT-inferred loop
 invariants, I/O, concurrency, arrays/bounds, cycle GC. See §10 of the idea doc and
 `docs/language-reference.md` → Known v1 limitations.
 
 ## Releases
 
+- **v0.2.0** (2026-12-15) — comptime path specialization (literal-fact dispatch
+  pruning; direct dispatch for statically decided labels).
 - **v0.1.0** (2026-12-15) — first tagged prototype release. See
   [`CHANGELOG.md`](CHANGELOG.md) for the contents and fixes.

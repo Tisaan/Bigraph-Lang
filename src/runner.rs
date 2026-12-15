@@ -7,6 +7,7 @@
 //! Labels are first-class values: `x = @foo; goto *x`.
 
 use crate::ast::*;
+use crate::compile::CompiledPlan;
 use crate::heap::{Heap, Name, Port};
 use crate::opt::ProgramIndex;
 use std::collections::HashMap;
@@ -61,8 +62,10 @@ impl Runner {
     }
 
     pub fn run(&mut self, program: &Program, max_steps: usize) -> Result<String, String> {
-        // Precompute rule/priority/type indexes once; every step reuses them.
+        // Precompute rule/priority/type indexes and the comptime dispatch plan
+        // once; every step reuses them.
         let index = ProgramIndex::new(program);
+        let plan = CompiledPlan::build(program);
         let trace = std::env::var("LB_TRACE").is_ok();
         loop {
             if self.steps >= max_steps {
@@ -76,26 +79,32 @@ impl Runner {
             if label == "end" || label == "done" {
                 return Ok(format!("halted at {label}"));
             }
+            // Comptime dispatch plan: a label whose guard is decided at
+            // compile time skips both guard evaluation and priority sorting.
+            // Other labels use pruned candidates (if facts were known) or the
+            // full index, then the ordinary dynamic matcher.
+            let fixed = plan.fixed_rule(&label);
+            let candidates: Vec<&Rule> = if let Some(ri) = fixed {
+                vec![&program.rules[ri]]
+            } else if let Some(live) = plan.live_rules(&label) {
+                live.iter().map(|&i| &program.rules[i]).collect()
+            } else {
+                index
+                    .candidates(&label)
+                    .iter()
+                    .map(|&i| &program.rules[i])
+                    .collect()
+            };
             if trace && self.steps < 6 {
                 eprintln!(
-                    "pc=({label},{opidx}) candidates={:?}",
-                    index
-                        .candidates(&label)
+                    "pc=({label},{opidx}) candidates={:?} fixed={:?}",
+                    candidates
                         .iter()
-                        .map(|&i| (
-                            &program.rules[i].name,
-                            format!("{:?}", program.rules[i].guard)
-                        ))
-                        .collect::<Vec<_>>()
+                        .map(|r| (&r.name, format!("{:?}", r.guard)))
+                        .collect::<Vec<_>>(),
+                    fixed
                 );
             }
-            // Optimization layer: O(1) candidate lookup instead of scanning
-            // every rule in the program on every step.
-            let candidates: Vec<&Rule> = index
-                .candidates(&label)
-                .iter()
-                .map(|&i| &program.rules[i])
-                .collect();
             if candidates.is_empty() {
                 let known: Vec<&str> = program
                     .rules
@@ -111,33 +120,37 @@ impl Runner {
                     }
                 ));
             }
-            // Rule selection (§9.5): among candidates whose guard is true,
-            // pick the highest priority — explicit `priority lbl: a > b > …`
-            // first, then source order. `sort_by_key` is stable, so ties keep
-            // source order.
-            let mut true_rules: Vec<&Rule> = candidates
-                .iter()
-                .filter(|r| self.eval_guard(&index, &r.guard))
-                .copied()
-                .collect();
-            true_rules.sort_by_key(|r| index.priority_of(&label, &r.name));
-            let rule = match true_rules.first() {
-                Some(r) => *r,
-                None => {
-                    if trace {
-                        for c in &candidates {
-                            eprintln!(
-                                "  candidate {} guard={:?} eval={}",
-                                c.name,
-                                c.guard,
-                                self.eval_guard(&index, &c.guard)
-                            );
+            let rule = if let Some(ri) = fixed {
+                &program.rules[ri]
+            } else {
+                // Rule selection (§9.5): among candidates whose guard is true,
+                // pick the highest priority — explicit `priority lbl: a > b > …`
+                // first, then source order. `sort_by_key` is stable, so ties
+                // keep source order.
+                let mut true_rules: Vec<&Rule> = candidates
+                    .iter()
+                    .filter(|r| self.eval_guard(&index, &r.guard))
+                    .copied()
+                    .collect();
+                true_rules.sort_by_key(|r| index.priority_of(&label, &r.name));
+                match true_rules.first() {
+                    Some(r) => *r,
+                    None => {
+                        if trace {
+                            for c in &candidates {
+                                eprintln!(
+                                    "  candidate {} guard={:?} eval={}",
+                                    c.name,
+                                    c.guard,
+                                    self.eval_guard(&index, &c.guard)
+                                );
+                            }
                         }
+                        return Ok(format!(
+                            "halted at {label} (no guard true among {} candidate rule(s))",
+                            candidates.len()
+                        ));
                     }
-                    return Ok(format!(
-                        "halted at {label} (no guard true among {} candidate rule(s))",
-                        candidates.len()
-                    ));
                 }
             };
             if opidx >= rule.effect.len() {

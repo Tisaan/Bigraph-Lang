@@ -1,5 +1,6 @@
 mod ast;
 mod checker;
+mod compile;
 mod heap;
 mod opt;
 mod parser;

@@ -176,7 +176,9 @@ src/heap.rs      the bigraph: frames stack, objs, link partition; drop = exact-l
 src/checker.rs   static checker: kinds + grades, z3 guard exclusivity
 src/runner.rs    dynamic runner: pc = (label, op-index), matcher-enforced safety
 src/opt.rs       optimization layer: precomputed rule/priority/type indexes
+src/compile.rs   comptime path specialization: literal-fact dispatch pruning
 src/main.rs      built-in suite + `run <file>` CLI
+```
 
 `src/opt.rs` builds a `ProgramIndex` once per run: `at(label) → rules`,
 `(label, rule) → priority`, cached effective fields and the full `extends`
@@ -187,7 +189,15 @@ guard-exclusivity pass. The lexer likewise computes line starts once and only
 formats locations on error paths (previously it rescanned the source for every
 token). None of this changes semantics — the indexes answer exactly the same
 questions as the old linear scans.
-```
+
+`src/compile.rs` (v0.2) adds a comptime **dispatch plan**: a literal-fact
+fixpoint over the goto CFG (keep-if-equal at joins) decides which guards can
+fire at each label. Statically false candidates are pruned, and when one
+candidate remains with a statically true guard the runner skips guard
+evaluation and priority sorting (direct dispatch). Null checks, indirect jumps
+and joins with conflicting facts stay dynamic. `Add` is not folded, so loops
+converge. Runtime safety checks — the exact-link `drop`, borrows, field sorts
+and subtyping — are unchanged: the matcher remains the backstop.
 
 ## Architecture notes (checker)
 

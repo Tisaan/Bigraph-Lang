@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.0 — 2026-12-15
+
+Comptime path specialization.
+
+- New `src/compile.rs`: a literal-fact fixpoint over the goto CFG (keep-if-equal
+  at joins) decides which guards can fire at each label. Statically false
+  candidates are pruned; when exactly one candidate remains with a statically
+  true guard, the runner skips guard evaluation and priority sorting entirely
+  (direct dispatch). Everything else uses the ordinary dynamic matcher.
+- `Add` values are deliberately not folded, so the fixpoint converges in loops;
+  joins use keep-if-equal, so conflicting branches never produce a false fact.
+- Runtime safety checks (exact-link `drop`, borrows, field sorts/subtyping) are
+  unchanged — the matcher remains the backstop.
+- Verified: 9 unit tests (2 new for specialization), 6-case suite, 24 examples.
+
 ## 0.1.0 — 2026-12-15
 
 First tagged release of the λ-bigraph prototype.
