@@ -56,7 +56,10 @@ drop-with-borrow and double-drop are rejected on both layers). Custom types with
 nominal subtyping (`type D = B { … }`), first-class functions/labels, explicit
 rule priorities (`priority lbl: a > b`), compile-time sort checks at joins, a
 dead-state check, and comptime dispatch specialization are implemented — see the
-AS-BUILT log in the idea doc and `src/compile.rs`.
+AS-BUILT log in the idea doc and `src/compile.rs`. The runner executes a flat
+bytecode IR over an interned (`u32`-id) dense heap (`src/bytecode.rs`,
+`src/sym.rs`): no per-step string/clone allocation, O(1) exact-link `drop`
+check, semantics and error output unchanged.
 Not yet done: machine-checked (Rocq) proof of the core calculus, SMT-inferred loop
 invariants, I/O, concurrency, resizable arrays (fixed-size `[T; n]` with `int`
 indices and matcher-enforced bounds exist), cycle GC. See §10 of the idea doc and
@@ -69,7 +72,10 @@ indices and matcher-enforced bounds exist), cycle GC. See §10 of the idea doc a
   / `call *cb(...)`. Also adds fixed-size `int`-indexed arrays `[T; n]` with
   matcher-enforced bounds, and ADTs (sum types): `type Shape = Circle { r: int } | Point`,
   `alloc(x, Circle)`, `x is Circle` guards, statically-exhaustive `match x { … }`,
-  and `@Shape` width subtyping (any variant of the ADT).
+  and `@Shape` width subtyping (any variant of the ADT). Representation pass:
+  flat bytecode IR over a dense interned heap (`src/bytecode.rs`, `src/sym.rs`)
+  — no per-step string/clone allocation, O(1) exact-link `drop`, semantics and
+  diagnostics unchanged.
 - **v0.2.0** (2026-12-15) — comptime path specialization: literal-fact dispatch
   pruning, direct dispatch, static indirect control flow, pinned selection,
   priority-ordered/CSE guard evaluation and Z3 dead-branch pruning. See

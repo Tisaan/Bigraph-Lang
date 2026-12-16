@@ -1,4 +1,5 @@
 mod ast;
+mod bytecode;
 mod checker;
 mod compile;
 mod heap;
@@ -6,6 +7,7 @@ mod opt;
 mod parser;
 mod runner;
 mod sugar;
+mod sym;
 
 use std::process::ExitCode;
 
@@ -205,7 +207,7 @@ fn run_named(src: &str, name: &str) -> ExitCode {
             println!("dynamic: {msg}");
             if let Some(acc) = r
                 .heap
-                .get_value(*r.vars.get(&(0, "acc".to_string())).unwrap_or(&0))
+                .get_value(*r.vars.get(&(0, sym::intern("acc"))).unwrap_or(&0))
             {
                 println!("acc = {acc:?}");
             }

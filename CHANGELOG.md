@@ -29,6 +29,26 @@ Breaking change: functions are independent of rules.
   exhaustive**. Field access is variant-checked (every possible variant must
   declare the field). `@Shape` accepts any variant of the ADT (width subtyping);
   product `extends` depth subtyping is unchanged. `x += y` (variable rhs) added.
+- Representation pass (semantics unchanged; output verified byte-identical to
+  the previous build on the suite, all 29 examples and `LB_TRACE`):
+  - New `src/sym.rs`: one process-global interner maps every label, variable,
+    field name, dotted path and array index slot to a stable `u32`, so the hot
+    loop never clones or re-splits strings. The checker's heap-join
+    `PartialEq` relies on this (ports from different heaps compare equal
+    iff structurally equal).
+  - New `src/bytecode.rs`: the desugared program lowers once into a flat
+    instruction arena with interned operands; guards compile to a postfix atom
+    pool with a per-guard cache; the comptime dispatch plan is re-keyed to
+    `u32` ids. The pc stays a logical `(label_id, opidx)` — guards
+    re-dispatch every step unless pinned — and error messages/`LB_TRACE` are
+    unchanged.
+  - Dense heap (`src/heap.rs`): field ports key on `(obj, interned_field_id)`;
+    each link keeps member counters plus the singled-out own/self ports, so
+    the §2 exact-link `drop` check is O(1) instead of cloning the member set;
+    return addresses are `(label_id, opidx)` instead of `"label#opidx"`.
+  - The link partition is still the semantic model and `drop` still fires only
+    when the link is exactly `{own(x), selfOf(s)}` — the runtime safety
+    backstop is untouched (no machine-checked proof yet).
 - Verified: 20 unit tests, 6-case suite, 29 examples.
 
 ## 0.2.0 — 2026-12-15

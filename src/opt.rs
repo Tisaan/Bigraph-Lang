@@ -8,12 +8,17 @@
 //! indexes only answer the same questions the linear scans answered, in O(1)
 //! (O(log n) for lookups) instead of O(#rules + #types) per step.
 
-use crate::ast::{FieldSort, FnDecl, Guard, Program};
+#[cfg(test)]
+use crate::ast::Guard;
+use crate::ast::{FieldSort, FnDecl, Program};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug)]
 pub struct ProgramIndex {
     /// `at(label)` -> rule indices, in source order (guard disjunction).
+    /// Only used by tests; the runner dispatches through the bytecode's
+    /// id-keyed tables instead.
+    #[cfg(test)]
     by_label: HashMap<String, Vec<usize>>,
     /// `(label, rule)` -> explicit priority rank (0 = highest).
     priority: HashMap<String, HashMap<String, usize>>,
@@ -32,8 +37,11 @@ pub struct ProgramIndex {
 
 impl ProgramIndex {
     pub fn new(program: &Program) -> Self {
-        // --- rule dispatch index ---
+        // --- rule dispatch index (test-only; the runner uses the bytecode's
+        // id-keyed `by_label`) ---
+        #[cfg(test)]
         let mut by_label: HashMap<String, Vec<usize>> = HashMap::new();
+        #[cfg(test)]
         for (i, r) in program.rules.iter().enumerate() {
             if let Some(l) = guard_label(&r.guard) {
                 by_label.entry(l.to_string()).or_default().push(i);
@@ -103,6 +111,7 @@ impl ProgramIndex {
         }
 
         Self {
+            #[cfg(test)]
             by_label,
             priority,
             fn_decls,
@@ -115,6 +124,7 @@ impl ProgramIndex {
     }
 
     /// Rules whose guard contains `at(label)`, in source order.
+    #[cfg(test)]
     pub fn candidates(&self, label: &str) -> &[usize] {
         self.by_label.get(label).map(Vec::as_slice).unwrap_or(&[])
     }
@@ -212,6 +222,7 @@ fn collect_fields(
 
 /// First `at(label)` in a (possibly nested) guard — same convention as the
 /// checker/runner: desugaring always puts the `at()` atom first.
+#[cfg(test)]
 fn guard_label(g: &Guard) -> Option<&str> {
     match g {
         Guard::At(l) => Some(l),

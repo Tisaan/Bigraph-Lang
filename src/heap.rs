@@ -2,7 +2,24 @@
 //! (partition of ports into links). Mirrors §1 of the idea doc.
 //!
 //! Convention: a port with no entry in `port_link` is null (singleton {p}).
+//!
+//! Dense representation (v0.2.1 optimization pass):
+//! - field names are interned to `u32` ids through one *process-global*
+//!   interner, so `Port`s from different `Heap` values compare equal iff
+//!   structurally equal (the checker's `join_heaps`/fixpoint rely on
+//!   `PartialEq`). This removes the per-op `String` allocation that used to
+//!   happen on every field-port construction.
+//! - each link keeps member *counters* by port kind plus the (at most one)
+//!   own/self port, so the §2 exact-link drop check is O(1) instead of cloning
+//!   the whole member set.
+//! - return addresses are `(label_id, opidx)` pairs of `u32` instead of
+//!   `"label#opidx"` strings that were re-split on every `ret`.
+//!
+//! The link partition itself is unchanged: it is still the semantic link
+//! graph, and `drop` still fires only when the link is exactly
+//! `{own(x), selfOf(s)}` — the safety backstop is untouched.
 
+use crate::sym;
 use std::collections::{HashMap, HashSet};
 
 pub type Name = u32;
@@ -10,18 +27,33 @@ pub type Name = u32;
 /// D-sorted data value stored on cnst ports (§1, extended 2026-12-11).
 pub use crate::ast::{FieldSort, Value};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// Field names share the process-global symbol interner (`src/sym.rs`) so
+/// `Port`s from different `Heap` values compare equal iff structurally equal.
+pub use crate::sym::intern as intern_field;
+
+/// Intern a whole list of field names, returning their ids in order.
+pub fn intern_fields(fields: &[String]) -> Vec<u32> {
+    sym::intern_all(fields.iter().map(String::as_str))
+}
+
+/// Intern a dotted path segment by segment (`h.next.val` → 3 ids).
+pub fn intern_path(path: &str) -> Vec<u32> {
+    sym::intern_all(path.split('.'))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Port {
-    Own(Name),           // own(x) port of local var x
-    Ref(Name),           // ref(x) port
-    SelfOf(Name),        // obj's self port, keyed by obj id
-    Field(Name, String), // obj id, field name
+    Own(Name),        // own(x) port of local var x
+    Ref(Name),        // ref(x) port
+    SelfOf(Name),     // obj's self port, keyed by obj id
+    Field(Name, u32), // obj id, interned field id
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Obj {
     pub id: Name,
-    pub fields: Vec<String>,
+    /// Interned field ids (index = field slot).
+    pub fields: Vec<u32>,
     /// Custom type name, if allocated via `alloc(x, T)`.
     /// For an ADT constructor `alloc(x, Circle)` this holds the VARIANT name
     /// (`Circle`); the ADT name is recoverable from the program.
@@ -33,10 +65,51 @@ pub struct Obj {
     pub array: Option<(FieldSort, usize)>,
 }
 
+impl Obj {
+    /// Interned id of field `f`, if the object declares it.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn field_id(&self, f: &str) -> Option<u32> {
+        let fi = intern_field(f);
+        self.fields.iter().copied().find(|&x| x == fi)
+    }
+}
+
+/// Dense link: member counters by kind + the singled-out own/self ports.
+/// The semantic content is exactly the old `HashSet<Port>`; the counters
+/// exist only to make the §2 exact-link check O(1).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Link {
+    pub n_own: u32,
+    pub n_ref: u32,
+    pub n_self: u32,
+    pub n_field: u32,
+    /// The (at most one) own port on this link, if any — needed by
+    /// `move_field` (rewire own(t) → own(dst)) and by drop diagnostics.
+    pub own: Option<Name>,
+    /// The (at most one) selfOf port, if any.
+    pub self_of: Option<Name>,
+}
+
+impl Link {
+    pub fn len(&self) -> u32 {
+        self.n_own + self.n_ref + self.n_self + self.n_field
+    }
+    /// §2 exact-link test: exactly {own, selfOf} and nothing else.
+    pub fn is_exact_own_self(&self) -> bool {
+        self.n_own == 1 && self.n_ref == 0 && self.n_self == 1 && self.n_field == 0
+    }
+    pub fn n_refs(&self) -> u32 {
+        self.n_own + self.n_ref
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Frame {
-    pub ret: Option<String>, // return address label (None = top-level)
-    /// Caller variable that receives this call's result (`dst = call(...)`).
+    /// Return address as (interned label id, op index) — None = top-level.
+    pub ret: Option<(u32, usize)>,
+    /// Interned label id of the return target is stored in `ret`; the caller
+    /// var name that receives the result stays a string (frame-local).
     pub ret_dst: Option<String>,
     /// Function whose body this frame runs (`None` for the top-level frame).
     pub fn_name: Option<String>,
@@ -52,14 +125,14 @@ pub struct Heap {
     // Default = empty heap (used as fixpoint seed)
     pub frames: Vec<Frame>, // stack; frames[0] is top-level (ret = None)
     pub objs: HashMap<Name, Obj>,
-    /// link id -> set of ports. Empty sets are dead and ignored.
-    pub links: Vec<HashSet<Port>>,
+    /// link id -> dense link. Dead links (len 0) are ignored.
+    pub links: Vec<Link>,
     /// port -> link id. Absent means null.
     pub port_link: HashMap<Port, usize>,
     /// D-sorted values held by cnst vars (var name -> value)
     pub values: HashMap<Name, Value>,
-    /// D-sorted values held in object fields ((obj id, field) -> value)
-    pub field_values: HashMap<(Name, String), Value>,
+    /// D-sorted values held in object fields ((obj id, interned field id) -> value)
+    pub field_values: HashMap<(Name, u32), Value>,
     next_name: Name,
 }
 
@@ -82,12 +155,12 @@ impl Heap {
         }
     }
 
-    pub fn write_field(&mut self, obj: Name, field: &str, v: Value) {
-        self.field_values.insert((obj, field.to_string()), v);
+    pub fn write_field(&mut self, obj: Name, field: u32, v: Value) {
+        self.field_values.insert((obj, field), v);
     }
 
-    pub fn read_field(&self, obj: Name, field: &str) -> Option<&Value> {
-        self.field_values.get(&(obj, field.to_string()))
+    pub fn read_field(&self, obj: Name, field: u32) -> Option<&Value> {
+        self.field_values.get(&(obj, field))
     }
 
     /// Resolve a dotted path (h.next.val) to a field value: start at the
@@ -95,25 +168,27 @@ impl Heap {
     /// field, follow the field link to the next object (SelfOf on the same
     /// link); the last segment is read as a data field.
     pub fn resolve_field(&self, var: Name, path: &str) -> Option<&Value> {
-        let parts: Vec<&str> = path.split('.').collect();
-        if parts.is_empty() {
+        self.resolve_field_ids(var, &intern_path(path))
+    }
+
+    /// `resolve_field` over pre-interned path segments (no re-splitting).
+    pub fn resolve_field_ids(&self, var: Name, path_ids: &[u32]) -> Option<&Value> {
+        if path_ids.is_empty() {
             return None;
         }
         let mut obj_id = self.obj_of_var(var)?;
-        for seg in &parts[..parts.len() - 1] {
-            obj_id = self.follow_ptr_field(obj_id, seg)?;
+        for seg in &path_ids[..path_ids.len() - 1] {
+            let li = self.link_of(&Port::Field(obj_id, *seg))?;
+            obj_id = self.links[li].self_of?;
         }
-        self.read_field(obj_id, parts[parts.len() - 1])
+        self.read_field(obj_id, path_ids[path_ids.len() - 1])
     }
 
     /// Object id behind var's own OR ref port (a borrow reads through ref).
     pub fn obj_of_var(&self, var: Name) -> Option<Name> {
         for p in [Port::Own(var), Port::Ref(var)] {
             if let Some(li) = self.link_of(&p)
-                && let Some(id) = self.links[li].iter().find_map(|q| match q {
-                    Port::SelfOf(id) => Some(*id),
-                    _ => None,
-                })
+                && let Some(id) = self.links[li].self_of
             {
                 return Some(id);
             }
@@ -131,11 +206,14 @@ impl Heap {
     /// If field `f` of obj `obj_id` is a pointer field joined to a live
     /// object, return that object's id; else None (field is null).
     pub fn follow_ptr_field(&self, obj_id: Name, f: &str) -> Option<Name> {
-        let li = self.link_of(&Port::Field(obj_id, f.to_string()))?;
-        self.links[li].iter().find_map(|p| match p {
-            Port::SelfOf(id) => Some(*id),
-            _ => None,
-        })
+        let li = self.link_of(&Port::Field(obj_id, intern_field(f)))?;
+        self.links[li].self_of
+    }
+
+    /// `follow_ptr_field` over a pre-interned field id.
+    pub fn follow_ptr_field_id(&self, obj_id: Name, fi: u32) -> Option<Name> {
+        let li = self.link_of(&Port::Field(obj_id, fi))?;
+        self.links[li].self_of
     }
 
     /// Is field `f` of obj `obj_id` a live pointer (non-null)?
@@ -147,17 +225,19 @@ impl Heap {
     /// `obj.f = var`): the field port and own(var) share a link, and if the
     /// link carries a SelfOf, the field now points at that object.
     pub fn set_ptr_field(&mut self, obj_id: Name, f: &str, var: Name) {
+        let fi = intern_field(f);
         if let Some(li) = self.link_of(&Port::Own(var)) {
-            self.join(Port::Field(obj_id, f.to_string()), li);
+            self.join(Port::Field(obj_id, fi), li);
         } else {
             // var is null — clear the field
-            self.remove_from_link(&Port::Field(obj_id, f.to_string()));
+            self.remove_from_link(&Port::Field(obj_id, fi));
         }
     }
 
     /// Set field `f` of obj `obj_id` to null (remove it from any link).
     pub fn clear_ptr_field(&mut self, obj_id: Name, f: &str) {
-        self.remove_from_link(&Port::Field(obj_id, f.to_string()));
+        let fi = intern_field(f);
+        self.remove_from_link(&Port::Field(obj_id, fi));
     }
 
     pub fn frame_mut(&mut self) -> &mut Frame {
@@ -165,9 +245,16 @@ impl Heap {
     }
 
     /// call: push a new frame with return address and result destination.
-    pub fn call(&mut self, ret: String, ret_dst: Option<String>, fn_name: String) {
+    /// `ret_label` is the interned id of the return label.
+    pub fn call(
+        &mut self,
+        ret_label: u32,
+        ret_op: usize,
+        ret_dst: Option<String>,
+        fn_name: String,
+    ) {
         self.frames.push(Frame {
-            ret: Some(ret),
+            ret: Some((ret_label, ret_op)),
             ret_dst,
             fn_name: Some(fn_name),
             ..Frame::default()
@@ -175,7 +262,7 @@ impl Heap {
     }
 
     /// ret: pop the frame; returns the return address of the popped frame.
-    pub fn ret(&mut self) -> Option<String> {
+    pub fn ret(&mut self) -> Option<(u32, usize)> {
         if self.frames.len() <= 1 {
             return None; // top-level ret = halt
         }
@@ -203,24 +290,59 @@ impl Heap {
 
     fn new_link_with(&mut self, ports: impl IntoIterator<Item = Port>) -> usize {
         let li = self.links.len();
-        let s: HashSet<Port> = ports.into_iter().collect();
-        for p in &s {
-            self.port_link.insert(p.clone(), li);
+        let mut link = Link::default();
+        for p in ports {
+            Self::add_member(&mut link, &p);
+            self.port_link.insert(p, li);
         }
-        self.links.push(s);
+        self.links.push(link);
         li
+    }
+
+    fn add_member(link: &mut Link, p: &Port) {
+        match p {
+            Port::Own(n) => {
+                link.n_own += 1;
+                link.own = Some(*n);
+            }
+            Port::Ref(_) => link.n_ref += 1,
+            Port::SelfOf(n) => {
+                link.n_self += 1;
+                link.self_of = Some(*n);
+            }
+            Port::Field(..) => link.n_field += 1,
+        }
+    }
+
+    fn del_member(link: &mut Link, p: &Port) {
+        match p {
+            Port::Own(n) => {
+                link.n_own = link.n_own.saturating_sub(1);
+                if link.own == Some(*n) {
+                    link.own = None;
+                }
+            }
+            Port::Ref(_) => link.n_ref = link.n_ref.saturating_sub(1),
+            Port::SelfOf(n) => {
+                link.n_self = link.n_self.saturating_sub(1);
+                if link.self_of == Some(*n) {
+                    link.self_of = None;
+                }
+            }
+            Port::Field(..) => link.n_field = link.n_field.saturating_sub(1),
+        }
     }
 
     /// Put port p onto existing link li (joining links).
     pub fn join(&mut self, p: Port, li: usize) {
         self.remove_from_link(&p);
-        self.links[li].insert(p.clone());
+        Self::add_member(&mut self.links[li], &p);
         self.port_link.insert(p, li);
     }
 
     fn remove_from_link(&mut self, p: &Port) {
         if let Some(li) = self.port_link.remove(p) {
-            self.links[li].remove(p);
+            Self::del_member(&mut self.links[li], p);
         }
     }
 
@@ -231,12 +353,7 @@ impl Heap {
             "ref" => Port::Ref(var),
             _ => return None,
         };
-        self.link_of(&p).map(|li| {
-            self.links[li]
-                .iter()
-                .filter(|q| matches!(q, Port::Own(_) | Port::Ref(_)))
-                .count()
-        })
+        self.link_of(&p).map(|li| self.links[li].n_refs() as usize)
     }
 
     /// Inv helper: if var's port is linked, a live obj must be on the same link.
@@ -248,7 +365,7 @@ impl Heap {
         };
         match self.link_of(&p) {
             None => true, // null port — trivially safe
-            Some(li) => self.links[li].iter().any(|q| matches!(q, Port::SelfOf(_))),
+            Some(li) => self.links[li].n_self > 0,
         }
     }
 
@@ -276,42 +393,44 @@ impl Heap {
         tag: Option<(String, String)>,
     ) -> Name {
         let id = self.fresh();
+        let field_ids = intern_fields(&fields);
         self.objs.insert(
             id,
             Obj {
                 id,
-                fields: fields.clone(),
+                fields: field_ids.clone(),
                 type_name,
                 tag,
                 array: None,
             },
         );
         self.new_link_with([Port::Own(var), Port::SelfOf(id)]);
-        for f in &fields {
-            self.new_link_with([Port::Field(id, f.clone())]);
+        for f in &field_ids {
+            self.new_link_with([Port::Field(id, *f)]);
         }
         self.frame_mut().owns.insert(var);
         id
     }
 
-    /// Allocate a fixed-size array. Element places are `Field(id, "i")` ports
+    /// Allocate a fixed-size array. Element places are `Field(id, i)` ports
     /// (one link each), so pointer arrays reuse the ordinary link graph.
     pub fn alloc_array(&mut self, var: Name, elem: FieldSort, len: usize) -> Name {
         let id = self.fresh();
-        let fields: Vec<String> = (0..len).map(|i| i.to_string()).collect();
+        // index i is interned numerically (no per-access string formatting)
+        let field_ids: Vec<u32> = (0..len).map(|i| sym::intern_num(i as i64)).collect();
         self.objs.insert(
             id,
             Obj {
                 id,
-                fields: fields.clone(),
+                fields: field_ids.clone(),
                 type_name: None,
                 tag: None,
                 array: Some((elem, len)),
             },
         );
         self.new_link_with([Port::Own(var), Port::SelfOf(id)]);
-        for f in &fields {
-            self.new_link_with([Port::Field(id, f.clone())]);
+        for f in &field_ids {
+            self.new_link_with([Port::Field(id, *f)]);
         }
         self.frame_mut().owns.insert(var);
         id
@@ -324,7 +443,7 @@ impl Heap {
             .and_then(|o| o.array.as_ref().map(|(_, n)| *n))
     }
 
-    fn array_obj_and_index(&self, var: Name, i: i64) -> Result<(Name, String), String> {
+    fn array_obj_and_index(&self, var: Name, i: i64) -> Result<(Name, u32), String> {
         let id = self.obj_of_var(var).ok_or("array is null or dangling")?;
         let len = self
             .objs
@@ -334,30 +453,35 @@ impl Heap {
         if i < 0 || i as usize >= len {
             return Err(format!("array index {i} out of bounds (len {len})"));
         }
-        Ok((id, i.to_string()))
+        Ok((id, sym::intern_num(i)))
     }
 
     /// Read a data-array element. `None` means unwritten.
     pub fn array_get(&self, var: Name, i: i64) -> Result<Option<&Value>, String> {
         let (id, key) = self.array_obj_and_index(var, i)?;
-        Ok(self.read_field(id, &key))
+        Ok(self.read_field(id, key))
     }
 
     pub fn array_set(&mut self, var: Name, i: i64, v: Value) -> Result<(), String> {
         let (id, key) = self.array_obj_and_index(var, i)?;
-        self.write_field(id, &key, v);
+        self.write_field(id, key, v);
         Ok(())
     }
 
     pub fn array_set_ptr(&mut self, var: Name, i: i64, target: Name) -> Result<(), String> {
         let (id, key) = self.array_obj_and_index(var, i)?;
-        self.set_ptr_field(id, &key, target);
+        let fi = key;
+        if let Some(li) = self.link_of(&Port::Own(target)) {
+            self.join(Port::Field(id, fi), li);
+        } else {
+            self.remove_from_link(&Port::Field(id, fi));
+        }
         Ok(())
     }
 
     pub fn array_clear_ptr(&mut self, var: Name, i: i64) -> Result<(), String> {
         let (id, key) = self.array_obj_and_index(var, i)?;
-        self.clear_ptr_field(id, &key);
+        self.remove_from_link(&Port::Field(id, key));
         Ok(())
     }
 
@@ -368,31 +492,22 @@ impl Heap {
         let li = self
             .link_of(&p)
             .ok_or_else(|| format!("drop(own port {var}): the own port is null — already dropped or never allocated (double-free / use-after-free blocked by the exact-link match, §2)"))?;
-        let members = self.links[li].clone();
-        let n_refs = members
-            .iter()
-            .filter(|q| matches!(q, Port::Own(_) | Port::Ref(_)))
-            .count();
         // §2 exact-link rule: the link must be EXACTLY {own(var), selfOf(obj)}.
         // Any extra port — a ref (borrow), another own, or a field port (the
         // object is pointed to by some obj.f) — blocks the drop.
-        if n_refs != 1 || members.len() != 2 {
+        let (n_refs, n_members, exact, self_of) = {
+            let l = &self.links[li];
+            (l.n_refs(), l.len(), l.is_exact_own_self(), l.self_of)
+        };
+        if !exact || self_of.is_none() {
             return Err(format!(
-                "drop(own port {var}): link has {n_refs} referencing port(s) and {} member(s), the drop rule needs exactly {{own, selfOf}} — a borrow or a pointer field (obj.f) is still joined to this link, so freeing would leave a dangling reference (blocked by the exact-link match, §2)",
-                members.len()
+                "drop(own port {var}): link has {n_refs} referencing port(s) and {n_members} member(s), the drop rule needs exactly {{own, selfOf}} — a borrow or a pointer field (obj.f) is still joined to this link, so freeing would leave a dangling reference (blocked by the exact-link match, §2)",
             ));
         }
-        let obj_id = match members.iter().find(|q| matches!(q, Port::SelfOf(_))) {
-            Some(Port::SelfOf(id)) => *id,
-            _ => {
-                return Err(format!(
-                    "drop(own port {var}): dangling — no live selfOf object on the link (use-after-free blocked, §2)"
-                ));
-            }
-        };
+        let obj_id = self_of.unwrap();
         if let Some(obj) = self.objs.remove(&obj_id) {
             for f in &obj.fields {
-                self.remove_from_link(&Port::Field(obj_id, f.clone()));
+                self.remove_from_link(&Port::Field(obj_id, *f));
             }
         }
         self.remove_from_link(&Port::SelfOf(obj_id));
@@ -408,8 +523,11 @@ impl Heap {
             format!("cannot pass own port {from}: it is null (already moved or dropped)")
         })?;
         self.remove_from_link(&Port::Own(to));
-        self.links[li].remove(&Port::Own(from));
-        self.links[li].insert(Port::Own(to));
+        {
+            let link = &mut self.links[li];
+            Self::del_member(link, &Port::Own(from));
+            Self::add_member(link, &Port::Own(to));
+        }
         self.port_link.insert(Port::Own(to), li);
         if self.frames.len() >= 2 {
             let callee = self.frames.len() - 1;
@@ -424,8 +542,9 @@ impl Heap {
         // clear any stale own(to) port first (move consumes the dst handle)
         self.remove_from_link(&Port::Own(to));
         if let Some(li) = self.port_link.remove(&Port::Own(from)) {
-            self.links[li].remove(&Port::Own(from));
-            self.links[li].insert(Port::Own(to));
+            let link = &mut self.links[li];
+            Self::del_member(link, &Port::Own(from));
+            Self::add_member(link, &Port::Own(to));
             self.port_link.insert(Port::Own(to), li);
             self.frame_mut().owns.remove(&from);
             self.frame_mut().owns.insert(to);
@@ -437,19 +556,32 @@ impl Heap {
     /// target's own port. Errors if the field is null or if dst already
     /// owns a live object (that would leak — drop(dst) first).
     pub fn move_field(&mut self, src_var: Name, path: &str, dst_var: Name) -> Result<(), String> {
-        let parts: Vec<&str> = path.split('.').collect();
-        if parts.is_empty() {
+        self.move_field_ids(src_var, &intern_path(path), dst_var, path)
+    }
+
+    /// `move_field` over pre-interned path segments (`path` is kept only for
+    /// error messages).
+    pub fn move_field_ids(
+        &mut self,
+        src_var: Name,
+        path_ids: &[u32],
+        dst_var: Name,
+        path: &str,
+    ) -> Result<(), String> {
+        if path_ids.is_empty() {
             return Err("move: empty path".into());
         }
         let mut obj = self
             .obj_of_var(src_var)
             .ok_or_else(|| format!("move {src_var}.{path}: {src_var} is null"))?;
-        for seg in &parts[..parts.len() - 1] {
-            obj = self.follow_ptr_field(obj, seg).ok_or_else(|| {
-                format!("move {src_var}.{path}: intermediate field '{seg}' is null")
+        for seg in &path_ids[..path_ids.len() - 1] {
+            let seg_name = sym::name(*seg);
+            obj = self.follow_ptr_field_id(obj, *seg).ok_or_else(|| {
+                format!("move {src_var}.{path}: intermediate field '{seg_name}' is null")
             })?;
         }
-        let f = parts[parts.len() - 1];
+        let f = path.rsplit('.').next().unwrap_or(path);
+        let fi = path_ids[path_ids.len() - 1];
         // If dst == src (h = move h.next), the old handle is consumed by the
         // move itself — that's the idiomatic list walk. Otherwise dst must be
         // free, or it would leak its object.
@@ -458,32 +590,30 @@ impl Heap {
                 "move {src_var}.{path}: var {dst_var} already owns an object — drop({dst_var}) first (move consumes the old handle)"
             ));
         }
-        let fli = self
-            .link_of(&Port::Field(obj, f.to_string()))
-            .ok_or_else(|| {
-                format!("move {src_var}.{path}: field '{f}' is null — nothing to move")
-            })?;
-        let members = self.links[fli].clone();
-        let target_own = members.iter().find_map(|p| match p {
-            Port::Own(t) => Some(*t),
-            _ => None,
-        });
+        let fli = self.link_of(&Port::Field(obj, fi)).ok_or_else(|| {
+            format!("move {src_var}.{path}: field '{f}' is null — nothing to move")
+        })?;
+        let target_own = self.links[fli].own;
         // remove the field port from the target link
-        self.remove_from_link(&Port::Field(obj, f.to_string()));
+        self.remove_from_link(&Port::Field(obj, fi));
         match target_own {
             Some(t) => {
                 // rewire own(t) → own(dst). When dst == src (h = move h.next)
                 // own(src) sits on the *source* link; drop it from there so
                 // the move is a clean transfer of ownership.
                 if t != dst_var {
-                    self.links[fli].remove(&Port::Own(t));
                     self.port_link.remove(&Port::Own(t));
+                    let link = &mut self.links[fli];
+                    Self::del_member(link, &Port::Own(t));
                 }
                 if dst_var != src_var {
                     self.remove_from_link(&Port::Own(dst_var));
                 }
                 self.remove_from_link(&Port::Own(src_var));
-                self.links[fli].insert(Port::Own(dst_var));
+                {
+                    let link = &mut self.links[fli];
+                    Self::add_member(link, &Port::Own(dst_var));
+                }
                 self.port_link.insert(Port::Own(dst_var), fli);
                 self.frame_mut().owns.remove(&src_var);
                 self.frame_mut().owns.remove(&t);
@@ -514,8 +644,9 @@ impl Heap {
     /// Bind ref var `y` to the object reached through the pointer field
     /// `f` of obj `obj_id` (read of a pointer field: `y = x.f` where f: @T).
     pub fn borrow_field(&mut self, y: Name, obj_id: Name, f: &str) -> Result<(), String> {
+        let fi = intern_field(f);
         let li = self
-            .link_of(&Port::Field(obj_id, f.to_string()))
+            .link_of(&Port::Field(obj_id, fi))
             .ok_or_else(|| format!("read ref: field '{f}' is null — nothing to bind"))?;
         self.join(Port::Ref(y), li);
         self.frame_mut().refs.insert(y);
@@ -549,7 +680,7 @@ impl Heap {
                 }
                 for f in &o.fields {
                     if !e.fields.contains(f) {
-                        e.fields.push(f.clone());
+                        e.fields.push(*f);
                     }
                 }
             }
@@ -585,9 +716,14 @@ impl Heap {
         }
         let mut parent: HashMap<Port, Port> = HashMap::new();
         // rebuild: for each link in either heap, union all its members
-        for src_heap in [&a.links, &b.links] {
-            for link in src_heap {
-                let mut it = link.iter();
+        for src_ports in [&a.port_link, &b.port_link] {
+            // group ports by link
+            let mut by_link: HashMap<usize, Vec<Port>> = HashMap::new();
+            for (p, &li) in src_ports {
+                by_link.entry(li).or_default().push(p.clone());
+            }
+            for (_, ports) in by_link {
+                let mut it = ports.iter();
                 if let Some(first) = it.next() {
                     for p in it {
                         union(first, p, &mut parent);
@@ -609,31 +745,19 @@ impl Heap {
         // canonical order: sort links by their sorted port keys so that two
         // structurally equal heaps compare equal (the checker's fixpoint
         // relies on PartialEq to detect convergence).
-        fn port_key(p: &Port) -> String {
-            match p {
-                Port::Own(n) => format!("o{n}"),
-                Port::Ref(n) => format!("r{n}"),
-                Port::SelfOf(n) => format!("s{n}"),
-                Port::Field(n, f) => format!("f{n}.{f}"),
-            }
-        }
         let mut sorted_roots: Vec<Vec<Port>> = roots.into_values().collect();
-        sorted_roots.sort_by(|a, b| {
-            let mut ka: Vec<String> = a.iter().map(port_key).collect();
-            let mut kb: Vec<String> = b.iter().map(port_key).collect();
-            ka.sort();
-            kb.sort();
-            ka.cmp(&kb)
-        });
-        let mut links: Vec<HashSet<Port>> = Vec::new();
+        sorted_roots.sort();
+        let mut links: Vec<Link> = Vec::new();
         let mut port_link: HashMap<Port, usize> = HashMap::new();
         for members in sorted_roots {
             let li = links.len();
-            let s: HashSet<Port> = members.iter().cloned().collect();
-            for p in &s {
+            let mut link = Link::default();
+            for p in &members {
+                // recompute counters from the members themselves
+                Heap::add_member(&mut link, p);
                 port_link.insert(p.clone(), li);
             }
-            links.push(s);
+            links.push(link);
         }
         // --- values: keep-if-equal ---
         let values = a
@@ -646,7 +770,7 @@ impl Heap {
             .field_values
             .iter()
             .filter(|(k, v)| b.field_values.get(*k) == Some(v))
-            .map(|(k, v)| (k.clone(), v.clone()))
+            .map(|(k, v)| (*k, v.clone()))
             .collect();
         Heap {
             frames: a.frames.clone(),

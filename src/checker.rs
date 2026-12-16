@@ -1684,14 +1684,16 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                     if let (Some(obj_id), Some(&sn)) = (obj_id, ctx.vals.get(src))
                         && let Some(v) = ctx.heap.get_value(sn).cloned()
                     {
-                        ctx.heap.write_field(obj_id, last_seg, v);
+                        ctx.heap
+                            .write_field(obj_id, crate::heap::intern_field(last_seg), v);
                     }
                 }
                 None => {
                     if let (Some(obj_id), Some(&sn)) = (obj_id, ctx.vals.get(src))
                         && let Some(v) = ctx.heap.get_value(sn).cloned()
                     {
-                        ctx.heap.write_field(obj_id, last_seg, v);
+                        ctx.heap
+                            .write_field(obj_id, crate::heap::intern_field(last_seg), v);
                     }
                 }
             }
@@ -1728,7 +1730,8 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                 }
             }
             if let Some(obj_id) = obj_id {
-                ctx.heap.write_field(obj_id, last_seg, val.clone());
+                ctx.heap
+                    .write_field(obj_id, crate::heap::intern_field(last_seg), val.clone());
             }
             Ok(())
         }

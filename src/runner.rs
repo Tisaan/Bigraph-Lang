@@ -1,47 +1,63 @@
-//! Dynamic runner: executes rules against the bigraph heap.
-//! Safety here is enforced by the matcher itself (§4): drop only fires
-//! when the link is exactly {own(x), selfOf(s)}.
+//! Dynamic runner on the flat bytecode IR (`src/bytecode.rs`).
 //!
-//! Functions: `call fn` pushes a frame with a return address; `ret` pops.
-//! Vars are frame-scoped (name interned per frame depth).
+//! Safety here is enforced by the matcher itself (§2/§4): drop only fires
+//! when the link is exactly {own(x), selfOf(s)} — an O(1) counter check on
+//! the dense link. The pc stays a logical `(label_id, opidx)` pair (the
+//! semantic unit guards and error messages refer to); the instruction arena
+//! makes each op fetch a flat array index instead of a vector walk.
+//!
+//! - labels, vars, fields and paths are interned `u32` symbols (`src/sym.rs`)
+//! - the comptime plan is re-keyed to interned ids once per run
+//! - guards compile to a postfix atom pool, evaluated with a per-candidate
+//!   cache (CSE within one guard)
+//!
+//! Error messages and `LB_TRACE` stay identical to the AST-level runner:
+//! every block keeps its source `(label, opidx)` per instruction.
+//!
+//! Functions: `call fn` pushes a frame with a `(rule_name_id, opidx)` return
+//! address; `ret` pops. Vars are frame-scoped (interned name per depth).
 //! Labels are first-class values: `x = @foo; goto *x`.
 
 use crate::ast::*;
+use crate::bytecode::{self, ArgI, Atom, Bytecode, IndexI, Ins, RetValI};
 use crate::compile::CompiledPlan;
-use crate::heap::{Heap, Name, Port};
+use crate::heap::{self, Heap, Name, Port};
 use crate::opt::ProgramIndex;
-use std::collections::HashMap;
+use crate::sym;
+use std::collections::{HashMap, HashSet};
 
 pub struct Runner {
     pub heap: Heap,
-    /// Program counter: (rule label, op index within the rule's effect).
-    pub pc: (String, usize),
-    /// (frame_depth, name) -> heap var id
-    pub vars: HashMap<(usize, String), u32>,
+    /// Logical program counter: (interned label id, op index within the
+    /// selected rule's effect).
+    pub pc: (u32, usize),
+    /// (frame_depth, interned var name) -> heap var id
+    pub vars: HashMap<(usize, u32), u32>,
     pub steps: usize,
-    /// (frame depth, label, rule) whose selection is pinned across its ops.
-    /// Comptime analysis proved no guard input changes during the rule body.
-    active: Option<(usize, String, String)>,
+    /// (frame depth, label id, interned rule name) whose selection is pinned
+    /// across its ops. Comptime analysis proved no guard input changes
+    /// during the rule body.
+    active: Option<(usize, u32, u32)>,
 }
 
 impl Runner {
     pub fn new(entry: &str) -> Self {
         Runner {
             heap: Heap::new(),
-            pc: (entry.to_string(), 0),
+            pc: (sym::intern(entry), 0),
             vars: HashMap::new(),
             steps: 0,
             active: None,
         }
     }
 
-    fn var_num(&mut self, name: &str) -> u32 {
+    fn var_num(&mut self, sid: u32) -> u32 {
         let depth = self.heap.frames.len() - 1;
-        if let Some(&n) = self.vars.get(&(depth, name.to_string())) {
+        if let Some(&n) = self.vars.get(&(depth, sid)) {
             return n;
         }
         let n = self.heap.fresh();
-        self.vars.insert((depth, name.to_string()), n);
+        self.vars.insert((depth, sid), n);
         n
     }
 
@@ -84,206 +100,231 @@ impl Runner {
     }
 
     pub fn run(&mut self, program: &Program, max_steps: usize) -> Result<String, String> {
-        // Precompute rule/priority/type indexes and the comptime dispatch plan
-        // once; every step reuses them.
         let index = ProgramIndex::new(program);
         let plan = CompiledPlan::build(program);
+        let bc = bytecode::lower(program);
+        self.run_bc(&bc, &index, &plan, max_steps)
+    }
+
+    pub fn run_bc(
+        &mut self,
+        bc: &Bytecode,
+        index: &ProgramIndex,
+        plan: &CompiledPlan,
+        max_steps: usize,
+    ) -> Result<String, String> {
         let trace = std::env::var("LB_TRACE").is_ok();
         self.active = None; // re-established when a rule is selected at op #0
+
+        // Re-keyed dispatch tables (interned label id -> data), built once.
+        let fixed: HashMap<u32, usize> = plan
+            .fixed_all()
+            .iter()
+            .map(|(l, &r)| (sym::intern(l), r))
+            .collect();
+        let live: HashMap<u32, Vec<usize>> = plan
+            .live_all()
+            .iter()
+            .map(|(l, v)| (sym::intern(l), v.clone()))
+            .collect();
+        let dispatch: HashMap<u32, Vec<usize>> = plan
+            .dispatch_all()
+            .iter()
+            .map(|(l, v)| (sym::intern(l), v.clone()))
+            .collect();
+        let pinned: HashSet<(u32, u32)> = plan
+            .pinned_all()
+            .iter()
+            .map(|(l, r)| (sym::intern(l), sym::intern(r)))
+            .collect();
+        // (label id, block idx, op idx) -> replacement ins for statically
+        // resolved indirect control flow.
+        let repl: HashMap<(u32, usize, usize), Ins> = plan
+            .repl_all()
+            .iter()
+            .filter_map(|((l, r, op), o)| {
+                let &bi = bc.block_index.get(r)?;
+                Some(((sym::intern(l), bi, *op), bytecode::lower_op_shim(o)))
+            })
+            .collect();
+
         loop {
             if self.steps >= max_steps {
+                let (label, opidx) = self.pc;
                 return Err(format!(
                     "step limit exceeded after {max_steps} steps at pc=({},{}) — possible non-termination",
-                    self.pc.0, self.pc.1
+                    sym::name(label),
+                    opidx
                 ));
             }
             self.steps += 1;
-            let (label, opidx) = self.pc.clone();
-            if label == "end" || label == "done" {
-                return Ok(format!("halted at {label}"));
+            let (label, opidx) = self.pc;
+            let label_str = sym::name(label);
+            if bc.end_labels.contains(&label) {
+                return Ok(format!("halted at {label_str}"));
             }
-            // Comptime dispatch plan: a label whose guard is decided at
-            // compile time skips both guard evaluation and priority sorting.
-            // Other labels use pruned candidates (if facts were known) or the
-            // full index, then the ordinary dynamic matcher.
-            let fixed = plan.fixed_rule(&label);
-            let candidates: Vec<&Rule> = if let Some(ri) = fixed {
-                vec![&program.rules[ri]]
-            } else if let Some(live) = plan.live_rules(&label) {
-                live.iter().map(|&i| &program.rules[i]).collect()
-            } else {
-                index
-                    .candidates(&label)
-                    .iter()
-                    .map(|&i| &program.rules[i])
-                    .collect()
-            };
-            if trace && self.steps < 6 {
-                eprintln!(
-                    "pc=({label},{opidx}) candidates={:?} fixed={:?}",
-                    candidates
-                        .iter()
-                        .map(|r| (&r.name, format!("{:?}", r.guard)))
-                        .collect::<Vec<_>>(),
-                    fixed
-                );
-            }
-            if candidates.is_empty() {
-                let known: Vec<&str> = program
-                    .rules
-                    .iter()
-                    .filter_map(|r| guard_at_label(&r.guard))
-                    .collect();
-                return Err(format!(
-                    "no rule guards at({label}) — stuck at pc=({label},{opidx}); labels with rules: {}",
-                    if known.is_empty() {
-                        "(none)".to_string()
-                    } else {
-                        known.join(", ")
-                    }
-                ));
-            }
+            // block index of the rule selected at this label (or pinned)
             let depth = self.heap.frames.len() - 1;
-            let pinned_name = if opidx > 0 {
+            let pinned_bi = if opidx > 0 {
                 match &self.active {
-                    Some((d, l, name)) if *d == depth && l == &label => Some(name.clone()),
+                    Some((d, l, r)) if *d == depth && *l == label => {
+                        bc.block_index.get(&sym::name(*r)).copied()
+                    }
                     _ => None,
                 }
             } else {
                 None
             };
-            let pinned = pinned_name
-                .as_deref()
-                .and_then(|n| program.rules.iter().find(|r| r.name == n));
-            let rule = if let Some(r) = pinned {
-                r
-            } else if let Some(ri) = fixed {
-                &program.rules[ri]
+            let bi: usize = if let Some(b) = pinned_bi {
+                b
+            } else if let Some(&ri) = fixed.get(&label) {
+                ri
             } else {
-                // Firing order is precomputed at comptime. Evaluate guards in
-                // that order, stopping at the first true one; cache shared
-                // atoms so repeated sub-guards are evaluated only once.
-                let mut cache: Vec<(Guard, bool)> = Vec::new();
-                let mut chosen = None;
-                if let Some(order) = plan.dispatch_order(&label) {
-                    for &ri in order {
-                        let r = &program.rules[ri];
-                        if self.eval_guard_cached(&index, &r.guard, &mut cache) {
-                            chosen = Some(r);
-                            break;
+                let candidates: &[usize] = live
+                    .get(&label)
+                    .map(Vec::as_slice)
+                    .unwrap_or_else(|| bc.by_label.get(&label).map(Vec::as_slice).unwrap_or(&[]));
+                if candidates.is_empty() {
+                    let mut known: Vec<String> = Vec::new();
+                    for b in &bc.blocks {
+                        let n = sym::name(b.label);
+                        if !known.contains(&n) {
+                            known.push(n);
                         }
                     }
-                } else {
-                    let mut ordered: Vec<&Rule> = candidates.clone();
-                    ordered.sort_by_key(|r| index.priority_of(&label, &r.name));
-                    for r in ordered {
-                        if self.eval_guard_cached(&index, &r.guard, &mut cache) {
-                            chosen = Some(r);
-                            break;
+                    return Err(format!(
+                        "no rule guards at({label_str}) — stuck at pc=({label_str},{opidx}); labels with rules: {}",
+                        if known.is_empty() {
+                            "(none)".to_string()
+                        } else {
+                            known.join(", ")
                         }
+                    ));
+                }
+                if trace && self.steps < 6 {
+                    eprintln!(
+                        "pc=({label_str},{opidx}) candidates={:?} fixed={:?}",
+                        candidates
+                            .iter()
+                            .map(|&i| (&bc.blocks[i].name, format!("{:?}", bc.blocks[i].guard)))
+                            .collect::<Vec<_>>(),
+                        fixed.get(&label)
+                    );
+                }
+                // Firing order is precomputed at comptime. Evaluate guards in
+                // that order, stopping at the first true one; shared atoms
+                // within one guard are cached.
+                let order: Vec<usize> = match dispatch.get(&label) {
+                    Some(o) => o
+                        .iter()
+                        .copied()
+                        .filter(|ri| candidates.contains(ri))
+                        .collect(),
+                    None => {
+                        let mut v = candidates.to_vec();
+                        v.sort_by_key(|&i| index.priority_of(&label_str, &bc.blocks[i].name));
+                        v
+                    }
+                };
+                let mut chosen = None;
+                for ri in order {
+                    let b = &bc.blocks[ri];
+                    let mut cache: Vec<Option<bool>> = Vec::new();
+                    if self.eval_guard_pool(index, &b.guard, b.guard.len() - 1, &mut cache, label) {
+                        chosen = Some(ri);
+                        break;
                     }
                 }
                 match chosen {
-                    Some(r) => r,
+                    Some(c) => c,
                     None => {
                         if trace {
-                            for c in &candidates {
+                            for &ci in candidates {
+                                let b = &bc.blocks[ci];
+                                let mut cache: Vec<Option<bool>> = Vec::new();
                                 eprintln!(
                                     "  candidate {} guard={:?} eval={}",
-                                    c.name,
-                                    c.guard,
-                                    self.eval_guard(&index, &c.guard)
+                                    b.name,
+                                    b.guard,
+                                    self.eval_guard_pool(
+                                        index,
+                                        &b.guard,
+                                        b.guard.len() - 1,
+                                        &mut cache,
+                                        label
+                                    )
                                 );
                             }
                         }
                         return Ok(format!(
-                            "halted at {label} (no guard true among {} candidate rule(s))",
+                            "halted at {label_str} (no guard true among {} candidate rule(s))",
                             candidates.len()
                         ));
                     }
                 }
             };
-            if opidx == 0 && plan.is_pinned(&label, &rule.name) {
-                self.active = Some((depth, label.clone(), rule.name.clone()));
+            let block = &bc.blocks[bi];
+            let rule_name = block.name.clone();
+            let rule_name_id = sym::intern(&rule_name);
+            if opidx == 0 && pinned.contains(&(label, rule_name_id)) {
+                self.active = Some((depth, label, rule_name_id));
             }
-            if opidx >= rule.effect.len() {
+            if opidx >= block.code.len() {
                 // rule exhausted: advance to the rule's final goto target, or halt
-                if let Some(Op::Goto(l)) = rule.effect.last() {
-                    self.pc = (l.clone(), 0);
+                if !block.code.is_empty()
+                    && let Ins::Goto(t) = &bc.ins[block.code.end - 1]
+                {
+                    self.pc = (*t, 0);
                 } else {
-                    return Ok(format!("halted at {label} (rule end)"));
+                    return Ok(format!("halted at {label_str} (rule end)"));
                 }
                 continue;
             }
             // A statically resolved `goto *x` / `call *x` runs as a direct op.
-            let op = plan
-                .replacement_op(&label, &rule.name, opidx)
-                .cloned()
-                .unwrap_or_else(|| rule.effect[opidx].clone());
+            let op: Ins = match repl.get(&(label, bi, opidx)) {
+                Some(o) => o.clone(),
+                None => bc.ins[block.code.start + opidx].clone(),
+            };
+            let op_dbg = bytecode::op_to_ast(&op);
             if trace {
-                eprintln!("step {}: {} op#{opidx} {op:?}", self.steps, rule.name);
+                eprintln!("step {}: {} op#{opidx} {op_dbg:?}", self.steps, rule_name);
             }
-            // execute one op; ops that change control set pc themselves.
+            // execute one op; control-flow ops set the pc themselves.
             // Errors are annotated with the pc and op for traceability.
-            let mut next_pc = (label.clone(), opidx + 1);
-            if let Err(e) = self.exec_op(&op, program, &index, rule, &mut next_pc) {
+            let mut next_pc = (label, opidx + 1);
+            if let Err(e) = self.exec_ins(&op, bc, index, rule_name_id, &mut next_pc) {
                 return Err(format!(
-                    "at pc=({label},{opidx}) in rule '{}' op {:?}: {e}",
-                    rule.name, op
+                    "at pc=({label_str},{opidx}) in rule '{rule_name}' op {op_dbg:?}: {e}"
                 ));
             }
             self.pc = next_pc;
         }
     }
 
-    fn eval_guard(&mut self, index: &ProgramIndex, g: &Guard) -> bool {
-        match g {
-            Guard::At(l) => self.pc.0 == *l,
-            Guard::And(a, b) => self.eval_guard(index, a) && self.eval_guard(index, b),
-            Guard::IsNull(v) => {
-                // v may be a plain var or a dotted field path "h.next.val".
-                if v.contains('.') {
-                    let parts: Vec<&str> = v.split('.').collect();
-                    let on = self.var_num(parts[0]);
-                    match self.heap.obj_of_var(on) {
-                        None => true, // head var null → whole path null
-                        Some(mut obj_id) => {
-                            // walk pointer fields; the last segment is the tested field
-                            for seg in &parts[1..parts.len() - 1] {
-                                match self.heap.follow_ptr_field(obj_id, seg) {
-                                    Some(next) => obj_id = next,
-                                    None => return true, // intermediate null → null
-                                }
-                            }
-                            let last = parts[parts.len() - 1];
-                            // a pointer field is null when no SelfOf sits on its link;
-                            // a data field is null when no value was written
-                            if self.field_is_ptr(index, obj_id, last) {
-                                !self.heap.field_ptr_nonnull(obj_id, last)
-                            } else {
-                                self.heap.read_field(obj_id, last).is_none()
-                            }
-                        }
-                    }
-                } else {
-                    let n = self.var_num(v);
-                    self.heap.link_of(&Port::Ref(n)).is_none()
-                        && self.heap.link_of(&Port::Own(n)).is_none()
-                        && self.heap.get_value(n).is_none()
-                }
+    /// Evaluate a postfix guard pool (root = last element), caching atoms
+    /// within this guard (shared sub-guards evaluate once).
+    fn eval_guard_pool(
+        &mut self,
+        index: &ProgramIndex,
+        pool: &[Atom],
+        i: usize,
+        cache: &mut Vec<Option<bool>>,
+        label: u32,
+    ) -> bool {
+        if let Some(Some(v)) = cache.get(i) {
+            return *v;
+        }
+        let v = match &pool[i] {
+            Atom::At(l) => self.pc.0 == *l || label == *l,
+            Atom::And(a, b) => {
+                self.eval_guard_pool(index, pool, *a, cache, label)
+                    && self.eval_guard_pool(index, pool, *b, cache, label)
             }
-            Guard::NotNull(v) => {
-                if v.contains('.') {
-                    !self.eval_guard(index, &Guard::IsNull(v.clone()))
-                } else {
-                    let n = self.var_num(v);
-                    self.heap.link_of(&Port::Ref(n)).is_some()
-                        || self.heap.link_of(&Port::Own(n)).is_some()
-                        || self.heap.get_value(n).is_some()
-                }
-            }
-            Guard::Cmp(v, op, n) => {
-                let vn = self.var_num(v);
+            Atom::Not(x) => !self.eval_guard_pool(index, pool, *x, cache, label),
+            Atom::IsNull(p) => self.eval_isnull(index, *p),
+            Atom::NotNull(p) => !self.eval_isnull(index, *p),
+            Atom::Cmp(v, op, n) => {
+                let vn = self.var_num(*v);
                 let cur = self
                     .heap
                     .get_value(vn)
@@ -297,43 +338,63 @@ impl Runner {
                     CmpOp::Ge => cur >= n,
                 }
             }
-            Guard::Eq(v, val) => {
-                let n = self.var_num(v);
+            Atom::Eq(v, val) => {
+                let n = self.var_num(*v);
                 self.heap.get_value(n) == Some(val)
             }
-            Guard::Ne(v, val) => !self.eval_guard(index, &Guard::Eq(v.clone(), val.clone())),
-            Guard::IsCtor(v, c) => {
-                let n = self.var_num(v);
+            Atom::Ne(v, val) => {
+                let n = self.var_num(*v);
+                self.heap.get_value(n) != Some(val)
+            }
+            Atom::IsCtor(v, c) => {
+                let n = self.var_num(*v);
                 match self.heap.tag_of_var(n) {
                     Some((_, variant)) => &variant == c,
                     None => false, // not an ADT object (or null) → test fails
                 }
             }
-            Guard::Not(inner) => !self.eval_guard(index, inner),
+        };
+        if cache.len() <= i {
+            cache.resize(i + 1, None);
         }
+        cache[i] = Some(v);
+        v
     }
 
-    /// Guard evaluation with common atoms cached for one dispatch step.
-    fn eval_guard_cached(
-        &mut self,
-        index: &ProgramIndex,
-        g: &Guard,
-        cache: &mut Vec<(Guard, bool)>,
-    ) -> bool {
-        match g {
-            Guard::At(l) => self.pc.0 == *l,
-            Guard::And(a, b) => {
-                self.eval_guard_cached(index, a, cache) && self.eval_guard_cached(index, b, cache)
-            }
-            Guard::Not(inner) => !self.eval_guard_cached(index, inner, cache),
-            atom => {
-                if let Some((_, v)) = cache.iter().find(|(k, _)| k == atom) {
-                    return *v;
+    /// IsNull on an interned var-or-path id (dotted paths contain '.').
+    fn eval_isnull(&mut self, index: &ProgramIndex, pid: u32) -> bool {
+        let name = sym::name(pid);
+        if name.contains('.') {
+            let path_ids = heap::intern_path(&name);
+            let head = self.var_num(path_ids[0]);
+            match self.heap.obj_of_var(head) {
+                None => true, // head var null → whole path null
+                Some(mut obj_id) => {
+                    // walk pointer fields; the last segment is the tested field
+                    for seg in &path_ids[1..path_ids.len() - 1] {
+                        match self.heap.follow_ptr_field_id(obj_id, *seg) {
+                            Some(next) => obj_id = next,
+                            None => return true, // intermediate null → null
+                        }
+                    }
+                    let last = path_ids[path_ids.len() - 1];
+                    let last_name = sym::name(last);
+                    // a pointer field is null when no SelfOf sits on its link;
+                    // a data field is null when no value was written
+                    if self.field_is_ptr(index, obj_id, &last_name) {
+                        !self.heap.field_ptr_nonnull(obj_id, &last_name)
+                    } else {
+                        self.heap
+                            .read_field(obj_id, heap::intern_field(&last_name))
+                            .is_none()
+                    }
                 }
-                let v = self.eval_guard(index, atom);
-                cache.push((atom.clone(), v));
-                v
             }
+        } else {
+            let n = self.var_num(pid);
+            self.heap.link_of(&Port::Ref(n)).is_none()
+                && self.heap.link_of(&Port::Own(n)).is_none()
+                && self.heap.get_value(n).is_none()
         }
     }
 
@@ -343,10 +404,10 @@ impl Runner {
     fn do_call(
         &mut self,
         fname: &str,
-        args: &[Arg],
-        dst: &Option<String>,
-        rule: &Rule,
-        next_pc: &mut (String, usize),
+        args: &[ArgI],
+        dst: &Option<u32>,
+        ret_label: u32,
+        next_pc: &mut (u32, usize),
         index: &ProgramIndex,
     ) -> Result<(), String> {
         let decl = index.fn_decl(fname).ok_or_else(|| {
@@ -371,8 +432,8 @@ impl Runner {
         let caller_ids: Vec<Option<u32>> = args
             .iter()
             .map(|a| match a {
-                Arg::Var(v) => Some(self.var_num(v)),
-                Arg::Lit(_) => None,
+                ArgI::Var(v) => Some(self.var_num(*v)),
+                ArgI::Lit(_) => None,
             })
             .collect();
         let params: Vec<(String, VarKind)> = decl
@@ -381,15 +442,14 @@ impl Runner {
             .iter()
             .map(|(n, k, _)| (n.clone(), *k))
             .collect();
-        self.heap.call(
-            format!("{}#{}", rule.name, next_pc.1),
-            dst.clone(),
-            fname.to_string(),
-        );
+        // return address: the calling rule's name id + the op index after
+        // the call (the logical pc is keyed by rule name, as in the AST runner)
+        self.heap
+            .call(ret_label, next_pc.1, dst.map(sym::name), fname.to_string());
         for (i, (pname, kind)) in params.iter().enumerate() {
-            let to = self.var_num(pname);
+            let to = self.var_num(sym::intern(pname));
             match (&args[i], caller_ids[i]) {
-                (Arg::Lit(v), _) => {
+                (ArgI::Lit(v), _) => {
                     if matches!(kind, VarKind::Own | VarKind::Ref) {
                         return Err(format!(
                             "call({fname}): parameter '{pname}' needs a handle variable, not a literal"
@@ -397,34 +457,34 @@ impl Runner {
                     }
                     self.heap.set_value(to, v.clone());
                 }
-                (Arg::Var(name), Some(from)) => match kind {
+                (ArgI::Var(v), Some(from)) => match kind {
                     VarKind::Own => self.heap.transfer_own(from, to)?,
                     VarKind::Ref => self
                         .heap
                         .borrow(to, from)
-                        .map_err(|e| format!("call({fname}): argument '{name}': {e}"))?,
+                        .map_err(|e| format!("call({fname}): argument '{}': {e}", sym::name(*v)))?,
                     VarKind::Const | VarKind::Label | VarKind::Fn => {
                         if let Some(v) = self.heap.get_value(from).cloned() {
                             self.heap.set_value(to, v);
                         }
                     }
                 },
-                (Arg::Var(_), None) => unreachable!(),
+                (ArgI::Var(_), None) => unreachable!(),
             }
         }
-        *next_pc = (crate::ast::fn_label(fname), 0);
+        *next_pc = (sym::intern(&fn_label(fname)), 0);
         Ok(())
     }
 
     /// Return from a function frame, optionally binding a result in the caller.
     fn do_ret(
         &mut self,
-        rv: &Option<RetVal>,
+        rv: &Option<RetValI>,
         index: &ProgramIndex,
-        next_pc: &mut (String, usize),
+        next_pc: &mut (u32, usize),
     ) -> Result<(), String> {
         let Some(frame) = self.heap.frames.last() else {
-            *next_pc = ("end".to_string(), 0);
+            *next_pc = (sym::intern("end"), 0);
             return Ok(());
         };
         let fname = frame.fn_name.clone();
@@ -447,11 +507,12 @@ impl Runner {
         // Resolve/bind the caller's destination var at caller depth (before pop).
         let dst_id = if depth >= 1 {
             ret_dst.as_ref().map(|d| {
-                if let Some(&n) = self.vars.get(&(depth - 1, d.clone())) {
+                let sid = sym::intern(d);
+                if let Some(&n) = self.vars.get(&(depth - 1, sid)) {
                     n
                 } else {
                     let n = self.heap.fresh();
-                    self.vars.insert((depth - 1, d.clone()), n);
+                    self.vars.insert((depth - 1, sid), n);
                     n
                 }
             })
@@ -462,12 +523,13 @@ impl Runner {
         let mut value: Option<Value> = None;
         if let Some(rv) = rv {
             match rv {
-                RetVal::Lit(v) => value = Some(v.clone()),
-                RetVal::Var(v) => {
+                RetValI::Lit(v) => value = Some(v.clone()),
+                RetValI::Var(v) => {
+                    let vn = sym::name(*v);
                     let src = *self
                         .vars
-                        .get(&(depth, v.clone()))
-                        .ok_or_else(|| format!("ret {v}: no variable '{v}' in this frame"))?;
+                        .get(&(depth, *v))
+                        .ok_or_else(|| format!("ret {vn}: no variable '{vn}' in this frame"))?;
                     match kind {
                         Some(VarKind::Own) => {
                             let d = dst_id.ok_or_else(|| {
@@ -483,11 +545,17 @@ impl Runner {
                         _ => value = self.heap.get_value(src).cloned(),
                     }
                 }
-                RetVal::Field(obj, field) => {
-                    let sn = self.var_num(obj);
-                    let v = self.heap.resolve_field(sn, field).cloned().ok_or_else(|| {
-                        format!("ret {obj}.{field}: field holds no value (null or pointer)")
-                    })?;
+                RetValI::Field(obj, path) => {
+                    let sn = self.var_num(*obj);
+                    let pname = sym::name(*path);
+                    let oname = sym::name(*obj);
+                    let v = self
+                        .heap
+                        .resolve_field(sn, &pname)
+                        .cloned()
+                        .ok_or_else(|| {
+                            format!("ret {oname}.{pname}: field holds no value (null or pointer)")
+                        })?;
                     value = Some(v);
                 }
             }
@@ -498,94 +566,91 @@ impl Runner {
             self.heap.set_value(d, v);
         }
         match ret {
-            Some(ret) => {
-                let (l, i) = ret.split_once('#').ok_or_else(|| {
-                    format!("internal: bad return address '{ret}' (expected 'label#opidx')")
-                })?;
-                let i: usize = i
-                    .parse()
-                    .map_err(|_| format!("internal: bad op index in return address '{ret}'"))?;
-                *next_pc = (l.to_string(), i);
-            }
-            None => *next_pc = ("end".to_string(), 0),
+            Some((l, i)) => *next_pc = (l, i),
+            None => *next_pc = (sym::intern("end"), 0),
         }
         Ok(())
     }
 
-    fn array_index(&mut self, idx: &Index) -> Result<i64, String> {
+    fn array_index(&mut self, idx: &IndexI) -> Result<i64, String> {
         match idx {
-            Index::Lit(i) => Ok(*i),
-            Index::Var(v) => {
-                let n = self.var_num(v);
+            IndexI::Lit(i) => Ok(*i),
+            IndexI::Var(v) => {
+                let n = self.var_num(*v);
+                let vn = sym::name(*v);
                 match self.heap.get_value(n) {
                     Some(Value::Int(i)) => Ok(*i),
-                    Some(other) => Err(format!("array index '{v}' holds {other:?}, not an int")),
-                    None => Err(format!("array index '{v}' has no value")),
+                    Some(other) => Err(format!("array index '{vn}' holds {other:?}, not an int")),
+                    None => Err(format!("array index '{vn}' has no value")),
                 }
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn exec_op(
+    fn exec_ins(
         &mut self,
-        op: &Op,
-        program: &Program,
+        op: &Ins,
+        bc: &Bytecode,
         index: &ProgramIndex,
-        rule: &Rule,
-        next_pc: &mut (String, usize),
+        rule_name_id: u32,
+        next_pc: &mut (u32, usize),
     ) -> Result<(), String> {
         match op {
-            Op::Match { .. } => {
-                return Err("internal: match sugar op reached the runner (desugar first)".into());
-            }
-            Op::Goto(l) => *next_pc = (l.clone(), 0),
-            Op::GotoVar(x) => {
-                let n = self.var_num(x);
+            Ins::Goto(l) => *next_pc = (*l, 0),
+            Ins::GotoVar(x) => {
+                let n = self.var_num(*x);
+                let xn = sym::name(*x);
                 match self.heap.get_value(n) {
-                    Some(Value::Label(l)) => *next_pc = (l.clone(), 0),
+                    Some(Value::Label(l)) => *next_pc = (sym::intern(l), 0),
                     Some(other) => {
                         return Err(format!(
-                            "goto *{x}: {x} holds {other:?}, not a @label value"
+                            "goto *{xn}: {xn} holds {other:?}, not a @label value"
                         ));
                     }
                     None => {
                         return Err(format!(
-                            "goto *{x}: {x} has no value — assign it with '{x} = @label' first"
+                            "goto *{xn}: {xn} has no value — assign it with '{xn} = @label' first"
                         ));
                     }
                 }
             }
-            Op::Call { name, args, dst } => self.do_call(name, args, dst, rule, next_pc, index)?,
-            Op::CallVar { var, args, dst } => {
-                let n = self.var_num(var);
+            Ins::Call { fn_id, args, dst } => {
+                let fname = sym::name(*fn_id);
+                self.do_call(&fname, args, dst, rule_name_id, next_pc, index)?
+            }
+            Ins::CallVar { var, args, dst } => {
+                let n = self.var_num(*var);
+                let vn = sym::name(*var);
                 let fname = match self.heap.get_value(n) {
                     Some(Value::Fn(f)) => f.clone(),
                     Some(other) => {
                         return Err(format!(
-                            "call *{var}: {var} holds {other:?} ({}), not a fn value — assign it with '{var} = fn name' first",
+                            "call *{vn}: {vn} holds {other:?} ({}), not a fn value — assign it with '{vn} = fn name' first",
                             other.sort_name()
                         ));
                     }
                     None => {
                         return Err(format!(
-                            "call *{var}: {var} has no value — assign it with '{var} = fn name' first"
+                            "call *{vn}: {vn} has no value — assign it with '{vn} = fn name' first"
                         ));
                     }
                 };
-                self.do_call(&fname, args, dst, rule, next_pc, index)?;
+                self.do_call(&fname, args, dst, rule_name_id, next_pc, index)?;
             }
-            Op::Ret(rv) => self.do_ret(rv, index, next_pc)?,
-            Op::Alloc2(v, fields) => {
-                let n = self.var_num(v);
-                self.heap.alloc(n, fields.clone());
+            Ins::Ret(rv) => self.do_ret(rv, index, next_pc)?,
+            Ins::Alloc2(v, fields) => {
+                let n = self.var_num(*v);
+                let fnames: Vec<String> = fields.iter().map(|&f| sym::name(f)).collect();
+                self.heap.alloc(n, fnames);
             }
-            Op::AllocTyped(v, tname) => {
-                let n = self.var_num(v);
+            Ins::AllocTyped(v, tname) => {
+                let n = self.var_num(*v);
+                let vn = sym::name(*v);
                 if !index.has_type(tname) {
-                    let known: Vec<&str> = program.types.iter().map(|t| t.name.as_str()).collect();
+                    let known: Vec<&str> = bc.types.iter().map(|t| t.name.as_str()).collect();
                     return Err(format!(
-                        "alloc({v}, {tname}): unknown type '{tname}' — declared types: {}",
+                        "alloc({vn}, {tname}): unknown type '{tname}' — declared types: {}",
                         if known.is_empty() {
                             "(none — add 'type {tname} = {{ … }}')".to_string()
                         } else {
@@ -601,13 +666,14 @@ impl Runner {
                     .collect();
                 self.heap.alloc_typed(n, fields, Some(tname.clone()));
             }
-            Op::AllocTypedCtor(v, ctor) => {
+            Ins::AllocTypedCtor(v, ctor) => {
+                let vn = sym::name(*v);
                 let Some((adt, variant)) = index.ctor_of(ctor) else {
                     return Err(format!(
-                        "alloc({v}, {ctor}): '{ctor}' is not a declared type or ADT constructor"
+                        "alloc({vn}, {ctor}): '{ctor}' is not a declared type or ADT constructor"
                     ));
                 };
-                let n = self.var_num(v);
+                let n = self.var_num(*v);
                 let fields: Vec<String> = index
                     .variant_fields(adt, variant)
                     .iter()
@@ -620,144 +686,159 @@ impl Runner {
                     Some((adt.to_string(), variant.to_string())),
                 );
             }
-            Op::AllocArray(v, sort) => {
+            Ins::AllocArray(v, sort) => {
+                let vn = sym::name(*v);
                 let FieldSort::Array(elem, len) = sort else {
-                    return Err(format!("alloc({v}, {}): expected [sort; n]", sort.name()));
+                    return Err(format!("alloc({vn}, {}): expected [sort; n]", sort.name()));
                 };
-                let n = self.var_num(v);
+                let n = self.var_num(*v);
                 self.heap.alloc_array(n, (**elem).clone(), *len);
             }
-            Op::ArrayLen { dst, arr } => {
-                let n = self.var_num(arr);
+            Ins::ArrayLen { dst, arr } => {
+                let n = self.var_num(*arr);
+                let an = sym::name(*arr);
                 let len = self
                     .heap
                     .array_len(n)
-                    .ok_or_else(|| format!("len({arr}): {arr} is not an array"))?;
-                let d = self.var_num(dst);
+                    .ok_or_else(|| format!("len({an}): {an} is not an array"))?;
+                let d = self.var_num(*dst);
                 self.heap.set_value(d, Value::Int(len as i64));
             }
-            Op::ArrayRead { dst, arr, idx } => {
+            Ins::ArrayRead { dst, arr, idx } => {
                 let i = self.array_index(idx)?;
-                let n = self.var_num(arr);
+                let n = self.var_num(*arr);
+                let an = sym::name(*arr);
                 // Pointer element: bind dst as a ref to the element's link.
                 let obj = self.heap.obj_of_var(n).ok_or("array is null")?;
                 if let Some(FieldSort::Ptr(_)) = self.array_elem_sort(obj) {
-                    let d = self.var_num(dst);
+                    let d = self.var_num(*dst);
+                    let key = heap::intern_field(&i.to_string());
                     self.heap
-                        .borrow_field(d, obj, &i.to_string())
-                        .map_err(|e| format!("{arr}[{i}]: {e}"))?;
+                        .borrow_field(d, obj, &sym::name(key))
+                        .map_err(|e| format!("{an}[{i}]: {e}"))?;
                 } else {
                     let v = self
                         .heap
                         .array_get(n, i)
-                        .map_err(|e| format!("{arr}[{i}]: {e}"))?
+                        .map_err(|e| format!("{an}[{i}]: {e}"))?
                         .cloned()
-                        .ok_or_else(|| format!("{arr}[{i}]: element has no value (unwritten)"))?;
-                    let d = self.var_num(dst);
+                        .ok_or_else(|| format!("{an}[{i}]: element has no value (unwritten)"))?;
+                    let d = self.var_num(*dst);
                     self.heap.set_value(d, v);
                 }
             }
-            Op::ArrayWrite { arr, idx, src } => {
+            Ins::ArrayWrite { arr, idx, src } => {
                 let i = self.array_index(idx)?;
-                let n = self.var_num(arr);
+                let n = self.var_num(*arr);
+                let an = sym::name(*arr);
                 let obj = self.heap.obj_of_var(n).ok_or("array is null")?;
-                let sn = self.var_num(src);
+                let sn = self.var_num(*src);
+                let sname = sym::name(*src);
                 if let Some(FieldSort::Ptr(pt)) = self.array_elem_sort(obj) {
                     if !self.heap.target_alive(sn, "own") {
-                        return Err(format!("{arr}[{i}] = {src}: source is dangling"));
+                        return Err(format!("{an}[{i}] = {sname}: source is dangling"));
                     }
                     if let Some(o) = self.heap.obj_of_var(sn)
                         && let Some(t) = self.heap.objs.get(&o).and_then(|ob| ob.type_name.clone())
                         && !index.object_matches_ptr(&t, &pt)
                     {
                         return Err(format!(
-                            "{arr}[{i}] = {src}: element expects @{pt}, but {src} holds {t}"
+                            "{an}[{i}] = {sname}: element expects @{pt}, but {sname} holds {t}"
                         ));
                     }
                     self.heap
                         .array_set_ptr(n, i, sn)
-                        .map_err(|e| format!("{arr}[{i}] = {src}: {e}"))?;
+                        .map_err(|e| format!("{an}[{i}] = {sname}: {e}"))?;
                 } else if let Some(v) = self.heap.get_value(sn).cloned() {
                     self.heap
                         .array_set(n, i, v)
-                        .map_err(|e| format!("{arr}[{i}] = {src}: {e}"))?;
+                        .map_err(|e| format!("{an}[{i}] = {sname}: {e}"))?;
                 }
             }
-            Op::ArrayWriteLit { arr, idx, val } => {
+            Ins::ArrayWriteLit { arr, idx, val } => {
                 let i = self.array_index(idx)?;
-                let n = self.var_num(arr);
+                let n = self.var_num(*arr);
+                let an = sym::name(*arr);
                 self.heap
                     .array_set(n, i, val.clone())
-                    .map_err(|e| format!("{arr}[{i}] = {val:?}: {e}"))?;
+                    .map_err(|e| format!("{an}[{i}] = {val:?}: {e}"))?;
             }
-            Op::ArrayWriteNull { arr, idx } => {
+            Ins::ArrayWriteNull { arr, idx } => {
                 let i = self.array_index(idx)?;
-                let n = self.var_num(arr);
+                let n = self.var_num(*arr);
+                let an = sym::name(*arr);
                 self.heap
                     .array_clear_ptr(n, i)
-                    .map_err(|e| format!("{arr}[{i}] = null: {e}"))?;
+                    .map_err(|e| format!("{an}[{i}] = null: {e}"))?;
             }
-            Op::Borrow(y, x) => {
-                let xn = self.var_num(x);
-                let yn = self.var_num(y);
+            Ins::Borrow(y, x) => {
+                let xn = self.var_num(*x);
+                let yn = self.var_num(*y);
                 self.heap
                     .borrow(yn, xn)
-                    .map_err(|e| format!("borrow({y}, {x}): {e}"))?;
+                    .map_err(|e| format!("borrow({}, {}): {e}", sym::name(*y), sym::name(*x)))?;
             }
-            Op::Drop(x) => {
-                let n = self.var_num(x);
+            Ins::Drop(x) => {
+                let n = self.var_num(*x);
                 // matcher-enforced: fails if refs exist or the port is null
-                self.heap.drop(n).map_err(|e| format!("drop({x}): {e}"))?;
+                self.heap
+                    .drop(n)
+                    .map_err(|e| format!("drop({}): {e}", sym::name(*x)))?;
             }
-            Op::Read(dst, src, f) => {
-                let sn = self.var_num(src);
+            Ins::Read(dst, src, path) => {
+                let sn = self.var_num(*src);
+                let pname = sym::name(*path);
+                let sname = sym::name(*src);
+                let dname = sym::name(*dst);
                 if self.heap.obj_of_var(sn).is_none() {
                     return Err(format!(
-                        "read {dst} = {src}.{f}: {src} is null or dangling — no live object (use-after-free blocked)"
+                        "read {dname} = {sname}.{pname}: {sname} is null or dangling — no live object (use-after-free blocked)"
                     ));
                 }
                 // pointer-field read: dst becomes a ref sharing the field's link
-                let last_seg = f.rsplit('.').next().unwrap_or(f);
+                let last_seg = pname.rsplit('.').next().unwrap_or(&pname).to_string();
                 if let Some(obj_id) = self.heap.obj_of_var(sn)
-                    && self.field_is_ptr(index, obj_id, last_seg)
+                    && self.field_is_ptr(index, obj_id, &last_seg)
                 {
-                    let dn = self.var_num(dst);
+                    let dn = self.var_num(*dst);
                     self.heap
-                        .borrow_field(dn, obj_id, last_seg)
-                        .map_err(|e| format!("read {dst} = {src}.{f}: {e}"))?;
+                        .borrow_field(dn, obj_id, &last_seg)
+                        .map_err(|e| format!("read {dname} = {sname}.{pname}: {e}"))?;
                     return Ok(());
                 }
-                match self.heap.resolve_field(sn, f).cloned() {
+                match self.heap.resolve_field(sn, &pname).cloned() {
                     Some(v) => {
-                        let dn = self.var_num(dst);
+                        let dn = self.var_num(*dst);
                         self.heap.set_value(dn, v);
                     }
                     None => {
                         return Err(format!(
-                            "read {dst} = {src}.{f}: no value in field '{f}' (null or unwritten)"
+                            "read {dname} = {sname}.{pname}: no value in field '{pname}' (null or unwritten)"
                         ));
                     }
                 }
             }
-            Op::Write(dst, f, src) => {
-                let dn = self.var_num(dst);
+            Ins::Write(dst, path, src) => {
+                let dn = self.var_num(*dst);
+                let pname = sym::name(*path);
+                let dname = sym::name(*dst);
+                let sname = sym::name(*src);
                 if !self.heap.target_alive(dn, "own") {
                     return Err(format!(
-                        "write {dst}.{f} = {src}: {dst} is dangling — no live object (use-after-free blocked)"
+                        "write {dname}.{pname} = {sname}: {dname} is dangling — no live object (use-after-free blocked)"
                     ));
                 }
-                let obj_id = self
-                    .heap
-                    .obj_of_var(dn)
-                    .ok_or_else(|| format!("write {dst}.{f} = {src}: no object behind {dst}"))?;
-                // pointer field? (type says @T and the field is the last path
-                // segment — paths are single-segment here, f may be dotted)
-                let last_seg = f.rsplit('.').next().unwrap_or(f);
-                if let Some(FieldSort::Ptr(pt)) = self.field_sort_of(index, obj_id, last_seg) {
-                    let sn = self.var_num(src);
+                let obj_id = self.heap.obj_of_var(dn).ok_or_else(|| {
+                    format!("write {dname}.{pname} = {sname}: no object behind {dname}")
+                })?;
+                // pointer field? (type says @T; the field is the last path
+                // segment — f may be dotted)
+                let last_seg = pname.rsplit('.').next().unwrap_or(&pname).to_string();
+                if let Some(FieldSort::Ptr(pt)) = self.field_sort_of(index, obj_id, &last_seg) {
+                    let sn = self.var_num(*src);
                     if !self.heap.target_alive(sn, "own") {
                         return Err(format!(
-                            "write {dst}.{f} = {src}: {src} is dangling — cannot link a dead object"
+                            "write {dname}.{pname} = {sname}: {sname} is dangling — cannot link a dead object"
                         ));
                     }
                     // runtime subtype check: pointee's type must be <: @pt
@@ -769,101 +850,109 @@ impl Runner {
                         && !index.object_matches_ptr(&tname, &pt)
                     {
                         return Err(format!(
-                            "write {dst}.{f} = {src}: field '{last_seg}' expects @{pt} (or a subtype) but {src} holds an object of type {tname}"
+                            "write {dname}.{pname} = {sname}: field '{last_seg}' expects @{pt} (or a subtype) but {sname} holds an object of type {tname}"
                         ));
                     }
-                    self.heap.set_ptr_field(obj_id, last_seg, sn);
+                    self.heap.set_ptr_field(obj_id, &last_seg, sn);
                 } else {
-                    let sn = self.var_num(src);
+                    let sn = self.var_num(*src);
                     if let Some(v) = self.heap.get_value(sn).cloned() {
                         // sort check at runtime
-                        if let Some(decl) = self.field_sort_of(index, obj_id, last_seg)
+                        if let Some(decl) = self.field_sort_of(index, obj_id, &last_seg)
                             && !decl.matches_value(&v)
                         {
                             return Err(format!(
-                                "write {dst}.{f} = {v:?}: field '{last_seg}' has sort {}, value has sort {}",
+                                "write {dname}.{pname} = {v:?}: field '{last_seg}' has sort {}, value has sort {}",
                                 decl.name(),
                                 v.sort_name()
                             ));
                         }
-                        self.heap.write_field(obj_id, last_seg, v);
+                        self.heap
+                            .write_field(obj_id, heap::intern_field(&last_seg), v);
                     }
                 }
             }
-            Op::WriteLit(dst, f, val) => {
-                let dn = self.var_num(dst);
+            Ins::WriteLit(dst, path, val) => {
+                let dn = self.var_num(*dst);
+                let pname = sym::name(*path);
+                let dname = sym::name(*dst);
                 if !self.heap.target_alive(dn, "own") {
                     return Err(format!(
-                        "write {dst}.{f} = {val:?}: {dst} is dangling — no live object (use-after-free blocked)"
+                        "write {dname}.{pname} = {val:?}: {dname} is dangling — no live object (use-after-free blocked)"
                     ));
                 }
-                let obj_id = self
-                    .heap
-                    .obj_of_var(dn)
-                    .ok_or_else(|| format!("write {dst}.{f} = {val:?}: no object behind {dst}"))?;
-                let last_seg = f.rsplit('.').next().unwrap_or(f);
-                if let Some(sort @ FieldSort::Ptr(_)) = self.field_sort_of(index, obj_id, last_seg)
+                let obj_id = self.heap.obj_of_var(dn).ok_or_else(|| {
+                    format!("write {dname}.{pname} = {val:?}: no object behind {dname}")
+                })?;
+                let last_seg = pname.rsplit('.').next().unwrap_or(&pname).to_string();
+                if let Some(sort @ FieldSort::Ptr(_)) = self.field_sort_of(index, obj_id, &last_seg)
                 {
                     return Err(format!(
-                        "write {dst}.{f} = {val:?}: field '{last_seg}' is a pointer ({}), assign an object var or null",
+                        "write {dname}.{pname} = {val:?}: field '{last_seg}' is a pointer ({}), assign an object var or null",
                         sort.name()
                     ));
                 }
-                if let Some(decl) = self.field_sort_of(index, obj_id, last_seg)
+                if let Some(decl) = self.field_sort_of(index, obj_id, &last_seg)
                     && !decl.matches_value(val)
                 {
                     return Err(format!(
-                        "write {dst}.{f} = {val:?}: field '{last_seg}' has sort {}, value has sort {}",
+                        "write {dname}.{pname} = {val:?}: field '{last_seg}' has sort {}, value has sort {}",
                         decl.name(),
                         val.sort_name()
                     ));
                 }
-                self.heap.write_field(obj_id, last_seg, val.clone());
+                self.heap
+                    .write_field(obj_id, heap::intern_field(&last_seg), val.clone());
             }
-            Op::WriteNull(dst, f) => {
-                let dn = self.var_num(dst);
+            Ins::WriteNull(dst, path) => {
+                let dn = self.var_num(*dst);
+                let pname = sym::name(*path);
+                let dname = sym::name(*dst);
                 if !self.heap.target_alive(dn, "own") {
                     return Err(format!(
-                        "write {dst}.{f} = null: {dst} is dangling — no live object (use-after-free blocked)"
+                        "write {dname}.{pname} = null: {dname} is dangling — no live object (use-after-free blocked)"
                     ));
                 }
-                let obj_id = self
-                    .heap
-                    .obj_of_var(dn)
-                    .ok_or_else(|| format!("write {dst}.{f} = null: no object behind {dst}"))?;
-                let last_seg = f.rsplit('.').next().unwrap_or(f);
-                if !self.field_is_ptr(index, obj_id, last_seg) {
+                let obj_id = self.heap.obj_of_var(dn).ok_or_else(|| {
+                    format!("write {dname}.{pname} = null: no object behind {dname}")
+                })?;
+                let last_seg = pname.rsplit('.').next().unwrap_or(&pname).to_string();
+                if !self.field_is_ptr(index, obj_id, &last_seg) {
                     return Err(format!(
-                        "write {dst}.{f} = null: field '{last_seg}' is a data field, not a pointer — null only applies to @T fields"
+                        "write {dname}.{pname} = null: field '{last_seg}' is a data field, not a pointer — null only applies to @T fields"
                     ));
                 }
-                self.heap.clear_ptr_field(obj_id, last_seg);
+                self.heap.clear_ptr_field(obj_id, &last_seg);
             }
-            Op::Move(dst, src) => {
-                let sn = self.var_num(src);
-                let dn = self.var_num(dst);
+            Ins::Move(dst, src) => {
+                let sn = self.var_num(*src);
+                let dn = self.var_num(*dst);
                 self.heap.rewire_own(sn, dn);
             }
-            Op::MoveField(dst, src, path) => {
-                let sn = self.var_num(src);
-                let dn = self.var_num(dst);
+            Ins::MoveField(dst, src, path) => {
+                let sn = self.var_num(*src);
+                let dn = self.var_num(*dst);
+                let pname = sym::name(*path);
+                let dname = sym::name(*dst);
+                let sname = sym::name(*src);
                 self.heap
-                    .move_field(sn, path, dn)
-                    .map_err(|e| format!("{dst} = move {src}.{path}: {e}"))?;
+                    .move_field(sn, &pname, dn)
+                    .map_err(|e| format!("{dname} = move {sname}.{pname}: {e}"))?;
             }
-            Op::Set(v, val) => {
-                let n = self.var_num(v);
+            Ins::Set(v, val) => {
+                let n = self.var_num(*v);
                 self.heap.set_value(n, val.clone());
             }
-            Op::Add(v, val) => {
-                let n = self.var_num(v);
+            Ins::Add(v, val) => {
+                let n = self.var_num(*v);
+                let vn = sym::name(*v);
                 let cur = self
                     .heap
                     .get_value(n)
                     .and_then(|x| x.as_num())
                     .unwrap_or(0.0);
                 let add = val.as_num().ok_or_else(|| {
-                    format!("add {v} += {val:?}: rhs must be a number (int or float)")
+                    format!("add {vn} += {val:?}: rhs must be a number (int or float)")
                 })?;
                 let sum = cur + add;
                 let new = if sum.fract() == 0.0 && sum.abs() < 9.0e15 {
@@ -873,9 +962,11 @@ impl Runner {
                 };
                 self.heap.set_value(n, new);
             }
-            Op::AddVar(v, src) => {
-                let n = self.var_num(v);
-                let sn = self.var_num(src);
+            Ins::AddVar(v, src) => {
+                let n = self.var_num(*v);
+                let sn = self.var_num(*src);
+                let vn = sym::name(*v);
+                let sname = sym::name(*src);
                 let cur = self
                     .heap
                     .get_value(n)
@@ -885,7 +976,9 @@ impl Runner {
                     .heap
                     .get_value(sn)
                     .and_then(|x| x.as_num())
-                    .ok_or_else(|| format!("add {v} += {src}: {src} holds no numeric value"))?;
+                    .ok_or_else(|| {
+                        format!("add {vn} += {sname}: {sname} holds no numeric value")
+                    })?;
                 let sum = cur + add;
                 let new = if sum.fract() == 0.0 && sum.abs() < 9.0e15 {
                     Value::Int(sum as i64)
@@ -894,12 +987,15 @@ impl Runner {
                 };
                 self.heap.set_value(n, new);
             }
-            Op::AddFieldConst(v, src, f) => {
-                let n = self.var_num(v);
-                let sn = self.var_num(src);
+            Ins::AddFieldConst(v, src, path) => {
+                let n = self.var_num(*v);
+                let sn = self.var_num(*src);
+                let pname = sym::name(*path);
+                let vn = sym::name(*v);
+                let sname = sym::name(*src);
                 if self.heap.obj_of_var(sn).is_none() {
                     return Err(format!(
-                        "add {v} += {src}.{f}: {src} is null or dangling — no live object to read '{f}' from (use-after-free blocked)"
+                        "add {vn} += {sname}.{pname}: {sname} is null or dangling — no live object to read '{pname}' from (use-after-free blocked)"
                     ));
                 }
                 let cur = self
@@ -907,11 +1003,11 @@ impl Runner {
                     .get_value(n)
                     .and_then(|x| x.as_num())
                     .unwrap_or(0.0);
-                let add = match self.heap.resolve_field(sn, f).and_then(|x| x.as_num()) {
+                let add = match self.heap.resolve_field(sn, &pname).and_then(|x| x.as_num()) {
                     Some(x) => x,
                     None => {
                         return Err(format!(
-                            "add {v} += {src}.{f}: field '{f}' of {src} holds no numeric value (null or non-numeric)"
+                            "add {vn} += {sname}.{pname}: field '{pname}' of {sname} holds no numeric value (null or non-numeric)"
                         ));
                     }
                 };
@@ -923,22 +1019,7 @@ impl Runner {
                 };
                 self.heap.set_value(n, new);
             }
-            // sugar ops never reach the runner — desugar first
-            Op::If { .. } | Op::While { .. } => {
-                return Err(
-                    "internal: if/while sugar op reached the runner (desugar first)".into(),
-                );
-            }
         }
         Ok(())
-    }
-}
-
-/// Extract the at(label) string, if any.
-fn guard_at_label(g: &Guard) -> Option<&str> {
-    match g {
-        Guard::At(l) => Some(l),
-        Guard::And(a, _) => guard_at_label(a),
-        _ => None,
     }
 }

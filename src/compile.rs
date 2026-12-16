@@ -108,31 +108,65 @@ impl CompiledPlan {
         }
     }
 
+    // --- whole-table accessors (the bytecode runner re-keys these to
+    // interned u32 ids once, instead of string-keyed probes per step) ---
+
     /// Rule index whose dispatch is fully decided at comptime, if any.
+    #[cfg(test)]
     pub fn fixed_rule(&self, label: &str) -> Option<usize> {
         self.fixed.get(label).copied()
     }
 
     /// Pruned candidate indices, if facts were known at this label.
+    #[cfg(test)]
     pub fn live_rules(&self, label: &str) -> Option<&[usize]> {
         self.live.get(label).map(Vec::as_slice)
     }
 
     /// Candidates in firing order (highest priority first, stable source order
     /// for ties) for labels still decided at runtime.
+    #[cfg(test)]
+    #[allow(dead_code)] // exercised indirectly via the whole-table accessor
     pub fn dispatch_order(&self, label: &str) -> Option<&[usize]> {
         self.dispatch.get(label).map(Vec::as_slice)
     }
 
     /// Statically resolved replacement for an indirect control-flow op.
+    #[cfg(test)]
     pub fn replacement_op(&self, label: &str, rule: &str, opidx: usize) -> Option<&Op> {
         self.indirect
             .get(&(label.to_string(), rule.to_string(), opidx))
     }
 
     /// Can this rule's selection be reused across its whole effect?
+    #[cfg(test)]
     pub fn is_pinned(&self, label: &str, rule: &str) -> bool {
         self.pinned.contains(&(label.to_string(), rule.to_string()))
+    }
+
+    /// All fixed dispatches: label -> rule index.
+    pub fn fixed_all(&self) -> &HashMap<String, usize> {
+        &self.fixed
+    }
+
+    /// All pruned candidate lists: label -> rule indices.
+    pub fn live_all(&self) -> &HashMap<String, Vec<usize>> {
+        &self.live
+    }
+
+    /// All firing orders: label -> rule indices in priority order.
+    pub fn dispatch_all(&self) -> &HashMap<String, Vec<usize>> {
+        &self.dispatch
+    }
+
+    /// All pinned selections: (label, rule name).
+    pub fn pinned_all(&self) -> &HashSet<(String, String)> {
+        &self.pinned
+    }
+
+    /// All statically resolved indirect ops: (label, rule, op) -> replacement.
+    pub fn repl_all(&self) -> &IndirectTargets {
+        &self.indirect
     }
 }
 

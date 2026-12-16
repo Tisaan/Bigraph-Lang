@@ -1,15 +1,16 @@
 # Optimization roadmap
 
 This document records what the prototype already does at compile time and what
-is deliberately left for later. It is a *design note*, not a commitment: none of
-the "bigger" items below are implemented.
+is deliberately left for later. It is a *design note*, not a commitment: the
+"bigger" items still listed below are not implemented.
 
 ## Already implemented
 
-- **v0.1 — index layer** (`src/opt.rs`): `at(label) → rules`, `(label, rule) →
-  priority`, cached effective fields, the full `extends` subtype matrix, and
-  function entries. The lexer computes line starts once and only formats error
-  locations when needed.
+- **v0.1 — index layer** (`src/opt.rs`): `(label, rule) → priority`, cached
+  effective fields, the full `extends` subtype matrix, and function entries.
+  The lexer computes line starts once and only formats error locations when
+  needed. (The string-keyed `at(label) → rules` map moved into the bytecode
+  layer in v0.2.1; tests keep a `cfg(test)` copy.)
 - **v0.2 — comptime dispatch** (`src/compile.rs`): a literal-fact fixpoint over
   the goto CFG (keep-if-equal at joins), statically false guards pruned, and
   direct dispatch for labels with a single statically true guard.
@@ -22,6 +23,26 @@ the "bigger" items below are implemented.
      common guard atoms cached (CSE), stopping at the first true rule.
   4. Z3 proves guards unsatisfiable under the incoming facts, pruning branches
      that literal facts alone cannot rule out.
+- **v0.2.1 — flat bytecode IR + dense interned heap** (`src/bytecode.rs`,
+  `src/sym.rs`, `src/heap.rs`):
+  1. Every source name (labels, vars, field names, dotted paths, array index
+     slots) is interned once to a `u32` through one process-global interner,
+     so the hot loop never clones or re-splits strings.
+  2. The desugared program is lowered once into a flat instruction arena
+     (`Ins` with interned operands); the runner fetches ops by array index
+     instead of cloning `Op`s per step. The pc stays a logical
+     `(label_id, opidx)` pair — guards re-dispatch every step (pinned only
+     when proven safe), so `goto l` lowers to a label id, not a raw offset.
+  3. Guards compile to a postfix atom pool evaluated with a per-guard cache.
+  4. The comptime plan is re-keyed from strings to interned `u32`s once per
+     run, so candidate lookup at a label is one `u32` hash probe.
+  5. The heap is dense: field ports key on `(obj, interned_field_id)` instead
+     of `(obj, String)`, links keep member *counters* (the §2 exact-link `drop`
+     check is O(1) instead of cloning the member set), and return addresses
+     are `(label_id, opidx)` pairs instead of `"label#opidx"` strings.
+  6. Source `(label, opidx)` metadata rides on the lowering, so error messages
+     and `LB_TRACE` are byte-identical to the AST-level runner (verified by
+     diffing old vs new binaries over all 29 examples + suite + trace mode).
 
 Runtime safety checks — the exact-link `drop`, borrows, field sorts and
 subtyping — were not removed. The matcher remains the backstop because the
@@ -29,25 +50,22 @@ core calculus has no machine-checked proof yet.
 
 ## Bigger items (not implemented)
 
-### 5. Flat bytecode with resolved jumps
+### 5. Superinstructions / offset-resolved jumps
 
-Replace `pc = (label, opidx)` plus per-step `Op` cloning with basic blocks and
-direct block indices; resolve `goto l` to an offset at compile time and fuse
-straight-line rule chains into superinstructions. The checker's `goto_targets`
-already gives the CFG. This would remove label-string lookups and per-step
-allocation, and make loop bodies a single fused step. Every instruction would
-need source `(label, opidx)` metadata to keep error messages and `LB_TRACE`
-faithful.
+The v0.2.1 arena keeps the logical pc; resolving `goto l` to a raw instruction
+offset and fusing straight-line rule chains into superinstructions would make
+loop bodies a single fused step. This needs care: guards re-evaluate per step
+(unless pinned), so a raw offset jump must still land on a block boundary that
+re-runs dispatch. The checker's `goto_targets` already gives the CFG.
 
-### 6. Typed/dense value layout
+### 6. Typed value slots
 
 Where the checker proves a variable's `Sort`, store it in a typed slot instead
-of the `Value` enum, and index fields by `(type, field)` offsets instead of
-`(Name, String)` hash keys. This is the deepest change: it touches the heap
-representation, `field_values`, and every read/write site. The payoff is the
-disappearance of per-field hashing and enum dispatch in hot loops. It needs a
-careful story for joins, where sorts degrade to ⊤ and values must fall back to
-the generic representation.
+of the `Value` enum (the interned dense heap of v0.2.1 removed the per-field
+string hashing, but values are still enum-tagged). This is the deepest change:
+it touches the heap representation, `field_values`, and every read/write site.
+It needs a careful story for joins, where sorts degrade to ⊤ and values must
+fall back to the generic representation.
 
 ### 7. Speculative fast paths with deoptimization
 
