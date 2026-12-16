@@ -205,11 +205,8 @@ fn run_named(src: &str, name: &str) -> ExitCode {
     match r.run(&program, 100_000) {
         Ok(msg) => {
             println!("dynamic: {msg}");
-            if let Some(acc) = r
-                .heap
-                .get_value(*r.vars.get(&(0, sym::intern("acc"))).unwrap_or(&0))
-            {
-                println!("acc = {acc:?}");
+            for line in r.final_vars() {
+                println!("{line}");
             }
             ExitCode::SUCCESS
         }

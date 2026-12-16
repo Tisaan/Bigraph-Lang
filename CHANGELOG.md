@@ -70,7 +70,11 @@ Breaking change: functions are independent of rules.
   double-drop, UAF read/write, drop-through-field, move-into-occupied,
   stuck goto, wrong-sort write, OOB, step limit, no-guard halt, and the
   byte-exact error message shape).
-- Verified: 61 unit tests, 6-case suite, 32 examples.
+- `run <file>` now prints the final value of **every** top-level variable
+  (sorted by name), not just `acc`: value vars as `name = Int(5)` etc.,
+  handle vars as `name = own(obj N)` / `ref(obj N)` / `null`
+  (`Runner::final_vars`, `src/runner.rs`).
+- Verified: 63 unit tests, 6-case suite, 32 examples.
 
 ## 0.2.0 — 2026-12-15
 

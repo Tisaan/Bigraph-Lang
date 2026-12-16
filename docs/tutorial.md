@@ -8,9 +8,10 @@ runnable `.lb` file; run it with:
 ./target/debug/lambda_bigraph run <file>.lb     # from the repo root
 ```
 
-Positive programs print `static check: OK`, then `dynamic: halted at …` (and
-`acc = …` if the program leaves a value in `acc`). Negative programs exit 1
-with the static error on stderr.
+Positive programs print `static check: OK`, then `dynamic: halted at …`,
+then one `name = value` line per top-level variable still in scope (value vars
+print their value; handle vars print `own(obj N)` / `ref(obj N)` / `null`).
+Negative programs exit 1 with the static error on stderr.
 
 ## Step 1 — the smallest program
 
@@ -26,7 +27,8 @@ pc; `end` is the implicit halt label.
 
 - `acc = 40` assigns a literal to a variable.
 - `acc += 2` adds a number.
-- Output: `acc = Int(42)`.
+- Output: `acc = Int(42)` (the final value of every top-level variable is
+  printed).
 
 There is no `main`: if no rule is named `start`, one is generated that jumps
 to the first rule.

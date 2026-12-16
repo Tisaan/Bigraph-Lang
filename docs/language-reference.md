@@ -16,7 +16,9 @@ use-after-free and double-free are unconstructible, statically *and* dynamically
 ./target/debug/lambda_bigraph run examples/bad-drop-borrow.lb  # rejected, exit 1
 ```
 
-Positive examples exit 0; the `bad-*.lb` files (20 of them) are negative tests and
+Positive examples exit 0 and then print one `name = value` line per top-level
+variable still in scope (sorted by name; handle vars show `own(obj N)` /
+`ref(obj N)` / `null`). The `bad-*.lb` files (20 of them) are negative tests and
 exit 1 with the static error on stderr. New here? See the
 [tutorial](tutorial.md), [guides](guides.md), and
 [safety model](safety-model.md) in this directory.

@@ -61,6 +61,34 @@ impl Runner {
         n
     }
 
+    /// Final top-level variable bindings as `name = value` lines, sorted by
+    /// name (deterministic). Value vars print their `Value`; handle vars print
+    /// `own(obj N)` / `ref(obj N)` / `null` via the link partition.
+    pub fn final_vars(&self) -> Vec<String> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        for (&(depth, sid), &n) in &self.vars {
+            if depth != 0 {
+                continue; // only the top-level frame is reported
+            }
+            let name = sym::name(sid);
+            let text = if let Some(v) = self.heap.get_value(n) {
+                format!("{v:?}")
+            } else if let Some(obj) = self.heap.obj_of_var(n) {
+                let kind = if self.heap.link_of(&Port::Own(n)).is_some() {
+                    "own"
+                } else {
+                    "ref"
+                };
+                format!("{kind}(obj {obj})")
+            } else {
+                "null".to_string()
+            };
+            out.push((name, text));
+        }
+        out.sort();
+        out.into_iter().map(|(k, v)| format!("{k} = {v}")).collect()
+    }
+
     /// Declared sort of field `f` of the object behind obj_id: ADT variant
     /// payload fields when the object is tagged, else the product type's
     /// effective fields (incl. inherited ones). Cached field lists.
@@ -1345,6 +1373,54 @@ mod tests {
             msg.contains("halted at work (no guard true among 2 candidate rule(s))"),
             "{msg}"
         );
+    }
+
+    #[test]
+    fn final_vars_reports_all_top_level_variables_sorted() {
+        let (res, r) = run_src(
+            r#"
+            rule start {
+              when at(start) => alloc(h, next); n = 41; s = "hi";
+                                lbl = @end; drop(h); z = 0; goto(end)
+            }
+            "#,
+        );
+        assert!(res.is_ok());
+        let lines = r.final_vars();
+        // sorted by name; values, handle kinds, and dropped/null handles
+        assert_eq!(
+            lines,
+            vec![
+                "h = null".to_string(), // dropped
+                "lbl = Label(\"end\")".to_string(),
+                "n = Int(41)".to_string(),
+                "s = Str(\"hi\")".to_string(),
+                "z = Int(0)".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn final_vars_marks_own_and_ref_handles() {
+        let (res, r) = run_src(
+            r#"
+            rule start { when at(start) => alloc(h, next); borrow(b, h); goto(end) }
+            "#,
+        );
+        assert!(res.is_ok());
+        let lines = r.final_vars();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("b = ref(obj "), "{}", lines[0]);
+        assert!(lines[1].starts_with("h = own(obj "), "{}", lines[1]);
+        // same object behind both
+        let obj = |l: &str| {
+            l.rsplit(' ')
+                .next()
+                .unwrap()
+                .trim_end_matches(')')
+                .to_string()
+        };
+        assert_eq!(obj(&lines[0]), obj(&lines[1]));
     }
 
     #[test]
