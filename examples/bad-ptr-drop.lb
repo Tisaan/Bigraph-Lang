@@ -6,9 +6,9 @@
 type List = { next: @List, val: int }
 
 rule start {
-  when at(start)
+  when
   => alloc(h, List); h.val = 1;
      alloc(t, List); t.val = 2; h.next = t;
      drop(t);            // must be rejected: Field(h,next) still on t's link
-     goto(end)
+     // implicit goto(end)
 }

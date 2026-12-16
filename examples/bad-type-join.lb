@@ -9,11 +9,11 @@ rule init {
 }
 
 rule b1 {
-  when at(split) && c == 1 => s = "text"; goto(join)
+  when c == 1 => s = "text"; goto(join)
 }
 
 rule b2 {
-  when at(split) && c != 1 => s = 42; goto(join)
+  when c != 1 => s = 42; goto(join)
 }
 
 rule j {

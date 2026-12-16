@@ -5,6 +5,6 @@
 type P = { x: int }
 
 rule start {
-  when at(start)
-  => alloc(p, P); s = "nope"; p.x = s; goto(end)
+  when
+  => alloc(p, P); s = "nope"; p.x = s   // implicit goto(end)
 }

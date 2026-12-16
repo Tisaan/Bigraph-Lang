@@ -1,13 +1,14 @@
 // Sum a linked list, then drop it — implicit start/end, inferred inv.
 // The first rule is the entry (implicit `start` jumps to it); no `inv:` needed:
 // h is own + never borrowed → inferred grade 1, which licenses drop(h).
+// Sugar shown: `at(name)` omitted when it equals the rule name.
 
 rule init {
   when at(init) => acc = 0; alloc(h, next, val); goto(loop)
 }
 
 rule loop {
-  when at(loop) && h.next != null
+  when h.next != null
   => acc += h.next.val; goto(loop)
 }
 
@@ -16,5 +17,5 @@ rule exit {
 }
 
 rule free {
-  when at(free) => drop(h); goto(end)
+  when => drop(h)   // implicit goto(end)
 }

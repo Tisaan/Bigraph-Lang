@@ -7,11 +7,11 @@ rule init {
 }
 
 rule b1 {
-  when at(split) && c == 1 => borrow(r, h); goto(join)
+  when c == 1 => borrow(r, h); goto(join)
 }
 
 rule b2 {
-  when at(split) && c != 1 => goto(join)
+  when c != 1 => goto(join)
 }
 
 rule j {

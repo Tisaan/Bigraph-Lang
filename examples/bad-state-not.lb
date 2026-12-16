@@ -8,9 +8,9 @@ rule start {
 }
 
 rule err {
-  when at(err) => goto(fin)
+  when => goto(fin)
 }
 
 rule fin {
-  when at(fin) => acc = 1; goto(end)
+  when => acc = 1; goto(end)
 }

@@ -1,19 +1,21 @@
 // Real data flow: write values into object fields, read them back, compute.
 // acc ends at 3+2+1 = 6 (h.val is rewritten each iteration); loop guard n>0.
+// Sugar shown: at(x) omitted when it equals the rule name; no trailing
+// goto(end) needed — a rule without one halts at `end` implicitly.
 
 rule init {
-  when at(init)
-  => acc = 0; n = 3; alloc(h, next, val);
-     h.val = 3; tmp = 2; h.next = tmp;
-     goto(loop)
+  when => acc = 0; n = 3; alloc(h, next, val);
+            h.val = 3; tmp = 2; h.next = tmp;
+            goto(loop)
 }
 
 rule loop {
-  when at(loop) && n > 0
+  when n > 0
   => acc += h.val; n += -1; h.val = n; goto(loop)
 }
 
+// dispatch arms share the at(loop) state under different rule names
 rule exit {
   when at(loop) && n <= 0
-  => r = h.val; drop(h); goto(end)   // r reads the field; drop licensed (grade 1)
+  => r = h.val; drop(h)   // r reads the field; drop licensed (grade 1); implicit goto(end)
 }

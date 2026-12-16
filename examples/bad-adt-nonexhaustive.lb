@@ -15,8 +15,8 @@ fn pick2(c: own) -> int {
 }
 
 rule start {
-  when at(start)
+  when
   => alloc(c, Circle); c.r = 1;
-     n = call(pick2, c);
-     goto(end)
+     n = call(pick2, c)
+     // implicit goto(end)
 }

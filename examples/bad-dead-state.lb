@@ -7,5 +7,5 @@ rule init {
 }
 
 rule orphan {
-  when at(orphan) => n = 1; goto(end)
+  when => n = 1; goto(end)
 }

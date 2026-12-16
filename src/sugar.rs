@@ -355,14 +355,26 @@ pub fn desugar(program: &Program) -> Program {
         .any(|r| matches!(&r.guard, Guard::At(l) if l == "end"));
     for r in &program.rules {
         let mut sites = Vec::new();
-        out.extend(desugar_rule_ops_sites(
+        let mut rules = desugar_rule_ops_sites(
             &r.name,
             &r.effect,
             &r.inv,
             Some(r.guard.clone()),
             &mut ctr,
             &mut sites,
-        ));
+        );
+        // Sugar: a rule whose effect does not end in a control-flow op
+        // implicitly halts at `end` (`goto(end)`), §2.
+        if let Some(last) = rules.last_mut() {
+            let ends_in_cf = matches!(
+                last.effect.last(),
+                Some(Op::Goto(_) | Op::GotoVar(_) | Op::Ret(_))
+            );
+            if !ends_in_cf {
+                last.effect.push(Op::Goto("end".into()));
+            }
+        }
+        out.extend(rules);
         match_sites.extend(
             sites
                 .into_iter()

@@ -13,8 +13,8 @@ fn get(c: own) -> int {
 }
 
 rule start {
-  when at(start)
+  when
   => alloc(c, Circle); c.r = 1;
-     n = call(get, c);
-     goto(end)
+     n = call(get, c)
+     // implicit goto(end)
 }

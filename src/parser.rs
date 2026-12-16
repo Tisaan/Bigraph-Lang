@@ -829,7 +829,18 @@ impl Parser {
         };
         self.eat_punct('{')?;
         self.eat_kw("when")?;
-        let guard = self.parse_guard()?;
+        // `at(name)` may be omitted when it equals the rule name (§2 sugar):
+        // `rule work { when n == 1 => … }` ≡ `when at(work) && n == 1`.
+        let guard = if matches!(self.peek(), Tok::Kw("at")) {
+            self.parse_guard()?
+        } else {
+            let extra = self.parse_cond()?;
+            match extra {
+                // bare `when =>`: just at(name)
+                Guard::At(s) if s.is_empty() => Guard::At(name.clone()),
+                other => Guard::And(Box::new(Guard::At(name.clone())), Box::new(other)),
+            }
+        };
         self.eat_punct('>')?; // =>
         let effect = self.parse_ops()?;
         self.eat_punct('}')?;
@@ -1061,7 +1072,13 @@ impl Parser {
     }
 
     /// A guard condition without the leading at(...): atoms joined by &&.
+    /// Used by `if`/`while` conditions. A bare condition (next token is `=>`)
+    /// is signaled with `Guard::At("")` — only meaningful for the rule
+    /// sugar, which replaces it with the rule name.
     fn parse_cond(&mut self) -> PResult<Guard> {
+        if matches!(self.peek(), Tok::Punct('>')) {
+            return Ok(Guard::At(String::new()));
+        }
         let mut g = self.parse_cond_atom()?;
         while matches!(self.peek(), Tok::Punct('&')) {
             self.next();
@@ -1077,7 +1094,13 @@ impl Parser {
             self.next();
             return Ok(Guard::Not(Box::new(self.parse_cond_atom()?)));
         }
-        self.eat_punct('(')?;
+        // parens are optional in bare rule conditions (`when n == 1 =>`);
+        // required in if/while. Track whether we consumed one so we know
+        // whether to require the closing ')'.
+        let had_paren = matches!(self.peek(), Tok::Punct('('));
+        if had_paren {
+            self.next();
+        }
         let path = self.parse_path()?;
         let head = path[0].clone();
         let loc = self.loc();
@@ -1166,7 +1189,9 @@ impl Parser {
                 }
             }
         };
-        self.eat_punct(')')?;
+        if had_paren {
+            self.eat_punct(')')?;
+        }
         Ok(atom)
     }
 
@@ -1683,5 +1708,45 @@ mod tests {
     fn error_locations_are_line_and_column_accurate() {
         let err = parse("rule start {\n  when at(start) && x = 1 => goto(end)\n}").unwrap_err();
         assert!(err.starts_with("line 2, col 23:"), "{err}");
+    }
+
+    #[test]
+    fn rule_sugar_omits_at_when_it_matches_the_rule_name() {
+        // bare `when =>` = at(name)
+        let p = parse("rule start { when => acc = 1 }").unwrap();
+        assert_eq!(p.rules[0].guard, Guard::At("start".into()));
+        // `when n == 1 =>` = at(name) && n == 1 (parens optional)
+        let p = parse("rule work { when n == 1 => acc = 2 }").unwrap();
+        assert_eq!(
+            p.rules[0].guard,
+            Guard::And(
+                Box::new(Guard::At("work".into())),
+                Box::new(Guard::Eq("n".into(), Value::Int(1)))
+            )
+        );
+        // explicit at() still works and wins when different
+        let p = parse("rule a { when at(b) => goto(end) }").unwrap();
+        assert_eq!(p.rules[0].guard, Guard::At("b".into()));
+        // field-path atom without parens
+        let p = parse("rule w { when h.next == null => acc = 1 }").unwrap();
+        assert_eq!(
+            p.rules[0].guard,
+            Guard::And(
+                Box::new(Guard::At("w".into())),
+                Box::new(Guard::IsNull("h.next".into()))
+            )
+        );
+    }
+
+    #[test]
+    fn implicit_trailing_goto_end_is_added_by_desugar() {
+        let p = crate::sugar::desugar(&parse("rule start { when at(start) => acc = 1 }").unwrap());
+        assert!(matches!(p.rules[0].effect.last(), Some(Op::Goto(l)) if l == "end"));
+        // explicit goto is not doubled
+        let p = crate::sugar::desugar(
+            &parse("rule start { when at(start) => acc = 1; goto(done) }").unwrap(),
+        );
+        assert_eq!(p.rules[0].effect.len(), 2);
+        assert!(matches!(p.rules[0].effect.last(), Some(Op::Goto(l)) if l == "done"));
     }
 }

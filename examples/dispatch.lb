@@ -1,12 +1,11 @@
 // Typed values + guarded dispatch: mode symbol, string, bool, ints, float.
 
 rule start {
-  when at(start)
-  => mode = 'fast; x = 3; y = 2.5; s = "hi"; b = true; goto(work)
+  when => mode = 'fast; x = 3; y = 2.5; s = "hi"; b = true; goto(work)
 }
 
 rule work [ inv: mode:const, x:const, y:const, s:const, b:const ] {
-  when at(work) && mode == 'fast && b == true && x > 0
+  when mode == 'fast && b == true && x > 0
   => acc = 0; acc += 1; goto(fin)
 }
 
@@ -16,8 +15,6 @@ rule slow {
 }
 
 rule fin {
-  when at(fin) && y >= 2.5 && s == "hi"
-  => goto(done)
+  when y >= 2.5 && s == "hi"
+  => goto(done)   // done is a halt label: no forwarding rule needed
 }
-
-rule done { when at(done) => goto(end) }

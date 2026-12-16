@@ -21,11 +21,11 @@ rule init {
 }
 
 rule sum {
-  when at(sum) && h.next != null
+  when h.next != null
   => acc += h.val; h = move h.next; goto(sum)
 }
 
 rule tail {
   when at(sum) && h.next == null
-  => acc += h.val; drop(h); goto(end)
+  => acc += h.val; drop(h)   // implicit goto(end)
 }

@@ -3,7 +3,7 @@
 type Box = { v: int }
 
 rule init {
-  when at(init)
+  when
   => alloc(a, [int; 4]);
      a[0] = 10; a[1] = 7; a[2] = 3;
      v = a[2];                 // literal index
@@ -12,6 +12,6 @@ rule init {
      alloc(p, [@Box; 2]);
      alloc(b, Box); b.v = 42;
      p[0] = b;                 // pointer element: a real link edge
-     acc = 0; acc += 1;
-     goto(end)
+     acc = 0; acc += 1
+     // implicit goto(end)
 }

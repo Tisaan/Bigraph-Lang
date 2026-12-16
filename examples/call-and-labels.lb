@@ -1,18 +1,19 @@
-// Functions with arguments/return + first-class labels (x = @lbl; goto *x).
-//
-// start calls helper with 41, helper returns 42 into acc in its own frame;
-// start then jumps indirectly through the label it saved.
+// Functions + first-class labels: cont = @after; goto *cont jumps to the
+// label held in the var. `after` is a plain rule name here (the state-rel
+// keywords are contextual, not reserved).
 
 fn helper(n: int) -> int {
   n += 1;
   ret n
 }
 
+fn other(n: int) -> int {
+  ret n
+}
+
 rule start {
-  when at(start)
+  when
   => cont = @after; acc = call(helper, 41); goto *cont
 }
 
-rule after { when at(after) => goto(done) }
-
-rule done { when at(done) => goto(end) }
+rule after { when => goto(done) }   // done halts directly

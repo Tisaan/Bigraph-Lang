@@ -74,7 +74,17 @@ Breaking change: functions are independent of rules.
   (sorted by name), not just `acc`: value vars as `name = Int(5)` etc.,
   handle vars as `name = own(obj N)` / `ref(obj N)` / `null`
   (`Runner::final_vars`, `src/runner.rs`).
-- Verified: 63 unit tests, 6-case suite, 32 examples.
+- Ergonomic sugar (fully backward compatible — explicit forms unchanged):
+  - In a rule, `at(name)` may be omitted when it equals the rule name:
+    `rule work { when n == 1 => … }` ≡ `when at(work) && n == 1`; bare
+    `when =>` means `when at(name) =>`. Guard parens are optional in this
+    position (`when n == 1`, `when h.next == null`); still required in
+    `if`/`while` conditions.
+  - A rule whose effect does not end in `goto`/`ret` gets an implicit
+    `goto(end)` (desugar, `src/sugar.rs`) — no trailing `goto(end)` needed.
+  - `done` documented as a halt label like `end` (no forwarding rule needed);
+    the 32 examples were migrated to the short forms.
+- Verified: 65 unit tests, 6-case suite, 32 examples.
 
 ## 0.2.0 — 2026-12-15
 

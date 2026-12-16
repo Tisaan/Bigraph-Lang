@@ -43,6 +43,14 @@ rule name [ inv: x:own, h:1, ... ] {   // inv: optional (inferred if omitted)
 }
 ```
 
+**Sugar in rules:** `at(name)` may be omitted when it equals the rule name
+(`rule work { when n == 1 => … }` ≡ `when at(work) && n == 1`, and a bare
+`when =>` means `when at(name) =>`); guard parens are optional in that position.
+If a rule's effects do not end in `goto`/`ret`, an implicit `goto(end)` is
+appended, so the last rule of a program needs no trailing goto. `end` and
+`done` are both halt labels — `goto(done)` halts directly, no forwarding rule
+needed.
+
 **Implicit start/end:** if no rule named `start` exists, one is generated that jumps
 to the first rule; if no rule guards `at(end)`, an empty halt rule is added. So a
 program can be just a list of rules.
@@ -53,7 +61,7 @@ can be called from any state:
 ```
 fn add(n: int) -> int { n += 1; ret n }
 
-rule start { when at(start) => acc = call(add, 41); cb = fn add; r = call *cb (acc); goto(end) }
+rule start { when => acc = call(add, 41); cb = fn add; r = call *cb (acc) }
 ```
 
 Parameter and return types are `int | float | string | bool | sym | label | fn |

@@ -1,6 +1,6 @@
 // NEGATIVE (compile-time): `state fin { after: mid }` claims every path to
-// fin passes through mid — but start has a direct edge to fin, so mid does
-// not dominate fin and the relation is violated.
+// fin passes through mid — but start has a direct edge to fin via work's
+// c == 0 arm, so mid does not dominate fin and the relation is violated.
 
 state fin { after: mid }
 
@@ -9,11 +9,11 @@ rule start {
 }
 
 rule work {
-  when at(work) && c == 0 => goto(fin)   // bypass: fin reachable without mid
+  when c == 0 => goto(fin)   // bypass: fin reachable without mid
 }
 
 rule other {
-  when at(work) => goto(mid)
+  when => goto(mid)
 }
 
 rule mid {
@@ -21,7 +21,7 @@ rule mid {
 }
 
 rule fin {
-  when at(fin) => acc = 1; goto(end)
+  when => acc = 1; goto(end)
 }
 
 priority work: work > other

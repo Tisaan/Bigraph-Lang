@@ -21,7 +21,7 @@ fn area(s: own) -> int {
 type holder = { s: @Shape }
 
 rule start {
-  when at(start)
+  when
   => alloc(c, Circle); c.r = 2;
      alloc(q, Square); q.side = 3;
      alloc(p, Point);
@@ -31,5 +31,5 @@ rule start {
      // @Shape field accepts any variant; a non-Shape object is rejected
      alloc(box, holder); box.s = p;
      acc = 21;                  // marker: acc ends at 21
-     goto(end)
+     // implicit goto(end)
 }

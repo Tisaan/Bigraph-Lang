@@ -6,9 +6,9 @@ type S = { w: int }
 type Holder = { next: @B }
 
 rule init {
-  when at(init)
+  when
   => alloc(h, Holder);
      alloc(s, S);
-     h.next = s;           // rejected: field 'next' expects @B (or subtype), s : S
-     goto(end)
+     h.next = s           // rejected: field 'next' expects @B (or subtype), s : S
+     // implicit goto(end)
 }

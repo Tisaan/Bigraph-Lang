@@ -8,5 +8,5 @@ rule start {
 }
 
 rule b {
-  when at(work) => acc = 2; goto(end)
+  when n == 1 => acc = 1; goto(end)
 }

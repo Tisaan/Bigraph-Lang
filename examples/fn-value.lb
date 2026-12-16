@@ -20,4 +20,4 @@ rule start {
      cb = fn other; acc = call *cb (acc); goto(fin)
 }
 
-rule fin { when at(fin) => goto(end) }
+rule fin { when => }   // halts at end implicitly

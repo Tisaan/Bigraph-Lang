@@ -5,6 +5,6 @@ type List = { next: @List, val: int }
 type Other = { y: int }
 
 rule start {
-  when at(start)
-  => alloc(h, List); alloc(o, Other); h.next = o; goto(end)  // @Other ≠ @List
+  when
+  => alloc(h, List); alloc(o, Other); h.next = o   // @Other ≠ @List; implicit goto(end)
 }

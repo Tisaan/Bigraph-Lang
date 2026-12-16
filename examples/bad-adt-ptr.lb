@@ -5,9 +5,9 @@ type Other = { x: int }
 type holder = { s: @Shape }
 
 rule start {
-  when at(start)
+  when
   => alloc(o, Other); o.x = 1;
      alloc(box, holder);
-     box.s = o;
-     goto(end)
+     box.s = o
+     // implicit goto(end)
 }

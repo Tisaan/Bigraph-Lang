@@ -55,6 +55,16 @@ rule small {
 
 `n = 7`, so `small` fires: `acc = Int(2)`.
 
+Sugar: when the `at(...)` label equals the rule name it can be omitted, and a
+trailing `goto(end)` can be dropped (a rule without one halts at `end`
+implicitly). So a single-rule program shrinks to:
+
+```text
+rule init {
+  when => n = 7
+}
+```
+
 Guard forms: `x == null` / `x != null`, numeric comparisons
 (`x < n`, `x <= n`, `x > n`, `x >= n`), and equality with any literal
 (`x == 42`, `s == "hi"`, `b == true`, `mode == 'fast`). A bare `=` is

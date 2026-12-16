@@ -7,9 +7,9 @@ rule start {
 }
 
 rule a {
-  when at(work) && n == 1 => acc = 1; goto(end)
+  when n == 1 => acc = 1; goto(end)
 }
 
 rule b {
-  when at(work) => acc = 2; goto(end)
+  when => acc = 2; goto(end)
 }
