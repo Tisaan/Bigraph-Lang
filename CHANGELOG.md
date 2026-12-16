@@ -49,7 +49,18 @@ Breaking change: functions are independent of rules.
   - The link partition is still the semantic model and `drop` still fires only
     when the link is exactly `{own(x), selfOf(s)}` — the runtime safety
     backstop is untouched (no machine-checked proof yet).
-- Verified: 20 unit tests, 6-case suite, 29 examples.
+- Deeper test suite (57 unit tests): IR-lowering checks in `src/bytecode.rs`
+  (block/arena partition, interned operands, postfix guard pool, fn labels,
+  `op_to_ast` round-trip, numeric array-slot interning), heap unit tests in
+  `src/heap.rs` (exact-link counters, borrow/pointer-field blocking of drop,
+  move-along-edge, frame transfer/ret, array slots, cross-heap structural
+  port equality, lattice join), and end-to-end runner tests in `src/runner.rs`
+  (loops + drop, typed-list move walk, fn/label/indirect call, priority,
+  arrays, ADT match, sugar, floats — plus runtime rejections: drop-with-borrow,
+  double-drop, UAF read/write, drop-through-field, move-into-occupied,
+  stuck goto, wrong-sort write, OOB, step limit, no-guard halt, and the
+  byte-exact error message shape).
+- Verified: 57 unit tests, 6-case suite, 29 examples.
 
 ## 0.2.0 — 2026-12-15
 

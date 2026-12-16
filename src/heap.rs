@@ -783,3 +783,158 @@ impl Heap {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn heap_with_obj(var: Name, fields: &[&str]) -> (Heap, Name) {
+        let mut h = Heap::new();
+        let fs: Vec<String> = fields.iter().map(|s| s.to_string()).collect();
+        let obj = h.alloc(var, fs);
+        (h, obj)
+    }
+
+    #[test]
+    fn alloc_creates_exact_own_self_link_per_field() {
+        let (h, obj) = heap_with_obj(1, &["next", "val"]);
+        let li = h.link_of(&Port::Own(1)).unwrap();
+        assert!(h.links[li].is_exact_own_self());
+        assert_eq!(h.links[li].self_of, Some(obj));
+        // each field port sits on its own singleton link
+        for f in ["next", "val"] {
+            let fli = h.link_of(&Port::Field(obj, intern_field(f))).unwrap();
+            assert_eq!(h.links[fli].len(), 1);
+            assert!(h.links[fli].n_field == 1);
+        }
+    }
+
+    #[test]
+    fn drop_succeeds_only_on_exact_link() {
+        let (mut h, _obj) = heap_with_obj(1, &["next"]);
+        assert!(h.drop(1).is_ok());
+        // after drop the own port is null
+        assert!(h.link_of(&Port::Own(1)).is_none());
+        // double drop fails with the §2 message
+        let e = h.drop(1).unwrap_err();
+        assert!(e.contains("double-free"), "{e}");
+    }
+
+    #[test]
+    fn borrow_blocks_drop_via_counter() {
+        let (mut h, _obj) = heap_with_obj(1, &["next"]);
+        h.borrow(2, 1).unwrap();
+        let li = h.link_of(&Port::Own(1)).unwrap();
+        assert_eq!(h.links[li].n_ref, 1);
+        assert!(!h.links[li].is_exact_own_self());
+        let e = h.drop(1).unwrap_err();
+        assert!(e.contains("2 referencing port(s)"), "{e}"); // own + ref
+        assert!(e.contains("3 member(s)"), "{e}"); // own + ref + selfOf
+    }
+
+    #[test]
+    fn pointer_field_joins_and_blocks_drop() {
+        let (mut h, h_obj) = heap_with_obj(1, &["next"]);
+        let _t = h.alloc(2, vec!["val".into()]);
+        h.set_ptr_field(h_obj, "next", 2);
+        // t's link now has a field port from h.next
+        let tli = h.link_of(&Port::Own(2)).unwrap();
+        assert_eq!(h.links[tli].n_field, 1);
+        let e = h.drop(2).unwrap_err();
+        assert!(e.contains("member(s)"), "{e}");
+        // clearing the field frees the link again
+        h.clear_ptr_field(h_obj, "next");
+        assert!(h.drop(2).is_ok());
+    }
+
+    #[test]
+    fn move_field_transfers_ownership_along_the_edge() {
+        let (mut h, h_obj) = heap_with_obj(1, &["next"]);
+        let t = h.alloc(2, vec!["val".into()]);
+        h.set_ptr_field(h_obj, "next", 2);
+        h.write_field(t, intern_field("val"), Value::Int(9));
+        // h = move h.next  (dst == src is the idiomatic list walk)
+        h.move_field(1, "next", 1).unwrap();
+        // now own(1) sits on t's old link; h resolves to t
+        assert_eq!(h.obj_of_var(1), Some(t));
+        assert_eq!(h.resolve_field(1, "val"), Some(&Value::Int(9)));
+        // the old object is gone from h's perspective: field port detached
+        assert!(
+            h.link_of(&Port::Field(h_obj, intern_field("next")))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn transfer_own_across_frames_moves_the_port() {
+        let (mut h, _obj) = heap_with_obj(1, &["next"]);
+        h.call(sym::intern("start"), 1, None, "f".into());
+        assert_eq!(h.frames.len(), 2);
+        h.transfer_own(1, 3).unwrap();
+        assert!(h.link_of(&Port::Own(1)).is_none());
+        assert!(h.link_of(&Port::Own(3)).is_some());
+        // ret pops and returns the (label_id, opidx) pair
+        let ret = h.ret();
+        assert_eq!(ret, Some((sym::intern("start"), 1)));
+        assert_eq!(h.frames.len(), 1);
+    }
+
+    #[test]
+    fn array_slots_intern_numerically_and_share_links() {
+        let mut h = Heap::new();
+        let arr = h.alloc_array(1, FieldSort::Int, 3);
+        h.array_set(1, 0, Value::Int(42)).unwrap();
+        assert_eq!(h.array_get(1, 0).unwrap(), Some(&Value::Int(42)));
+        // index slot id is the numeric intern, not a fresh string id
+        let key = sym::intern_num(0);
+        assert!(h.link_of(&Port::Field(arr, key)).is_some());
+        // out of bounds
+        assert!(h.array_get(1, 3).unwrap_err().contains("out of bounds"));
+        assert!(
+            h.array_set(1, -1, Value::Int(0))
+                .unwrap_err()
+                .contains("out of bounds")
+        );
+        assert_eq!(h.array_len(1), Some(3));
+    }
+
+    #[test]
+    fn join_heaps_merges_links_and_keeps_agreeing_values_only() {
+        let (mut a, a_obj) = heap_with_obj(1, &["next", "val"]);
+        a.write_field(a_obj, intern_field("val"), Value::Int(1));
+        a.set_value(5, Value::Int(10));
+        let (mut b, b_obj) = heap_with_obj(1, &["next", "val"]);
+        b.write_field(b_obj, intern_field("val"), Value::Int(2)); // disagrees
+        b.set_value(5, Value::Int(10)); // agrees
+        b.set_value(6, Value::Int(99)); // only in b
+        let j = Heap::join_heaps(&a, &b);
+        // val disagrees → ⊤ (absent); acc agrees → kept; only-in-b → absent
+        let j_obj = if a_obj == b_obj { a_obj } else { b_obj };
+        assert!(j.read_field(j_obj, intern_field("val")).is_none());
+        assert_eq!(j.get_value(5), Some(&Value::Int(10)));
+        assert_eq!(j.get_value(6), None);
+        // links: both heaps linked own(1) with their own selfOf — the union
+        // merges them into one link with counters {2 own, 2 selfOf}
+        // (same ports, so no semantic merge; the counters just add up)
+        let li = j.link_of(&Port::Own(1)).unwrap();
+        assert_eq!(j.links[li].n_own, 2);
+        assert_eq!(j.links[li].n_self, 2);
+        assert_eq!(j.links[li].n_ref, 0);
+        assert_eq!(j.links[li].n_field, 0);
+    }
+
+    #[test]
+    fn interned_field_ids_make_ports_structural_across_heaps() {
+        // the whole point of the global interner: Port::Field built in two
+        // different Heap values must be equal
+        let (a, a_obj) = heap_with_obj(1, &["val"]);
+        let (b, b_obj) = heap_with_obj(1, &["val"]);
+        let pa = Port::Field(a_obj, intern_field("val"));
+        let pb = Port::Field(b_obj, intern_field("val"));
+        assert_eq!(pa, pb, "same field id from different heaps");
+        assert_eq!(
+            a.port_link.get(&pa),
+            b.port_link.get(&pb).map(|_| a.port_link[&pa]).as_ref()
+        );
+    }
+}

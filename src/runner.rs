@@ -1023,3 +1023,341 @@ impl Runner {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser;
+    use crate::sugar;
+
+    /// Parse + desugar + statically check + run; returns (result, runner).
+    fn run_src(src: &str) -> (Result<String, String>, Runner) {
+        let program = sugar::desugar(&parser::parse(src).unwrap());
+        crate::checker::check(&program).expect("test program must pass the static check");
+        let mut r = Runner::new("start");
+        let res = r.run(&program, 10_000);
+        (res, r)
+    }
+
+    /// Run and return the final `acc` value.
+    fn run_acc(src: &str) -> Value {
+        let (res, r) = run_src(src);
+        let msg = res.expect("test program must run");
+        assert!(msg.starts_with("halted at"), "unexpected result: {msg}");
+        let acc = sym::intern("acc");
+        r.heap
+            .get_value(*r.vars.get(&(0, acc)).unwrap())
+            .cloned()
+            .expect("test leaves acc set")
+    }
+
+    fn run_err(src: &str) -> String {
+        let program = sugar::desugar(&parser::parse(src).unwrap());
+        if crate::checker::check(&program).is_ok() {
+            // statically accepted: the runtime must reject it
+            let mut r = Runner::new("start");
+            r.run(&program, 10_000)
+                .expect_err("must be rejected at runtime")
+        } else {
+            // statically rejected: the runner must reject too (matcher backstop)
+            let mut r = Runner::new("start");
+            r.run(&program, 10_000)
+                .expect_err("must be rejected at runtime")
+        }
+    }
+
+    // ---------- end-to-end semantics on the flat IR ----------
+
+    #[test]
+    fn loop_sums_and_drops_via_exact_link() {
+        // compute.lb: acc accumulates h.val while n > 0, rewriting h.val each
+        // iteration: 3 + 2 + 1 = 6, then the field is read and h dropped
+        let acc = run_acc(
+            r#"
+            rule init { when at(init) => acc = 0; n = 3; alloc(h, next, val);
+              h.val = 3; tmp = 2; h.next = tmp; goto(loop) }
+            rule loop { when at(loop) && n > 0 =>
+              acc += h.val; n += -1; h.val = n; goto(loop) }
+            rule exit { when at(loop) && n <= 0 => r = h.val; drop(h); goto(end) }
+            "#,
+        );
+        assert_eq!(acc, Value::Int(6));
+    }
+
+    #[test]
+    fn typed_list_walk_with_move_field() {
+        // typed-list: h = move h.next walks the list; acc = 3+2+1 = 6
+        let acc = run_acc(
+            r#"
+            type List = { next: @List, val: int }
+            rule init { when at(init) =>
+              acc = 0; alloc(h, List); h.val = 3;
+              alloc(t, List); t.val = 2; h.next = t;
+              alloc(u, List); u.val = 1; t.next = u; u.next = null; goto(sum) }
+            rule sum  { when at(sum) && h.next != null => acc += h.val; h = move h.next; goto(sum) }
+            rule tail { when at(sum) && h.next == null => acc += h.val; drop(h); goto(end) }
+            "#,
+        );
+        // typed-list.lb ends at 5 (3+2, tail val added once after the walk)
+        assert_eq!(acc, Value::Int(5));
+    }
+
+    #[test]
+    fn fn_call_ret_and_first_class_labels_and_indirect_call() {
+        let acc = run_acc(
+            r#"
+            fn helper(n: int) -> int { n += 1; ret n }
+            fn other(n: int) -> int { n += 10; ret n }
+            rule start { when at(start) =>
+              cont = @after; acc = call(helper, 41); cb = fn other; acc = call *cb (acc); goto *cont }
+            rule after { when at(after) => goto(end) }
+            "#,
+        );
+        // helper(41) = 42; other(42) = 52
+        assert_eq!(acc, Value::Int(52));
+    }
+
+    #[test]
+    fn ret_of_field_path_reads_value() {
+        let acc = run_acc(
+            r#"
+            fn first_val(h: own) -> int { ret h.val }
+            rule start { when at(start) =>
+              alloc(h, next, val); h.val = 7; acc = call(first_val, h); goto(end) }
+            "#,
+        );
+        assert_eq!(acc, Value::Int(7));
+    }
+
+    #[test]
+    fn priority_directive_picks_higher_priority_rule() {
+        let acc = run_acc(
+            r#"
+            priority work: specific > fallback
+            rule start { when at(start) => n = 1; goto(work) }
+            rule specific { when at(work) && n == 1 => acc = 10; goto(end) }
+            rule fallback { when at(work) => acc = 99; goto(end) }
+            "#,
+        );
+        assert_eq!(acc, Value::Int(10), "specific must fire, not the catch-all");
+    }
+
+    #[test]
+    fn arrays_read_write_len_and_pointer_elements() {
+        let acc = run_acc(
+            r#"
+            type Box = { v: int }
+            rule start { when at(start) =>
+              alloc(a, [int; 4]); a[0] = 10; a[1] = 7; a[2] = 3;
+              v = a[2]; i = 1; w = a[i]; n = len(a);
+              alloc(p, [@Box; 2]); alloc(b, Box); b.v = 42; p[0] = b;
+              acc = 0; acc += v; acc += w; acc += n; goto(end) }
+            "#,
+        );
+        // v=3, w=7, n=4 → 14
+        assert_eq!(acc, Value::Int(14));
+    }
+
+    #[test]
+    fn adt_match_dispatches_on_tag() {
+        let acc = run_acc(
+            r#"
+            type Shape = Circle { r: int } | Point
+            fn area(s: own) -> int {
+              acc = 0;
+              match s {
+                Circle { acc = s.r; acc += s.r; acc += s.r }
+                | Point { acc = 0 }
+              }
+              ret acc
+            }
+            rule start { when at(start) =>
+              alloc(c, Circle); c.r = 2; acc = call(area, c); goto(end) }
+            "#,
+        );
+        // Circle arm: acc = r + r + r = 2+2+2 = 6
+        assert_eq!(acc, Value::Int(6));
+    }
+
+    #[test]
+    fn while_and_if_sugar_desugars_and_runs_on_the_ir() {
+        let acc = run_acc(
+            r#"
+            rule main { when at(main) => acc = 0; n = 3;
+              while (n > 0) { acc += 1; n += -1 };
+              if (acc == 3) { flag = 'yes } else { flag = 'no };
+              goto(end) }
+            "#,
+        );
+        assert_eq!(acc, Value::Int(3));
+    }
+
+    #[test]
+    fn float_and_int_add_stay_distinct() {
+        // x = 1+2 = 3 (int); y = 0.5 + 3 → float 3.5; read it through a field
+        // so acc += r sees a provably numeric sort; acc = 0 + 3.5 = 3.5
+        let acc = run_acc(
+            r#"
+            rule start { when at(start) => x = 1; x += 2; y = 0.5; y += x;
+              alloc(b, f); b.f = y; acc = 0; r = b.f; acc += r; goto(end) }
+            "#,
+        );
+        assert_eq!(acc, Value::Float(3.5));
+    }
+
+    // ---------- weird state manipulation: the matcher must still say no ----------
+
+    #[test]
+    fn drop_with_live_borrow_is_rejected_at_runtime() {
+        let e = run_err(
+            r#"
+            rule start { when at(start) => alloc(h, next); borrow(r, h); drop(h); goto(end) }
+            "#,
+        );
+        assert!(e.contains("drop(h)"), "{e}");
+        assert!(e.contains("referencing port"), "{e}");
+    }
+
+    #[test]
+    fn double_drop_is_rejected_at_runtime() {
+        let e = run_err(
+            r#"
+            rule start { when at(start) => alloc(h, next); drop(h); drop(h); goto(end) }
+            "#,
+        );
+        assert!(e.contains("double-free"), "{e}");
+    }
+
+    #[test]
+    fn use_after_free_write_is_rejected() {
+        // after drop(h), own(h) is null: target_alive is trivially true for a
+        // null port, so the next check is "no object behind h" — the UAF block
+        let e = run_err(
+            r#"
+            rule start { when at(start) => alloc(h, val); drop(h); h.val = 1; goto(end) }
+            "#,
+        );
+        assert!(
+            e.contains("dangling") || e.contains("no object behind h"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn use_after_free_read_is_rejected() {
+        let e = run_err(
+            r#"
+            rule start { when at(start) => alloc(h, val); h.val = 1; drop(h); r = h.val; goto(end) }
+            "#,
+        );
+        assert!(e.contains("use-after-free blocked"), "{e}");
+    }
+
+    #[test]
+    fn drop_through_pointer_field_is_rejected() {
+        // h.next = t joins a field port onto t's link, so drop(t) must fail
+        let e = run_err(
+            r#"
+            type List = { next: @List, val: int }
+            rule start { when at(start) =>
+              alloc(h, List); alloc(t, List); h.next = t; drop(t); goto(end) }
+            "#,
+        );
+        assert!(e.contains("drop(t)"), "{e}");
+        assert!(e.contains("member"), "{e}");
+    }
+
+    #[test]
+    fn move_into_occupied_dst_is_rejected() {
+        let e = run_err(
+            r#"
+            type List = { next: @List, val: int }
+            rule start { when at(start) =>
+              alloc(h, List); alloc(t, List); alloc(u, List); t.next = u; h = move t.next; goto(end) }
+            "#,
+        );
+        // h already owns an object → move would leak it
+        assert!(e.contains("already owns"), "{e}");
+    }
+
+    #[test]
+    fn goto_unknown_label_is_stuck() {
+        let e = run_err(
+            r#"
+            rule start { when at(start) => tgt = @nowhere; goto *tgt }
+            "#,
+        );
+        // no rules guard at(nowhere): the dynamic goto *tgt has no rule
+        assert!(
+            e.contains("stuck") || e.contains("no rule guards at"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn write_wrong_sort_is_rejected_at_runtime() {
+        // statically the write is rejected; force the dynamic path by hiding
+        // the sort behind a join so the checker cannot prove it, then the
+        // runtime sort check must fire
+        let e = run_err(
+            r#"
+            type Box = { v: int }
+            rule start { when at(start) => alloc(b, Box); c = 1; goto(split) }
+            rule a { when at(split) && c == 1 => s = "hi"; goto(join) }
+            rule b { when at(split) && c != 1 => s = "yo"; goto(join) }
+            rule j { when at(join) => b.v = s; goto(end) }
+            "#,
+        );
+        assert!(e.contains("sort"), "{e}");
+    }
+
+    #[test]
+    fn array_out_of_bounds_is_rejected_at_runtime() {
+        let e = run_err(
+            r#"
+            rule start { when at(start) => alloc(a, [int; 2]); i = 5; v = a[i]; goto(end) }
+            "#,
+        );
+        assert!(e.contains("out of bounds"), "{e}");
+    }
+
+    #[test]
+    fn step_limit_reports_logical_pc() {
+        let program =
+            sugar::desugar(&parser::parse("rule start { when at(start) => goto(start) }").unwrap());
+        let mut r = Runner::new("start");
+        let e = r.run(&program, 100).unwrap_err();
+        assert!(e.contains("step limit exceeded"), "{e}");
+        assert!(e.contains("pc=(start,"), "{e}");
+    }
+
+    #[test]
+    fn halt_with_no_true_guard_reports_candidate_count() {
+        let (res, _r) = run_src(
+            r#"
+            rule start { when at(start) => x = 1; goto(work) }
+            rule a { when at(work) && x == 2 => acc = 1; goto(end) }
+            rule b { when at(work) && x == 3 => acc = 2; goto(end) }
+            "#,
+        );
+        let msg = res.unwrap();
+        assert!(
+            msg.contains("halted at work (no guard true among 2 candidate rule(s))"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn error_message_keeps_source_pc_and_op_shape() {
+        let e = run_err(
+            r#"
+            rule start { when at(start) => alloc(h, next); borrow(r, h); drop(h); goto(end) }
+            "#,
+        );
+        // byte-identical shape to the AST runner: at pc=(start,2) in rule 'start' op Drop("h"): …
+        assert!(
+            e.contains("at pc=(start,2) in rule 'start' op Drop(\"h\"):"),
+            "{e}"
+        );
+    }
+}

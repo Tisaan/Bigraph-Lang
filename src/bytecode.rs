@@ -439,3 +439,218 @@ pub fn guard_at_label(g: &Guard) -> Option<&str> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser;
+    use crate::sugar;
+
+    fn lower_src(src: &str) -> (Program, Bytecode) {
+        let program = sugar::desugar(&parser::parse(src).unwrap());
+        let bc = lower(&program);
+        (program, bc)
+    }
+
+    #[test]
+    fn lowers_every_rule_to_a_block_with_interned_operands() {
+        let (program, bc) = lower_src(
+            r#"
+            rule start { when at(start) => alloc(h, next, val); h.val = 3; goto(loop) }
+            rule loop  { when at(loop) && h.next != null => acc += h.next.val; goto(loop) }
+            rule done  { when at(done) => goto(end) }
+            "#,
+        );
+        // one block per rule, in source order
+        assert_eq!(bc.blocks.len(), program.rules.len());
+        // blocks partition the instruction arena, in order, no gaps
+        // (the implicit `end` rule has an empty body → empty range)
+        let mut expect = 0;
+        for b in &bc.blocks {
+            assert_eq!(b.code.start, expect);
+            expect = b.code.end;
+        }
+        assert_eq!(expect, bc.ins.len());
+        assert!(!bc.blocks[bc.block_index["start"]].code.is_empty());
+        // every block is registered under its at() label
+        let start_id = sym::intern("start");
+        assert_eq!(bc.by_label[&start_id].len(), 1);
+        assert_eq!(bc.block_index["loop"], bc.by_label[&sym::intern("loop")][0]);
+        // ops are interned: the write op carries var/field ids, not strings
+        let start_bi = bc.block_index["start"];
+        let w = bc
+            .ins
+            .iter()
+            .find(|i| matches!(i, Ins::WriteLit(..)))
+            .expect("h.val = 3 lowers to WriteLit");
+        let Ins::WriteLit(dst, path, Value::Int(3)) = w else {
+            panic!("unexpected {w:?}")
+        };
+        assert_eq!(*dst, sym::intern("h"));
+        assert_eq!(*path, sym::intern("val"));
+        assert_eq!(bc.blocks[start_bi].label, start_id);
+    }
+
+    #[test]
+    fn goto_operands_are_label_ids_and_round_trip_through_op_to_ast() {
+        let (_program, bc) = lower_src(
+            r#"
+            rule start { when at(start) => tgt = @after; goto *tgt }
+            rule after { when at(after) => goto(end) }
+            "#,
+        );
+        // find the start block's goto *tgt and goto(end)
+        let start_bi = bc.block_index["start"];
+        let ops: Vec<&Ins> = bc.blocks[start_bi]
+            .code
+            .clone()
+            .map(|i| &bc.ins[i])
+            .collect();
+        // ops: Set(tgt, Label), GotoVar(tgt)
+        assert!(
+            matches!(ops[0], Ins::Set(v, Value::Label(l)) if *v == sym::intern("tgt") && l == "after")
+        );
+        assert!(matches!(ops[1], Ins::GotoVar(v) if *v == sym::intern("tgt")));
+        // the after block ends in Goto(label-id-of-end)
+        let after_bi = bc.block_index["after"];
+        let last = &bc.ins[bc.blocks[after_bi].code.end - 1];
+        assert!(matches!(last, Ins::Goto(l) if *l == sym::intern("end")));
+        // op_to_ast round-trips every instruction to the source op shape
+        let after_bi = bc.block_index["after"];
+        let ast_ops: Vec<Op> = bc.blocks[after_bi]
+            .code
+            .clone()
+            .map(|i| op_to_ast(&bc.ins[i]))
+            .collect();
+        assert_eq!(ast_ops, vec![Op::Goto("end".into())]);
+    }
+
+    #[test]
+    fn guard_pool_is_postfix_and_at_comes_first() {
+        let (_program, bc) = lower_src(
+            r#"
+            rule a { when at(work) && x > 0 && y != 5 => acc = 1; goto(end) }
+            rule b { when at(work) && x <= 0 => acc = 2; goto(end) }
+            "#,
+        );
+        let a = &bc.blocks[bc.block_index["a"]];
+        // postfix: At, Cmp, And, Ne, And  (root = last; && left-assoc)
+        let kinds: Vec<&str> = a
+            .guard
+            .iter()
+            .map(|at| match at {
+                Atom::At(_) => "At",
+                Atom::Cmp(..) => "Cmp",
+                Atom::Eq(..) => "Eq",
+                Atom::Ne(..) => "Ne",
+                Atom::Not(_) => "Not",
+                Atom::And(..) => "And",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, vec!["At", "Cmp", "And", "Ne", "And"]);
+        // At refers to the block's own label id
+        assert!(matches!(a.guard[0], Atom::At(l) if l == sym::intern("work")));
+        // And indices point at earlier pool slots
+        if let Atom::And(x, y) = a.guard.last().unwrap() {
+            assert!(*x < a.guard.len() - 1 && *y < a.guard.len() - 1);
+        } else {
+            panic!("root must be And");
+        }
+    }
+
+    #[test]
+    fn fn_bodies_lower_under_reserved_labels() {
+        let (_program, bc) = lower_src(
+            r#"
+            fn helper(n: int) -> int { n += 1; ret n }
+            rule start { when at(start) => acc = call(helper, 41); goto(end) }
+            "#,
+        );
+        let entry = sym::intern(&fn_label("helper"));
+        assert_eq!(bc.blocks[bc.by_label[&entry][0]].label, entry);
+        // the call op interns the fn name
+        let start_bi = bc.block_index["start"];
+        let call = bc.ins[bc.blocks[start_bi].code.clone()]
+            .iter()
+            .find(|i| matches!(i, Ins::Call { .. }))
+            .unwrap();
+        let Ins::Call { fn_id, args, dst } = call else {
+            unreachable!()
+        };
+        assert_eq!(*fn_id, sym::intern("helper"));
+        assert_eq!(args, &vec![ArgI::Lit(Value::Int(41))]);
+        assert_eq!(*dst, Some(sym::intern("acc")));
+    }
+
+    #[test]
+    fn desugared_sugar_becomes_plain_blocks_with_goto_label_ids() {
+        let (_program, bc) = lower_src(
+            r#"
+            rule main { when at(main) => acc = 0; n = 2;
+              while (n > 0) { acc += 1; n += -1 }; goto(end) }
+            "#,
+        );
+        // the while head block's dispatch rules guard at(__while_1) and end in
+        // Goto(body) / Goto(end-of-while) with label ids
+        let names: Vec<&str> = bc.blocks.iter().map(|b| b.name.as_str()).collect();
+        assert!(
+            names.iter().any(|n| n.starts_with("__while_t_")),
+            "{names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n.starts_with("__while_e_")),
+            "{names:?}"
+        );
+        let tname = names.iter().find(|n| n.starts_with("__while_t_")).unwrap();
+        let t = &bc.blocks[bc.block_index[*tname]];
+        let last = &bc.ins[t.code.end - 1];
+        // goto target is the interned id of the body label
+        assert!(matches!(last, Ins::Goto(l) if sym::name(*l).starts_with("__wbody_")));
+        // the original rule's last op jumps to the while head label id
+        let main = &bc.blocks[bc.block_index["main"]];
+        let g = bc.ins[main.code.clone()]
+            .iter()
+            .find(|i| matches!(i, Ins::Goto(_)))
+            .unwrap();
+        if let Ins::Goto(l) = g {
+            assert!(sym::name(*l).starts_with("__while_"), "{}", sym::name(*l));
+        } else {
+            panic!("expected goto");
+        }
+    }
+
+    #[test]
+    fn op_to_ast_round_trips_all_op_kinds() {
+        let src = r#"
+            type T = { a: int, next: @T }
+            fn f(x: int) -> int { ret x }
+            rule start { when at(start) =>
+              alloc(h, T); h.a = 1; h.next = null;
+              arr = 0; alloc(a, [int; 2]); a[0] = 1; v = a[0]; n = len(a); a[1] = null;
+              b = h; r2 = h.a;
+              h2 = move h; y = move h.next;
+              drop(h2);
+              z = call(f, 1); cb = fn f; w = call *cb (2);
+              lbl = @after; goto *lbl
+            }
+            rule after { when at(after) => acc = 0; acc += 1; acc += z; acc += h.a; goto(end) }
+        "#;
+        let (program, bc) = lower_src(src);
+        for r in &program.rules {
+            let bi = bc.block_index[&r.name];
+            for (opi, op) in r.effect.iter().enumerate() {
+                let ins = &bc.ins[bc.blocks[bi].code.start + opi];
+                assert_eq!(&op_to_ast(ins), op, "op {opi} of rule {}", r.name);
+            }
+        }
+    }
+
+    #[test]
+    fn intern_num_shares_ids_with_string_literals() {
+        // array index slots intern numerically; "3" and 3 must be the same id
+        assert_eq!(sym::intern_num(3), sym::intern("3"));
+        assert_eq!(sym::intern_num(-7), sym::intern("-7"));
+        assert_ne!(sym::intern_num(3), sym::intern_num(4));
+    }
+}
