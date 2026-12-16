@@ -279,6 +279,7 @@ mod tests {
             ],
             priorities: vec![("work".into(), vec!["specific".into(), "fallback".into()])],
             matches: vec![],
+            state_rels: vec![],
         }
     }
 

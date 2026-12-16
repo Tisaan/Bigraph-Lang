@@ -1,0 +1,28 @@
+// POSITIVE: state relationships (§9.6). 'fin' may only be entered after
+// passing through 'mid', and never after 'err'. Here start -> mid -> fin is
+// the only route to fin (mid dominates fin), and err is a self-loop dead end
+// that never reaches fin. acc ends at 7.
+
+priority mid: tofin > toerr
+
+state fin { after: mid; not: err }
+
+rule start {
+  when at(start) => c = 0; goto(mid)
+}
+
+rule tofin {
+  when at(mid) && c == 0 => goto(fin)
+}
+
+rule toerr {
+  when at(mid) => goto(err)
+}
+
+rule err {
+  when at(err) => goto(err)
+}
+
+rule fin {
+  when at(fin) => acc = 7; goto(end)
+}

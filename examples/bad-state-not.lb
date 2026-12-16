@@ -1,0 +1,16 @@
+// NEGATIVE (compile-time): `state fin { not: err }` but err gotos fin, so
+// fin is reachable from err — the relation is violated.
+
+state fin { not: err }
+
+rule start {
+  when at(start) => goto(err)
+}
+
+rule err {
+  when at(err) => goto(fin)
+}
+
+rule fin {
+  when at(fin) => acc = 1; goto(end)
+}

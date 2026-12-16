@@ -88,6 +88,7 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
 
     check_used_labels(program, &mut errors);
     check_priorities(program, &mut errors);
+    check_state_rels(program, &mut errors);
 
     // Validate type declarations: `extends` must reference a declared type and
     // the extends graph must be acyclic (subtyping walks the chain).
@@ -2009,6 +2010,135 @@ fn check_priorities(program: &Program, errors: &mut Vec<String>) {
     }
 }
 
+/// Check declared state relationships (§9.6): `state a { after: b; not: c }`.
+///
+/// Builds the goto CFG over *states* (the at() labels of rules, resolved through
+/// rule names so `goto myrule` counts) and checks, per relation:
+/// - `after: b` — every path from the entry to `a` passes through `b`
+///   (b dominates a). Computed as: remove b from the CFG, then `a` must be
+///   unreachable from the entry.
+/// - `not: c` — no path from the entry to `a` visits `c`: `a` must be
+///   unreachable from `c` (and `a != c`, which would trivially violate it).
+///
+/// Indirect control flow (`goto *x` / `call *x`) has no static target, so
+/// any label holding such an op gains edges to *every* declared state —
+/// sound (never a false rejection), just weaker. Fn bodies live under
+/// reserved `__fn_*` labels and are not user states; they are excluded from
+/// the CFG but still reachable targets via `call`.
+fn check_state_rels(program: &Program, errors: &mut Vec<String>) {
+    if program.state_rels.is_empty() {
+        return;
+    }
+    // user states: at() labels of rules, excluding reserved fn labels
+    let is_fn = |l: &str| l.starts_with("__fn_");
+    let mut states: Vec<String> = program
+        .rules
+        .iter()
+        .filter_map(|r| guard_label(&r.guard))
+        .filter(|l| !is_fn(l))
+        .collect();
+    states.sort();
+    states.dedup();
+    // rule name -> its state label, so `goto rulename` resolves to the state
+    let name_to_state: HashMap<String, String> = program
+        .rules
+        .iter()
+        .filter_map(|r| guard_label(&r.guard).map(|l| (r.name.clone(), l)))
+        .collect();
+    let entry = entry_label(program);
+    let entry_state = name_to_state.get(&entry).cloned().unwrap_or(entry);
+
+    let has_indirect = program.rules.iter().any(|r| {
+        r.effect
+            .iter()
+            .any(|o| matches!(o, Op::GotoVar(_) | Op::CallVar { .. }))
+    });
+
+    // adjacency over states
+    let mut edges: HashMap<String, Vec<String>> = HashMap::new();
+    for r in program.rules.iter() {
+        let from = match guard_label(&r.guard) {
+            Some(l) if !is_fn(&l) => l,
+            _ => continue,
+        };
+        let mut targets: Vec<String> = goto_targets(&r.effect)
+            .into_iter()
+            .map(|t| name_to_state.get(&t).cloned().unwrap_or(t))
+            .collect();
+        if has_indirect
+            && r.effect
+                .iter()
+                .any(|o| matches!(o, Op::GotoVar(_) | Op::CallVar { .. }))
+        {
+            targets.extend(states.iter().cloned());
+        }
+        edges.entry(from).or_default().extend(targets);
+    }
+
+    /// reachable(from → goal) via DFS over `edges`, skipping node `skip`.
+    fn reachable(
+        edges: &HashMap<String, Vec<String>>,
+        from: &str,
+        skip: Option<&str>,
+        goal: &str,
+    ) -> bool {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut stack = vec![from.to_string()];
+        while let Some(n) = stack.pop() {
+            if Some(n.as_str()) == skip || !seen.insert(n.clone()) {
+                continue;
+            }
+            if n == goal {
+                return true;
+            }
+            if let Some(ts) = edges.get(&n) {
+                for t in ts {
+                    if Some(t.as_str()) != skip {
+                        stack.push(t.clone());
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    for rel in &program.state_rels {
+        let a = rel.label.as_str();
+        // the named state must exist (same typo-check spirit as priorities)
+        if !states.iter().any(|s| s == a) {
+            errors.push(format!("state {a}: no rule guards at({a}) — unknown state"));
+            continue;
+        }
+        for b in &rel.after {
+            if !states.iter().any(|s| s == b) {
+                errors.push(format!(
+                    "state {a}: after {b}: no rule guards at({b}) — unknown state"
+                ));
+                continue;
+            }
+            // dominates: without b, a must be unreachable from the entry
+            if reachable(&edges, &entry_state, Some(b), a) {
+                errors.push(format!(
+                    "state {a}: 'after {b}' violated — {a} is reachable from {entry_state} without passing through {b}"
+                ));
+            }
+        }
+        for c in &rel.not {
+            if !states.iter().any(|s| s == c) {
+                errors.push(format!(
+                    "state {a}: not {c}: no rule guards at({c}) — unknown state"
+                ));
+                continue;
+            }
+            if a == c || reachable(&edges, c, None, a) {
+                errors.push(format!(
+                    "state {a}: 'not {c}' violated — {a} is reachable from {c}"
+                ));
+            }
+        }
+    }
+}
+
 /// Rules sharing an at(label) must have mutually exclusive guards (Z3, §9.5) —
 /// UNLESS an explicit `priority lbl: …` list disambiguates them: then only
 /// rules at the SAME priority level (both listed at the same position, or
@@ -2411,6 +2541,131 @@ mod tests {
         assert!(
             disjoint.is_ok(),
             "distinct fractional literals must be exclusive: {disjoint:?}"
+        );
+    }
+
+    #[test]
+    fn state_after_requires_dominance() {
+        // linear chain init -> mid -> fin: fin after mid holds
+        let ok = check_src(
+            r#"
+            rule init { when at(init) => goto(mid) }
+            rule mid  { when at(mid) => goto(fin) }
+            rule fin  { when at(fin) => goto(end) }
+            state fin { after: mid }
+            "#,
+        );
+        assert!(ok.is_ok(), "dominator relation must hold: {ok:?}");
+
+        // diamond init -> fin directly AND via mid: mid does not dominate fin
+        let bad = check_src(
+            r#"
+            rule init { when at(init) => c = 0; goto(fin) }
+            rule mid  { when at(mid) => goto(fin) }
+            rule fin  { when at(fin) && c == 0 => goto(end) }
+            state fin { after: mid }
+            "#,
+        );
+        let errs = bad.unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("after mid") && e.contains("violated")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn state_not_forbids_reachability() {
+        // fin reachable from bad -> violation
+        let bad = check_src(
+            r#"
+            rule init { when at(init) => goto(bad) }
+            rule bad  { when at(bad) => goto(fin) }
+            rule fin  { when at(fin) => goto(end) }
+            state fin { not: bad }
+            "#,
+        );
+        let errs = bad.unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("not bad") && e.contains("violated")),
+            "{errs:?}"
+        );
+
+        // disjoint branch: ok
+        let ok = check_src(
+            r#"
+            rule init { when at(init) => c = 1; goto(fin) }
+            rule bad  { when at(bad) => goto(end) }
+            rule fin  { when at(fin) && c == 1 => goto(end) }
+            state fin { not: bad }
+            "#,
+        );
+        // `bad` is dead, so trim it: make it reachable but not leading to fin
+        let ok2 = check_src(
+            r#"
+            rule init { when at(init) => c = 1; goto(fin) }
+            rule fin  { when at(fin) && c == 1 => goto(check) }
+            rule check { when at(check) => c = 2; goto(bad) }
+            rule bad  { when at(bad) => goto(end) }
+            state fin { not: bad }
+            "#,
+        );
+        assert!(ok2.is_ok(), "fin is not reachable from bad: {ok2:?}");
+        let _ = ok;
+    }
+
+    #[test]
+    fn state_rel_unknown_states_are_typo_checked() {
+        let err = check_src(
+            r#"
+            rule init { when at(init) => goto(end) }
+            state nope { after: init }
+            "#,
+        )
+        .unwrap_err();
+        assert!(
+            err.iter()
+                .any(|e| e.contains("state nope") && e.contains("unknown state")),
+            "{err:?}"
+        );
+
+        let err2 = check_src(
+            r#"
+            rule init { when at(init) => goto(end) }
+            state init { after: ghost }
+            "#,
+        )
+        .unwrap_err();
+        assert!(
+            err2.iter()
+                .any(|e| e.contains("after ghost") && e.contains("unknown state")),
+            "{err2:?}"
+        );
+    }
+
+    #[test]
+    fn state_rel_indirect_goto_is_conservative() {
+        // `goto *t` can reach any state, so `after: mid` must NOT be provable
+        // when the only path to fin is via an indirect goto — but with a
+        // direct path through mid also present, the direct edge alone makes
+        // fin reachable without mid? No: entry -> mid -> fin and entry -> *t.
+        // With indirect edges everywhere, reachable(entry, skip=mid, fin)
+        // is true via the indirect edge, so the relation is rejected
+        // (sound: we cannot prove dominance).
+        let bad = check_src(
+            r#"
+            rule init { when at(init) => t = @fin; goto *t }
+            rule mid  { when at(mid) => goto(fin) }
+            rule fin  { when at(fin) => goto(end) }
+            state fin { after: mid }
+            "#,
+        );
+        let errs = bad.unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("after mid") && e.contains("violated")),
+            "indirect goto must defeat dominance proofs: {errs:?}"
         );
     }
 }

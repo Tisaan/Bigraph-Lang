@@ -1,0 +1,27 @@
+// NEGATIVE (compile-time): `state fin { after: mid }` claims every path to
+// fin passes through mid — but start has a direct edge to fin, so mid does
+// not dominate fin and the relation is violated.
+
+state fin { after: mid }
+
+rule start {
+  when at(start) => c = 0; goto(work)
+}
+
+rule work {
+  when at(work) && c == 0 => goto(fin)   // bypass: fin reachable without mid
+}
+
+rule other {
+  when at(work) => goto(mid)
+}
+
+rule mid {
+  when at(mid) => goto(fin)
+}
+
+rule fin {
+  when at(fin) => acc = 1; goto(end)
+}
+
+priority work: work > other

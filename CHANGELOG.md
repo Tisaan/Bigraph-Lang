@@ -29,6 +29,16 @@ Breaking change: functions are independent of rules.
   exhaustive**. Field access is variant-checked (every possible variant must
   declare the field). `@Shape` accepts any variant of the ADT (width subtyping);
   product `extends` depth subtyping is unchanged. `x += y` (variable rhs) added.
+- State relationships (§9.6): new top-level directive
+  `state a { after: b; not: c }`, checked statically over the goto CFG
+  (`src/checker.rs::check_state_rels`). `after: b` means `b` dominates `a`
+  (every path from the entry to `a` passes through `b`); `not: c` means no
+  path to `a` visits `c`. Violations are compile errors, like the dead-state
+  and priority checks. Indirect control flow (`goto *x` / `call *x`) is
+  handled conservatively (edges to every declared state — sound, never a
+  false rejection). New examples: `state-relations.lb`, `bad-state-after.lb`,
+  `bad-state-not.lb`. New checker tests (dominance, forbidden reachability,
+  unknown-state typo checks, indirect-goto conservatism).
 - Representation pass (semantics unchanged; output verified byte-identical to
   the previous build on the suite, all 29 examples and `LB_TRACE`):
   - New `src/sym.rs`: one process-global interner maps every label, variable,
@@ -60,7 +70,7 @@ Breaking change: functions are independent of rules.
   double-drop, UAF read/write, drop-through-field, move-into-occupied,
   stuck goto, wrong-sort write, OOB, step limit, no-guard halt, and the
   byte-exact error message shape).
-- Verified: 57 unit tests, 6-case suite, 29 examples.
+- Verified: 61 unit tests, 6-case suite, 32 examples.
 
 ## 0.2.0 — 2026-12-15
 

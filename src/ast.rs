@@ -13,6 +13,9 @@ pub struct Program {
     /// `match` sites after desugaring: dispatch label + scrutinee, used by the
     /// checker for static exhaustiveness.
     pub matches: Vec<MatchSite>,
+    /// Declared state relationships (`state a { after: b; not: c }`), checked
+    /// over the goto CFG. Not touched by desugaring.
+    pub state_rels: Vec<StateRel>,
 }
 
 /// A desugared `match x { … }`: the checker verifies that the arms at
@@ -21,6 +24,21 @@ pub struct Program {
 pub struct MatchSite {
     pub label: String,
     pub scrutinee: String,
+}
+
+/// A declared relationship between states (§9.6): `state a { after: b; not: c }`.
+///
+/// - `after: b` — every path from the entry to `a` passes through `b`
+///   ("to be in `a` you must have passed by `b`") — i.e. `b` dominates `a`.
+/// - `not: c` — no path from the entry to `a` visits `c` at all.
+///
+/// Checked statically by reachability over the goto CFG; indirect control
+/// flow (`goto *x`) conservatively links to every declared label.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StateRel {
+    pub label: String,
+    pub after: Vec<String>,
+    pub not: Vec<String>,
 }
 
 /// A function signature. Return type is explicit: `None` means unit, otherwise

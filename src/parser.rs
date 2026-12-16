@@ -363,6 +363,10 @@ impl Parser {
     fn peek(&self) -> &Tok {
         &self.toks[self.pos]
     }
+    /// Token at `pos + k` (Eof past the end).
+    fn peek_at(&self, k: usize) -> &Tok {
+        self.toks.get(self.pos + k).unwrap_or(&Tok::Eof)
+    }
     fn next(&mut self) -> Tok {
         let t = self.toks[self.pos].clone();
         if self.pos < self.toks.len() - 1 {
@@ -416,6 +420,7 @@ impl Parser {
         let mut fns = Vec::new();
         let mut types = Vec::new();
         let mut priorities = Vec::new();
+        let mut state_rels = Vec::new();
         while !matches!(self.peek(), Tok::Eof) {
             if matches!(self.peek(), Tok::Kw("fn")) {
                 fns.push(self.parse_fn_decl()?);
@@ -423,6 +428,11 @@ impl Parser {
                 types.push(self.parse_type_decl()?);
             } else if matches!(self.peek(), Tok::Kw("priority")) {
                 priorities.push(self.parse_priority()?);
+            } else if matches!(self.peek(), Tok::Ident(s) if s == "state") {
+                // `state a { after: b; not: c }` — parsed contextually (not a
+                // keyword) so `after`/`not`/`state` stay usable as rule
+                // names, labels and variables everywhere else.
+                state_rels.push(self.parse_state_rel()?);
             } else {
                 rules.push(self.parse_rule()?);
             }
@@ -433,7 +443,64 @@ impl Parser {
             types,
             priorities,
             matches: Vec::new(), // filled in by desugar()
+            state_rels,
         })
+    }
+
+    /// `state a { after: b, c; not: d }` — declared relationships between
+    /// states (§9.6), checked statically over the goto CFG. `state`/`after`/
+    /// `not` are plain identifiers here, not keywords.
+    fn parse_state_rel(&mut self) -> PResult<StateRel> {
+        self.next(); // Ident("state")
+        let label = self.ident()?;
+        self.eat_punct('{')?;
+        let mut after = Vec::new();
+        let mut not = Vec::new();
+        loop {
+            match self.peek().clone() {
+                Tok::Ident(s) if s == "after" && matches!(self.peek_at(1), Tok::Punct(':')) => {
+                    self.next();
+                    self.next(); // ':'
+                    self.parse_label_list(&mut after)?;
+                }
+                Tok::Ident(s) if s == "not" && matches!(self.peek_at(1), Tok::Punct(':')) => {
+                    self.next();
+                    self.next(); // ':'
+                    self.parse_label_list(&mut not)?;
+                }
+                Tok::Punct('}') => {
+                    self.next();
+                    break;
+                }
+                t => {
+                    return Err(self.err_at(
+                        &self.loc(),
+                        format!(
+                            "expected 'after:', 'not:' or '}}' in state block, got {}",
+                            tok_desc(&t)
+                        ),
+                    ));
+                }
+            }
+            // optional separator between clauses
+            if matches!(self.peek(), Tok::Punct(';')) {
+                self.next();
+            }
+        }
+        Ok(StateRel { label, after, not })
+    }
+
+    /// Comma-separated identifier list (`b, c, d`) into `out`.
+    fn parse_label_list(&mut self, out: &mut Vec<String>) -> PResult<()> {
+        loop {
+            out.push(self.ident()?);
+            if matches!(self.peek(), Tok::Punct(',')) {
+                self.next();
+            } else {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// `match x { Circle { … } | Point { … } | _ { … } }` — arms separated by

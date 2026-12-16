@@ -16,7 +16,7 @@ use-after-free and double-free are unconstructible, statically *and* dynamically
 ./target/debug/lambda_bigraph run examples/bad-drop-borrow.lb  # rejected, exit 1
 ```
 
-Positive examples exit 0; the `bad-*.lb` files (18 of them) are negative tests and
+Positive examples exit 0; the `bad-*.lb` files (20 of them) are negative tests and
 exit 1 with the static error on stderr. New here? See the
 [tutorial](tutorial.md), [guides](guides.md), and
 [safety model](safety-model.md) in this directory.
@@ -121,6 +121,24 @@ Among rules whose guard is true at `work`, the one earliest in the list fires
 required between rules at the *same* priority level — so a catch-all
 (`when at(work)`) can coexist with specific handlers.
 
+### State relationships (§9.6)
+
+A top-level directive declares how states relate on the goto CFG — checked
+**statically** (a violation is a compile error, like the dead-state check):
+
+```
+state fin { after: mid; not: err }
+```
+
+- `after: b` — every path from the entry to `a` passes through `b` (`b`
+  *dominates* `a`): "to be in `a` you must have passed by `b`".
+- `not: c` — no path from the entry to `a` visits `c` at all.
+
+Indirect control flow (`goto *x` / `call *x`) has no static target, so any
+state containing one is conservatively linked to *every* declared state: the
+analysis stays sound (never a false rejection) but proves less. Function bodies
+(live under reserved `__fn_*` labels) are not user states and are excluded.
+
 ### Effects (ops)
 
 | op | meaning |
@@ -223,6 +241,9 @@ explicit `inv:` overrides the inference.
 | `examples/bad-priority-overlap.lb` | **rejected statically**: overlapping guards at the *same* priority level (no directive separates them) |
 | `examples/bad-priority-unknown.lb` | **rejected statically**: priority names a nonexistent rule |
 | `examples/bad-priority-wrong-label.lb` | **rejected statically**: priority lists a rule under the wrong label |
+| `examples/state-relations.lb` | **state relationships (§9.6)**: `state fin { after: mid; not: err }` — fin is only reachable via mid and never via err; acc = 7 |
+| `examples/bad-state-after.lb` | **rejected statically**: `after: mid` violated — fin reachable from start without passing through mid (no dominance) |
+| `examples/bad-state-not.lb` | **rejected statically**: `not: err` violated — err gotos fin |
 | `examples/array-basics.lb` | **fixed-size arrays**: `alloc(a, [int; 4])`, literal/variable `int` indices, `len(a)`, and a `[@Box; 2]` pointer array |
 | `examples/adt-shapes.lb` | **ADTs (sum types)**: `type Shape = Circle {…} | Square {…} | Point`, `alloc(x, Circle)`, `x is Circle` guards, statically-exhaustive `match`, `@Shape` width subtyping, acc = 21 |
 | `examples/bad-adt-ptr.lb` | **rejected statically**: `@Shape` field assigned an object of unrelated type `Other` (width subtyping is by ADT, not by name) |
