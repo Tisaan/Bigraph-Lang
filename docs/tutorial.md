@@ -236,5 +236,5 @@ case (assigning an unrelated type to a `@B` field).
 - **Why it works** — `safety-model.md` (the bigraph model of memory, link
   grades, the exact-link drop rule) and the full design doc
   `../ideas/bigraph-memory-safety.md`.
-- **All runnable programs** — `../examples/*.lb` (25 files:
+- **All runnable programs** — `../examples/*.lb` (29 files:
   positive + negative).

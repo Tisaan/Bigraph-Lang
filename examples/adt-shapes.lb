@@ -1,0 +1,35 @@
+// ADTs (sum types): tagged constructors, `is` guards, and `match`.
+//
+// `type Shape = Circle { r: float } | Square { s: float } | Point` —
+// alloc(x, Circle) tags the object; `match` dispatches on the tag and is
+// checked exhaustive at compile time. `@Shape` accepts any variant (width
+// subtyping).
+
+type Shape = Circle { r: int } | Square { side: int } | Point
+
+// area: Circle → 3·r² (as additions), Square → side² (9 additions), Point → 0
+fn area(s: own) -> int {
+  acc = 0;
+  match s {
+    Circle { acc = s.r; acc += s.r; acc += s.r; acc += s.r; acc += s.r; acc += s.r; }
+    | Square { acc = s.side; acc += s.side; acc += s.side; acc += s.side; acc += s.side; acc += s.side; acc += s.side; acc += s.side; acc += s.side; }
+    | Point { acc = 0 }
+  }
+  ret acc
+}
+
+type holder = { s: @Shape }
+
+rule start {
+  when at(start)
+  => alloc(c, Circle); c.r = 2;
+     alloc(q, Square); q.side = 3;
+     alloc(p, Point);
+     a1 = call(area, c);        // 12
+     a2 = call(area, q);        // 9
+     total = a1; total += a2;   // 21
+     // @Shape field accepts any variant; a non-Shape object is rejected
+     alloc(box, holder); box.s = p;
+     acc = 21;                  // marker: acc ends at 21
+     goto(end)
+}

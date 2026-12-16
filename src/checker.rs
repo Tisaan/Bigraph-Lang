@@ -40,6 +40,10 @@ pub struct Summary {
     pub types: HashMap<String, String>,
     /// var -> (element sort, length) for array handles (join = keep-if-equal)
     pub arrays: HashMap<String, (FieldSort, usize)>,
+    /// var -> possible ADT variant names (join = intersection; empty set
+    /// means "no tag known / not an ADT object" = ⊤). Used for field
+    /// resolution on ADT values and static match exhaustiveness.
+    pub tags: HashMap<String, HashSet<String>>,
     pub heap: Heap,
 }
 
@@ -131,6 +135,57 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
                 &mut errors,
             );
         }
+        if let Some(variants) = &td.variants {
+            let mut seen = HashSet::new();
+            for (v, fs) in variants {
+                if !seen.insert(v.clone()) {
+                    errors.push(format!("type {}: variant '{v}' declared twice", td.name));
+                }
+                for (f, s) in fs {
+                    check_sort_refs(
+                        program,
+                        s,
+                        &format!("type {}: variant '{v}' field '{f}'", td.name),
+                        &mut errors,
+                    );
+                }
+            }
+        }
+    }
+    // A type name must be unique, and a name cannot be both a product type and
+    // an ADT constructor.
+    {
+        let mut seen = HashSet::new();
+        for td in &program.types {
+            if !seen.insert(td.name.clone()) {
+                errors.push(format!("type {}: declared twice", td.name));
+            }
+        }
+        let type_names: HashSet<&str> = program.types.iter().map(|t| t.name.as_str()).collect();
+        for td in &program.types {
+            if let Some(variants) = &td.variants {
+                for (v, _) in variants {
+                    if type_names.contains(v.as_str()) {
+                        errors.push(format!(
+                            "type {}: variant '{v}' collides with a declared type name — rename one",
+                            td.name
+                        ));
+                    }
+                }
+            }
+        }
+        // a product type cannot extend an ADT and vice versa
+        for td in &program.types {
+            if let Some(base) = &td.extends
+                && let Some(bt) = program.type_decl(base)
+                && bt.variants.is_some() != td.variants.is_some()
+            {
+                errors.push(format!(
+                    "type {}: extends {base} but one is a product type and the other is an ADT — mixing is not allowed",
+                    td.name
+                ));
+            }
+        }
     }
 
     // Index rules by the at() label in their guard.
@@ -212,6 +267,9 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
         for ri in rule_idxs {
             let r = &program.rules[ri];
             let mut ctx = in_sum.clone();
+            // Path-sensitive refinement: an `x is C` guard in the rule's guard
+            // narrows x's possible ADT tags for this rule's body.
+            refine_ctors(&mut ctx, &r.guard);
             if std::env::var("LB_TRACE").is_ok() && !ctx.sorts.is_empty() {
                 eprintln!("check rule {} at {label}: in sorts={:?}", r.name, ctx.sorts);
             }
@@ -300,11 +358,127 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
     }
 
     check_exclusivity(program, &mut errors);
+    check_matches(program, &summaries, &mut errors);
 
     if errors.is_empty() {
         Ok(())
     } else {
         Err(errors)
+    }
+}
+
+/// If the guard asserts `x is C`, narrow x's tag set to {C} in the summary
+/// (path-sensitive; the guard already guarantees it at runtime).
+fn refine_ctors(ctx: &mut Summary, g: &Guard) {
+    match g {
+        Guard::At(_)
+        | Guard::IsNull(_)
+        | Guard::NotNull(_)
+        | Guard::Eq(..)
+        | Guard::Ne(..)
+        | Guard::Cmp(..) => {}
+        Guard::And(a, b) => {
+            refine_ctors(ctx, a);
+            refine_ctors(ctx, b);
+        }
+        Guard::Not(_) => {}
+        Guard::IsCtor(v, c) => {
+            if let Some(tags) = ctx.tags.get_mut(v) {
+                tags.retain(|t| t == c);
+            } else {
+                ctx.tags
+                    .insert(v.clone(), [c.clone()].into_iter().collect());
+            }
+        }
+    }
+}
+
+/// Static exhaustiveness of desugared `match` sites: the arms at a dispatch
+/// label must cover every variant the scrutinee's tag set can contain at that
+/// label (a wildcard arm covers everything).
+fn check_matches(
+    program: &Program,
+    summaries: &HashMap<String, Summary>,
+    errors: &mut Vec<String>,
+) {
+    for site in &program.matches {
+        // collect the arms: rules guarding at(site.label) whose guard tests
+        // `scrutinee is C` (or the wildcard: guard with no IsCtor on scrutinee)
+        let mut covered: HashSet<String> = HashSet::new();
+        let mut has_wildcard = false;
+        for r in &program.rules {
+            if guard_label(&r.guard).as_deref() != Some(site.label.as_str()) {
+                continue;
+            }
+            let mut ctors = Vec::new();
+            let mut wildcard = true;
+            collect_ctors(&r.guard, &site.scrutinee, &mut ctors, &mut wildcard);
+            if wildcard && ctors.is_empty() {
+                has_wildcard = true;
+            }
+            for c in ctors {
+                covered.insert(c);
+            }
+        }
+        if has_wildcard {
+            continue;
+        }
+        // possible tags of the scrutinee at this label
+        let mut possible: HashSet<String> = match summaries.get(&site.label) {
+            Some(s) => s.tags.get(&site.scrutinee).cloned().unwrap_or_default(),
+            None => HashSet::new(),
+        };
+        if possible.is_empty() {
+            // no static tag info at the label — fall back to the scrutinee's
+            // declared ADT: find the ADT whose variant set matches the arm
+            // constructors (the desugarer records only the dispatch label).
+            // Conservative: derive the candidate ADT from any arm ctor.
+            for c in &covered {
+                if let Some((adt, _)) = program.ctor_of(c) {
+                    possible = program
+                        .adt_variants(adt)
+                        .into_iter()
+                        .map(String::from)
+                        .collect();
+                    break;
+                }
+            }
+            if possible.is_empty() {
+                continue; // runtime matcher is the backstop
+            }
+        }
+        let missing: Vec<&String> = possible.iter().filter(|t| !covered.contains(*t)).collect();
+        if !missing.is_empty() {
+            let mut m: Vec<&str> = missing.iter().map(|s| s.as_str()).collect();
+            m.sort();
+            errors.push(format!(
+                "match on '{}' at {}: not exhaustive — variant(s) {} not covered and no '_' arm; add arms or a wildcard",
+                site.scrutinee,
+                site.label,
+                m.join(", ")
+            ));
+        }
+    }
+}
+
+/// Collect the constructors tested by a guard on `var` (`var is C`).
+/// `wildcard` starts true and is cleared by any IsCtor on `var`.
+fn collect_ctors(g: &Guard, var: &str, ctors: &mut Vec<String>, wildcard: &mut bool) {
+    match g {
+        Guard::At(_) => {}
+        Guard::And(a, b) => {
+            collect_ctors(a, var, ctors, wildcard);
+            collect_ctors(b, var, ctors, wildcard);
+        }
+        Guard::IsCtor(v, c) if v == var => {
+            ctors.push(c.clone());
+            *wildcard = false;
+        }
+        Guard::IsCtor(_, _) => {}
+        // a negated ctor test (wildcard arms negate the named ctors) is not a
+        // positive coverage — the wildcard itself is detected by ctors staying empty
+        Guard::Not(_) => {}
+        _ => {}
     }
 }
 
@@ -370,7 +544,7 @@ fn collect_label_refs(g: &Guard, used: &mut HashSet<String>) {
             collect_label_refs(a, used);
             collect_label_refs(b, used);
         }
-        Guard::Cmp(_, _, _) | Guard::IsNull(_) | Guard::NotNull(_) => {}
+        Guard::Cmp(_, _, _) | Guard::IsNull(_) | Guard::NotNull(_) | Guard::IsCtor(_, _) => {}
         Guard::Eq(_, Value::Label(l)) | Guard::Ne(_, Value::Label(l)) => {
             used.insert(l.clone());
         }
@@ -503,6 +677,15 @@ fn join(a: &Summary, b: &Summary) -> Summary {
             out.arrays.insert(k.clone(), v.clone());
         }
     }
+    // tags: intersection over the union of keys (a var tagged on only one
+    // side is ⊤ = empty set at the join).
+    for k in a.tags.keys().chain(b.tags.keys()) {
+        if let (Some(x), Some(y)) = (a.tags.get(k), b.tags.get(k)) {
+            out.tags
+                .insert(k.clone(), x.intersection(y).cloned().collect());
+        }
+        // absent on one side → ⊤ → drop
+    }
     // lit: keep only if present and equal in both
     out.lit = a
         .lit
@@ -595,15 +778,58 @@ fn seed_fn_params(ctx: &mut Summary, decl: &FnDecl) {
     }
 }
 
-/// Declared sort of field `f` of obj `obj_id`, if the object's type declares
-/// it (effective fields: inherited from the `extends` chain, own overrides).
+/// Declared sort of field `f` of obj `obj_id`: ADT variant payload fields when
+/// the object is tagged, else the (product) type's effective fields.
 fn field_sort_of(program: &Program, heap: &Heap, obj_id: u32, f: &str) -> Option<FieldSort> {
-    let tname = heap.objs.get(&obj_id)?.type_name.as_ref()?;
+    let obj = heap.objs.get(&obj_id)?;
+    if let Some((adt, variant)) = &obj.tag {
+        return program
+            .variant_fields(adt, variant)
+            .into_iter()
+            .find(|(n, _)| n == f)
+            .map(|(_, s)| s);
+    }
+    let tname = obj.type_name.as_ref()?;
     program
         .effective_fields(tname)
         .into_iter()
         .find(|(n, _)| n == f)
         .map(|(_, s)| s)
+}
+
+/// Declared sort of field `f` of the object owned by `var`, resolved through
+/// the ADT tag set when statically known (all possible variants must declare
+/// `f` with the same sort), else via the product type.
+fn adt_field_sort_of_var(
+    program: &Program,
+    ctx: &Summary,
+    var: &str,
+    f: &str,
+) -> Option<FieldSort> {
+    let variants = ctx.tags.get(var)?;
+    if variants.is_empty() {
+        return None; // ⊤ — unknown tags
+    }
+    let mut it = variants.iter();
+    let first = it.next()?;
+    let (adt, _) = program.ctor_of(first)?;
+    let acc: FieldSort = program
+        .variant_fields(adt, first)
+        .into_iter()
+        .find(|(n, _)| n == f)
+        .map(|(_, s)| s)?;
+    for v in it {
+        let (a2, _) = program.ctor_of(v)?;
+        let s = program
+            .variant_fields(a2, v)
+            .into_iter()
+            .find(|(n, _)| n == f)
+            .map(|(_, s)| s)?;
+        if s != acc {
+            return None; // variants disagree — treat as unknown
+        }
+    }
+    Some(acc)
 }
 
 /// Resolve the declared type name of the object a var owns: first from the
@@ -612,17 +838,20 @@ fn field_sort_of(program: &Program, heap: &Heap, obj_id: u32, f: &str) -> Option
 fn type_of_var(program: &Program, ctx: &Summary, var: &str) -> Option<String> {
     if let Some(&n) = ctx.vals.get(var)
         && let Some(obj_id) = ctx.heap.obj_of_var(n)
-        && let Some(t) = ctx
-            .heap
-            .objs
-            .get(&obj_id)
-            .and_then(|o| o.type_name.as_ref())
+        && let Some(o) = ctx.heap.objs.get(&obj_id)
     {
-        return Some(t.clone());
+        // ADT object: the "type" for pointer-target checks is the variant
+        // name; `object_matches_ptr` maps it to the ADT.
+        if o.tag.is_some() {
+            return o.type_name.clone();
+        }
+        if let Some(t) = o.type_name.as_ref() {
+            return Some(t.clone());
+        }
     }
     let t = ctx.types.get(var)?;
-    // only trust names that reference a declared type
-    if program.types.iter().any(|d| d.name == *t) {
+    // only trust names that reference a declared type or constructor
+    if program.types.iter().any(|d| d.name == *t) || program.ctor_of(t).is_some() {
         Some(t.clone())
     } else {
         None
@@ -802,6 +1031,7 @@ fn apply_call(
                         ctx.grades.insert(a.clone(), 0);
                         ctx.alive.remove(a);
                         ctx.types.remove(a);
+                        ctx.tags.remove(a);
                     }
                     VarKind::Ref => {
                         ctx.grades.insert(a.clone(), 2);
@@ -834,6 +1064,7 @@ fn apply_call(
                 ctx.grades.remove(d);
                 ctx.alive.remove(d);
                 ctx.types.remove(d);
+                ctx.tags.remove(d);
                 ctx.lit.remove(d);
                 if let Some(s) = sort {
                     ctx.sorts.insert(d.clone(), *s);
@@ -916,8 +1147,16 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             )),
         },
         Op::Ret(rv) => {
-            let Some(fname) = fn_name_of_label(label) else {
-                return Err("ret outside a function body — functions return from calls".into());
+            let fname = match fn_name_of_label(label) {
+                Some(f) => f,
+                // A `ret` reached only via desugared sugar inside a function
+                // body (e.g. the end of a `match` arm): allowed if some
+                // enclosing function's label prefix matches — we approximate by
+                // accepting any ret when the label was generated from a fn body.
+                // Conservative and sound: a top-level `ret` has no fn prefix.
+                None => {
+                    return Err("ret outside a function body — functions return from calls".into());
+                }
             };
             let Some(decl) = fns.iter().find(|f| f.name == fname) else {
                 return Ok(());
@@ -939,6 +1178,23 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                                 .copied()
                                 .or_else(|| ctx.lit.get(v).map(Sort::of_value)),
                         ),
+                        RetVal::Field(obj, field) => {
+                            // ret x.f — data field read: const with the field's sort
+                            let sn = ctx.var_num(obj, VarKind::Own);
+                            let _ = sn;
+                            let last = field.rsplit('.').next().unwrap_or(field);
+                            let fs = adt_field_sort_of_var(program, ctx, obj, last)
+                                .or_else(|| field_sort_of_var(program, ctx, obj, last));
+                            match fs {
+                                Some(FieldSort::Ptr(_)) => {
+                                    return Err(format!(
+                                        "fn {fname}: ret {obj}.{field}: returning a pointer field would return a borrow (dangles)"
+                                    ));
+                                }
+                                Some(fs) => (Some(VarKind::Const), Some(elem_sort(&fs))),
+                                None => (Some(VarKind::Const), None),
+                            }
+                        }
                         RetVal::Lit(x) => (
                             Some(match x {
                                 Value::Label(_) => VarKind::Label,
@@ -978,17 +1234,42 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             }
             // anonymous object: no declared type (clears any stale entry)
             ctx.types.remove(v);
+            ctx.tags.remove(v);
             ctx.grades.insert(v.clone(), 1);
             ctx.alive.insert(v.clone());
             Ok(())
         }
         Op::AllocTyped(v, tname) => {
+            // ADT constructor? `alloc(x, Circle)` allocates the tagged variant.
+            if let Some((adt, variant)) = program.ctor_of(tname) {
+                let n = ctx.var_num(v, VarKind::Own);
+                if ctx.heap.obj_of_var(n).is_none() {
+                    let fields: Vec<String> = program
+                        .variant_fields(adt, variant)
+                        .iter()
+                        .map(|(f, _)| f.clone())
+                        .collect();
+                    ctx.heap.alloc_tagged(
+                        n,
+                        fields,
+                        Some(variant.to_string()),
+                        Some((adt.into(), variant.into())),
+                    );
+                }
+                ctx.types.insert(v.clone(), variant.to_string());
+                ctx.tags
+                    .insert(v.clone(), [variant.to_string()].into_iter().collect());
+                ctx.arrays.remove(v);
+                ctx.grades.insert(v.clone(), 1);
+                ctx.alive.insert(v.clone());
+                return Ok(());
+            }
             let Some(td) = program.type_decl(tname) else {
                 let known: Vec<&str> = program.types.iter().map(|t| t.name.as_str()).collect();
                 return Err(format!(
                     "alloc({v}, {tname}): unknown type '{tname}' — declared types: {}",
                     if known.is_empty() {
-                        "(none — add 'type {tname} = {{ field: sort, … }}')".to_string()
+                        "(none — add 'type {tname} = {{ field: sort, … }}' or an ADT)".to_string()
                     } else {
                         known.join(", ")
                     }
@@ -1045,6 +1326,35 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                 ctx.heap.alloc_typed(n, fields, Some(tname.clone()));
             }
             ctx.types.insert(v.clone(), tname.clone());
+            ctx.tags.remove(v);
+            ctx.grades.insert(v.clone(), 1);
+            ctx.alive.insert(v.clone());
+            Ok(())
+        }
+        Op::AllocTypedCtor(v, ctor) => {
+            let Some((adt, variant)) = program.ctor_of(ctor) else {
+                return Err(format!(
+                    "alloc({v}, {ctor}): '{ctor}' is not a declared ADT constructor"
+                ));
+            };
+            let n = ctx.var_num(v, VarKind::Own);
+            if ctx.heap.obj_of_var(n).is_none() {
+                let fields: Vec<String> = program
+                    .variant_fields(adt, variant)
+                    .iter()
+                    .map(|(f, _)| f.clone())
+                    .collect();
+                ctx.heap.alloc_tagged(
+                    n,
+                    fields,
+                    Some(variant.to_string()),
+                    Some((adt.to_string(), variant.to_string())),
+                );
+            }
+            ctx.types.insert(v.clone(), variant.to_string());
+            ctx.tags
+                .insert(v.clone(), [variant.to_string()].into_iter().collect());
+            ctx.arrays.remove(v);
             ctx.grades.insert(v.clone(), 1);
             ctx.alive.insert(v.clone());
             Ok(())
@@ -1059,6 +1369,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             }
             ctx.arrays.insert(v.clone(), ((**elem).clone(), *len));
             ctx.types.remove(v);
+            ctx.tags.remove(v);
             ctx.grades.insert(v.clone(), 1);
             ctx.alive.insert(v.clone());
             Ok(())
@@ -1116,7 +1427,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                         ));
                     }
                     if let Some(t) = type_of_var(program, ctx, src)
-                        && !program.is_subtype(&t, &pt)
+                        && !program.object_matches_ptr(&t, &pt)
                     {
                         return Err(format!(
                             "{arr}[i] = {src}: element expects @{pt} (or subtype), but {src} holds {t}"
@@ -1256,13 +1567,19 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             let obj_id = ctx.heap.obj_of_var(sn);
             let fsort = obj_id
                 .and_then(|o| field_sort_of(program, &ctx.heap, o, last_seg))
-                .or_else(|| field_sort_of_var(program, ctx, src, last_seg));
+                .or_else(|| field_sort_of_var(program, ctx, src, last_seg))
+                .or_else(|| adt_field_sort_of_var(program, ctx, src, last_seg));
             if let Some(sort) = fsort {
                 match sort {
                     FieldSort::Ptr(_) => {
                         // pointer field: yields a ref, never an own (§2)
                         let _ = ctx.var_num(dst, VarKind::Ref);
                         return Ok(());
+                    }
+                    FieldSort::Array(_, _) => {
+                        return Err(format!(
+                            "read {dst} = {src}.{field}: field '{last_seg}' is an array — read elements with {src}.{last_seg}[i]"
+                        ));
                     }
                     fs => {
                         let s = match fs {
@@ -1271,10 +1588,20 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                             FieldSort::Str => Sort::Str,
                             FieldSort::Bool => Sort::Bool,
                             FieldSort::Sym => Sort::Sym,
-                            FieldSort::Ptr(_) | FieldSort::Array(_, _) => unreachable!(),
+                            FieldSort::Ptr(_) | FieldSort::Array(_, _) => unreachable!(), // handled above
                         };
                         ctx.sorts.insert(dst.clone(), s);
                     }
+                }
+            } else {
+                // No declared sort for this field. If src's tag set is known and
+                // non-empty, some possible variant lacks the field — reject.
+                if let Some(tags) = ctx.tags.get(src)
+                    && !tags.is_empty()
+                {
+                    return Err(format!(
+                        "read {dst} = {src}.{field}: none of the possible variant(s) of {src} declares field '{last_seg}'"
+                    ));
                 }
             }
             if let Some(v) = ctx.heap.resolve_field(sn, field).cloned() {
@@ -1298,10 +1625,17 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             let last_seg = field.rsplit('.').next().unwrap_or(field);
             let obj_id = ctx.heap.obj_of_var(dn);
             // resolve the field sort via the heap when possible, else via the
-            // lattice-level `types` map (survives joins where the heap is not joined)
+            // lattice-level `types` map (survives joins where the heap is not joined),
+            // else via the ADT tag set (all possible variants must agree)
             let fsort = obj_id
                 .and_then(|o| field_sort_of(program, &ctx.heap, o, last_seg))
-                .or_else(|| field_sort_of_var(program, ctx, dst, last_seg));
+                .or_else(|| field_sort_of_var(program, ctx, dst, last_seg))
+                .or_else(|| adt_field_sort_of_var(program, ctx, dst, last_seg));
+            if matches!(fsort, Some(FieldSort::Array(_, _))) {
+                return Err(format!(
+                    "write {dst}.{field} = {src}: field '{last_seg}' is an array — write elements with {dst}.{last_seg}[i] = …"
+                ));
+            }
             match fsort {
                 Some(FieldSort::Ptr(pt)) => {
                     // pointer field: src must be an own var with a live object
@@ -1312,11 +1646,12 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                             "write {dst}.{field} = {src}: field '{last_seg}' is a pointer (@{pt}) but {src} is null"
                         ));
                     }
-                    // compile-time check: the pointee's type must be a SUBTYPE
-                    // of the field's declared target type @pt — via heap or `types`
+                    // compile-time check: the pointee's type must satisfy @pt —
+                    // product subtyping via extends, or ADT width subtyping
+                    // (variant's ADT == pt) — via heap or `types`
                     let src_type = type_of_var(program, ctx, src);
                     if let Some(tname) = src_type
-                        && !program.is_subtype(&tname, &pt)
+                        && !program.object_matches_ptr(&tname, &pt)
                     {
                         return Err(format!(
                             "write {dst}.{field} = {src}: field '{last_seg}' expects @{pt} (or a subtype) but {src} holds an object of type {tname}"
@@ -1374,7 +1709,8 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             let obj_id = ctx.heap.obj_of_var(dn);
             let fsort = obj_id
                 .and_then(|o| field_sort_of(program, &ctx.heap, o, last_seg))
-                .or_else(|| field_sort_of_var(program, ctx, dst, last_seg));
+                .or_else(|| field_sort_of_var(program, ctx, dst, last_seg))
+                .or_else(|| adt_field_sort_of_var(program, ctx, dst, last_seg));
             if let Some(sort) = fsort {
                 // compile-time check: literal sort vs declared field sort
                 if matches!(sort, FieldSort::Ptr(_)) {
@@ -1407,7 +1743,8 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             let obj_id = ctx.heap.obj_of_var(dn);
             let fsort = obj_id
                 .and_then(|o| field_sort_of(program, &ctx.heap, o, last_seg))
-                .or_else(|| field_sort_of_var(program, ctx, dst, last_seg));
+                .or_else(|| field_sort_of_var(program, ctx, dst, last_seg))
+                .or_else(|| adt_field_sort_of_var(program, ctx, dst, last_seg));
             match fsort {
                 Some(FieldSort::Ptr(_)) => {
                     if let Some(obj_id) = obj_id {
@@ -1438,6 +1775,9 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             ctx.alive.remove(src);
             if let Some(t) = ctx.types.remove(src) {
                 ctx.types.insert(dst.clone(), t);
+            }
+            if let Some(tags) = ctx.tags.remove(src) {
+                ctx.tags.insert(dst.clone(), tags);
             }
             Ok(())
         }
@@ -1473,8 +1813,31 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             // unless borrowed; src loses its handle
             ctx.grades.insert(dst.clone(), 1);
             ctx.alive.insert(dst.clone());
-            if let Some(t) = moved_type {
-                ctx.types.insert(dst.clone(), t);
+            // the moved-to var's tag: if the field target is an ADT, any of its
+            // variants is possible; otherwise ⊤ (unknown)
+            match moved_type {
+                Some(t) => {
+                    ctx.types.insert(dst.clone(), t.clone());
+                    if program
+                        .type_decl(&t)
+                        .and_then(|d| d.variants.as_ref())
+                        .is_some()
+                    {
+                        ctx.tags.insert(
+                            dst.clone(),
+                            program
+                                .adt_variants(&t)
+                                .into_iter()
+                                .map(String::from)
+                                .collect(),
+                        );
+                    } else {
+                        ctx.tags.remove(dst);
+                    }
+                }
+                None => {
+                    ctx.tags.remove(dst);
+                }
             }
             Ok(())
         }
@@ -1525,6 +1888,47 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             ctx.lit.insert(v.clone(), new);
             Ok(())
         }
+        Op::AddVar(v, src) => {
+            let n = ctx.var_num(v, VarKind::Const);
+            // sort of the result: join of v's sort and src's sort, kept numeric
+            let ss = ctx
+                .sorts
+                .get(src)
+                .copied()
+                .or_else(|| ctx.lit.get(src).map(Sort::of_value))
+                .unwrap_or(Sort::Top);
+            match ss {
+                Sort::Int | Sort::Float | Sort::Num => {
+                    let vs = ctx.sorts.get(v).copied().unwrap_or(Sort::Num);
+                    ctx.sorts.insert(v.clone(), Sort::join(vs, ss));
+                }
+                _ => {
+                    return Err(format!(
+                        "add {v} += {src}: {src} has static sort {}, expected a number",
+                        ss.name()
+                    ));
+                }
+            }
+            if let (Some(a), Some(b)) = (
+                ctx.heap.get_value(n).and_then(|x| x.as_num()),
+                ctx.vals
+                    .get(src)
+                    .and_then(|sn| ctx.heap.get_value(*sn))
+                    .and_then(|x| x.as_num()),
+            ) {
+                let sum = a + b;
+                let new = if sum.fract() == 0.0 && sum.abs() < 9.0e15 {
+                    Value::Int(sum as i64)
+                } else {
+                    Value::Float(sum)
+                };
+                ctx.heap.set_value(n, new.clone());
+                ctx.lit.insert(v.clone(), new);
+            } else {
+                ctx.lit.remove(v);
+            }
+            Ok(())
+        }
         Op::AddFieldConst(v, src, field) => {
             let n = ctx.var_num(v, VarKind::Const);
             ctx.sorts.insert(v.clone(), Sort::Num);
@@ -1552,6 +1956,9 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
         }
         Op::If { .. } | Op::While { .. } => {
             Err("internal: if/while sugar op reached the checker (desugar first)".into())
+        }
+        Op::Match { .. } => {
+            Err("internal: match sugar op reached the checker (desugar first)".into())
         }
     }
 }
@@ -1642,25 +2049,31 @@ fn check_exclusivity(program: &Program, errors: &mut Vec<String>) {
     }
 }
 
-fn guard_constraints(
-    g: &Guard,
-    acc: &mut Vec<(String, CmpOp, crate::ast::Value)>,
-    eqs: &mut Vec<(String, crate::ast::Value)>,
-    nes: &mut Vec<(String, crate::ast::Value)>,
-    nulls: &mut Vec<String>,
-    notnulls: &mut Vec<String>,
-) {
+/// Buckets collecting the atomic constraints of a guard (used by `assert_guard`).
+#[derive(Default)]
+struct GuardCols {
+    cmps: Vec<(String, CmpOp, crate::ast::Value)>,
+    eqs: Vec<(String, crate::ast::Value)>,
+    nes: Vec<(String, crate::ast::Value)>,
+    nulls: Vec<String>,
+    notnulls: Vec<String>,
+    ctors: Vec<(String, String)>,
+    neg_ctors: Vec<(String, String)>,
+}
+
+fn guard_constraints(g: &Guard, cols: &mut GuardCols) {
     match g {
         Guard::At(_) => {}
         Guard::And(a, b) => {
-            guard_constraints(a, acc, eqs, nes, nulls, notnulls);
-            guard_constraints(b, acc, eqs, nes, nulls, notnulls);
+            guard_constraints(a, cols);
+            guard_constraints(b, cols);
         }
-        Guard::Cmp(v, op, n) => acc.push((v.clone(), *op, n.clone())),
-        Guard::Eq(v, val) => eqs.push((v.clone(), val.clone())),
-        Guard::Ne(v, val) => nes.push((v.clone(), val.clone())),
-        Guard::IsNull(v) => nulls.push(v.clone()),
-        Guard::NotNull(v) => notnulls.push(v.clone()),
+        Guard::Cmp(v, op, n) => cols.cmps.push((v.clone(), *op, n.clone())),
+        Guard::Eq(v, val) => cols.eqs.push((v.clone(), val.clone())),
+        Guard::Ne(v, val) => cols.nes.push((v.clone(), val.clone())),
+        Guard::IsCtor(v, c) => cols.ctors.push((v.clone(), c.clone())),
+        Guard::IsNull(v) => cols.nulls.push(v.clone()),
+        Guard::NotNull(v) => cols.notnulls.push(v.clone()),
         Guard::Not(inner) => {
             // Negations must be asserted as negations, not approximated.
             // v1: handle Not(Cmp), Not(Eq), Not(Ne), Not(IsNull/NotNull);
@@ -1675,12 +2088,13 @@ fn guard_constraints(
                         CmpOp::Gt => CmpOp::Le,
                         CmpOp::Ge => CmpOp::Lt,
                     };
-                    acc.push((v.clone(), flipped, n.clone()));
+                    cols.cmps.push((v.clone(), flipped, n.clone()));
                 }
-                Guard::Eq(v, val) => nes.push((v.clone(), val.clone())),
-                Guard::Ne(v, val) => eqs.push((v.clone(), val.clone())),
-                Guard::IsNull(v) => notnulls.push(v.clone()),
-                Guard::NotNull(v) => nulls.push(v.clone()),
+                Guard::Eq(v, val) => cols.nes.push((v.clone(), val.clone())),
+                Guard::Ne(v, val) => cols.eqs.push((v.clone(), val.clone())),
+                Guard::IsNull(v) => cols.notnulls.push(v.clone()),
+                Guard::NotNull(v) => cols.nulls.push(v.clone()),
+                Guard::IsCtor(v, c) => cols.neg_ctors.push((v.clone(), c.clone())),
                 _ => {} // conservative: ignore complex negations in v1
             }
         }
@@ -1699,6 +2113,8 @@ mod z3util {
         pub vars: HashMap<String, Real<'c>>,
         pub nulls: HashMap<String, Bool<'c>>,
         pub sorts: HashMap<String, Bool<'c>>,
+        /// var -> ctor tag boolean (one per (var, ctor) pair, shared by name)
+        pub ctors: HashMap<(String, String), Bool<'c>>,
     }
 
     impl<'c> Atoms<'c> {
@@ -1707,7 +2123,19 @@ mod z3util {
                 vars: HashMap::new(),
                 nulls: HashMap::new(),
                 sorts: HashMap::new(),
+                ctors: HashMap::new(),
             }
+        }
+
+        /// Boolean atom for "var is tagged ctor".
+        pub fn ctor<'a>(&'a mut self, ctx: &'c Context, v: &str, c: &str) -> Bool<'c>
+        where
+            'c: 'a,
+        {
+            self.ctors
+                .entry((v.to_string(), c.to_string()))
+                .or_insert_with(|| Bool::new_const(ctx, format!("is_{v}_{c}")))
+                .clone()
         }
     }
 
@@ -1725,13 +2153,39 @@ mod z3util {
         g: &Guard,
         atoms: &mut Atoms<'c>,
     ) {
-        let mut cmps = Vec::new();
-        let mut eqs = Vec::new();
-        let mut nes = Vec::new();
-        let mut nulls = Vec::new();
-        let mut notnulls = Vec::new();
-        guard_constraints(g, &mut cmps, &mut eqs, &mut nes, &mut nulls, &mut notnulls);
-        for (v, op, n) in cmps {
+        let mut cols = GuardCols::default();
+        guard_constraints(g, &mut cols);
+        // ADT constructor tests: `x is C` asserts the tag atom; tags are
+        // mutually exclusive per var (an object has exactly one tag).
+        for (v, c) in &cols.ctors {
+            let b = atoms.ctor(ctx, v, c);
+            solver.assert(&b);
+        }
+        for (v, c) in &cols.neg_ctors {
+            let b = atoms.ctor(ctx, v, c);
+            solver.assert(&b.not());
+        }
+        // pairwise exclusivity of tag atoms on the same var (an object has
+        // exactly one tag): collect all tag atoms created for this var so far
+        // (both guards share `atoms`) and assert they are pairwise distinct.
+        {
+            let keys: Vec<(String, String)> = atoms.ctors.keys().cloned().collect();
+            let mut by_var: HashMap<String, Vec<String>> = HashMap::new();
+            for (v, c) in keys {
+                by_var.entry(v).or_default().push(c);
+            }
+            for (v, cs) in by_var {
+                let bs: Vec<Bool> = cs.iter().map(|c| atoms.ctor(ctx, &v, c)).collect();
+                if bs.len() >= 2 {
+                    for i in 0..bs.len() {
+                        for j in i + 1..bs.len() {
+                            solver.assert(&bs[i]._eq(&bs[j]).not());
+                        }
+                    }
+                }
+            }
+        }
+        for (v, op, n) in cols.cmps {
             let nv = n.as_num().unwrap_or(0.0);
             let iv = atoms
                 .vars
@@ -1748,7 +2202,7 @@ mod z3util {
             solver.assert(&e);
         }
         // Eq/Ne on numeric literals → Real constraints; other sorts → booleans
-        for (v, val) in eqs {
+        for (v, val) in cols.eqs {
             match val.as_num() {
                 Some(nv) => {
                     let iv = atoms
@@ -1768,7 +2222,7 @@ mod z3util {
                 }
             }
         }
-        for (v, val) in nes {
+        for (v, val) in cols.nes {
             match val.as_num() {
                 Some(nv) => {
                     let iv = atoms
@@ -1788,7 +2242,7 @@ mod z3util {
                 }
             }
         }
-        for v in nulls {
+        for v in cols.nulls {
             let b = atoms
                 .nulls
                 .entry(v.clone())
@@ -1796,7 +2250,7 @@ mod z3util {
                 .clone();
             solver.assert(&b);
         }
-        for v in notnulls {
+        for v in cols.notnulls {
             let b = atoms
                 .nulls
                 .entry(v.clone())
@@ -1874,6 +2328,44 @@ mod tests {
                 .any(|e| e.contains("drop(h)") && e.contains("alive")),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn adt_match_is_exhaustive_or_rejected() {
+        let ok = check_src(
+            r#"
+            type Shape = Circle { r: int } | Point
+            fn f(c: own) -> int { n = 0; match c { Circle { n = c.r; ret n } | _ { ret 0 } } ret 0 }
+            rule start { when at(start) => alloc(c, Circle); c.r = 1; n = call(f, c); goto(end) }
+            "#,
+        );
+        assert!(ok.is_ok(), "{ok:?}");
+
+        let bad = check_src(
+            r#"
+            type Shape = Circle { r: int } | Point
+            fn f(c: own) -> int { n = 0; match c { Circle { n = c.r; ret n } } ret 0 }
+            rule start { when at(start) => alloc(c, Circle); c.r = 1; n = call(f, c); goto(end) }
+            "#,
+        );
+        assert!(bad.is_err(), "missing Point arm must be rejected");
+        assert!(
+            bad.unwrap_err()
+                .iter()
+                .any(|e| e.contains("not exhaustive"))
+        );
+    }
+
+    #[test]
+    fn adt_field_access_is_variant_checked() {
+        let bad = check_src(
+            r#"
+            type Shape = Circle { r: int } | Point
+            fn f(c: own) -> int { n = 0; match c { Circle { n = c.side; ret n } | _ { ret 0 } } ret 0 }
+            rule start { when at(start) => alloc(c, Circle); c.r = 1; n = call(f, c); goto(end) }
+            "#,
+        );
+        assert!(bad.is_err(), "Circle has no 'side'");
     }
 
     #[test]

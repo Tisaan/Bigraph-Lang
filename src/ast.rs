@@ -10,6 +10,17 @@ pub struct Program {
     /// fires. Rules not listed go last (source order). Overlapping guards
     /// are only rejected between rules at the SAME priority level.
     pub priorities: Vec<(String, Vec<String>)>,
+    /// `match` sites after desugaring: dispatch label + scrutinee, used by the
+    /// checker for static exhaustiveness.
+    pub matches: Vec<MatchSite>,
+}
+
+/// A desugared `match x { … }`: the checker verifies that the arms at
+/// `label` cover every tag `scrutinee` can have at that point.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchSite {
+    pub label: String,
+    pub scrutinee: String,
 }
 
 /// A function signature. Return type is explicit: `None` means unit, otherwise
@@ -37,30 +48,96 @@ pub fn fn_label(name: &str) -> String {
 }
 
 /// Inverse of `fn_label`, used by the checker to find a function's signature
-/// while checking its body.
+/// while checking its body. Sugar-generated labels inside a fn body keep the
+/// `__fn_<name>__…` prefix (see sugar.rs), so this strips at the second `__`.
 pub fn fn_name_of_label(label: &str) -> Option<&str> {
-    label.strip_prefix("__fn_")
+    let rest = label.strip_prefix("__fn_")?;
+    Some(match rest.split_once("__") {
+        Some((name, _)) => name,
+        None => rest,
+    })
 }
 
-/// A custom type: a named object shape with typed fields (§9.1 extension).
-/// `alloc(x, T)` allocates an object of this type; field writes/reads are
+/// A custom type: a named object shape with typed fields (§9.1 extension),
+/// or an ADT — a sum of constructors (`type Shape = Circle { r: float } | …`).
+/// `alloc(x, T)` allocates an object of a product type; `alloc(x, C)` where
+/// `C` is a constructor allocates the tagged variant. Field writes/reads are
 /// checked against the declared sorts, statically and at runtime.
 ///
 /// Subtyping (2026-12-14): `type D = B { … }` extends base `B` — D inherits
 /// B's fields (its own entries override same-named ones) and `D <: B` holds,
 /// transitively. A pointer field declared `@B` therefore accepts any object
 /// whose type is a subtype of `B`.
+///
+/// ADTs (2026-12-16): a sum type declares `variants` — one per constructor,
+/// each with its own payload fields. `alloc(x, Circle)` tags the new object
+/// `Circle`; `@Shape` accepts any object whose ADT is `Shape` (width
+/// subtyping). The tag is immutable, so the exact-link `drop` rule is
+/// unchanged.
+/// ADT constructors of a sum type: variant name -> payload fields.
+pub type Variants = Vec<(String, Vec<(String, FieldSort)>)>;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypeDecl {
     pub name: String,
     /// Base type name, if any (`type D = B { … }`).
     pub extends: Option<String>,
     pub fields: Vec<(String, FieldSort)>,
+    /// ADT constructors: variant name -> payload fields. Empty for product
+    /// types. `None`-vs-`Some` distinguishes a sum type from a product.
+    pub variants: Option<Variants>,
+}
+
+/// Is `name` the constructor of a declared ADT variant (adt, variant)?
+fn ctor_lookup<'a>(program: &'a [TypeDecl], name: &str) -> Option<(&'a str, &'a str)> {
+    program.iter().find_map(|t| {
+        t.variants.as_ref()?.iter().find_map(|(v, _)| {
+            if v == name {
+                Some((t.name.as_str(), v.as_str()))
+            } else {
+                None
+            }
+        })
+    })
 }
 
 impl Program {
     pub fn type_decl(&self, name: &str) -> Option<&TypeDecl> {
         self.types.iter().find(|t| t.name == name)
+    }
+
+    /// If `name` is an ADT constructor, returns (adt name, variant name).
+    pub fn ctor_of(&self, name: &str) -> Option<(&str, &str)> {
+        ctor_lookup(&self.types, name)
+    }
+
+    /// All variant names of ADT `adt` (empty if `adt` is a product type).
+    pub fn adt_variants(&self, adt: &str) -> Vec<&str> {
+        self.type_decl(adt)
+            .and_then(|t| t.variants.as_ref())
+            .map(|vs| vs.iter().map(|(v, _)| v.as_str()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Payload fields of variant `variant` of ADT `adt`.
+    pub fn variant_fields(&self, adt: &str, variant: &str) -> Vec<(String, FieldSort)> {
+        self.type_decl(adt)
+            .and_then(|t| t.variants.as_ref())
+            .and_then(|vs| vs.iter().find(|(v, _)| v == variant))
+            .map(|(_, fs)| fs.clone())
+            .unwrap_or_default()
+    }
+
+    /// Does an object whose `Obj.type_name` is `obj_type` (a product type name
+    /// or an ADT variant name) satisfy a pointer `@target`? Width subtyping
+    /// for ADTs (variant's ADT == target), depth subtyping (`extends`) for
+    /// product types.
+    pub fn object_matches_ptr(&self, obj_type: &str, target: &str) -> bool {
+        if let Some((adt, _)) = self.ctor_of(obj_type) {
+            adt == target
+        } else {
+            self.is_subtype(obj_type, target)
+        }
     }
 
     /// Effective fields of type `name`: the base type's fields (recursively)
@@ -271,6 +348,9 @@ pub enum Guard {
     /// literal equality / inequality (any D sort)
     Eq(String, Value),
     Ne(String, Value),
+    /// ADT constructor test: `x is Circle` / `x is not Circle`
+    /// (desugared match arms use this; `Circle` is a declared variant).
+    IsCtor(String, String),
 }
 
 /// An array index: an `int` variable or an `int` literal.
@@ -287,10 +367,12 @@ pub enum Arg {
     Lit(Value),
 }
 
-/// Value returned by `ret`, either a variable of the current frame or a literal.
+/// Value returned by `ret`: a variable of the current frame, a field path
+/// (`ret x.f`), or a literal.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RetVal {
     Var(String),
+    Field(String, String),
     Lit(Value),
 }
 
@@ -349,6 +431,10 @@ pub enum Op {
     Ret(Option<RetVal>),
     Alloc2(String, Vec<String>), // alloc(x, f1, f2, …) — anonymous shape
     AllocTyped(String, String),  // alloc(x, T) — object of custom type T
+    /// alloc(x, C) where C is an ADT constructor — tagged variant object.
+    /// (Produced by desugaring AllocTyped; kept distinct so the runner/checker
+    /// can tell constructor allocs from product-type allocs.)
+    AllocTypedCtor(String, String),
     AllocArray(String, FieldSort), // alloc(x, [T; n]) — fixed-size array
     ArrayRead {
         dst: String,
@@ -384,6 +470,7 @@ pub enum Op {
     Set(String, Value),
     Add(String, Value),                    // numeric only, checked
     AddFieldConst(String, String, String), // acc += h.next.val (v1 sugar)
+    AddVar(String, String),                // acc += x — add a const var's value
     /// Sugar: desugars to dispatch rules (see sugar.rs).
     If {
         cond: Box<Guard>,
@@ -395,5 +482,12 @@ pub enum Op {
         cond: Box<Guard>,
         body: Vec<Op>,
         inv: Option<Vec<InvConstraint>>,
+    },
+    /// Sugar: `match x { C1 { ops } | C2 { ops } | _ { ops } }` — desugars to
+    /// guarded dispatch rules testing `x is C` (see sugar.rs). Exhaustiveness
+    /// is checked statically by the checker.
+    Match {
+        scrutinee: String,
+        arms: Vec<(Option<String>, Vec<Op>)>, // None = wildcard `_` arm
     },
 }

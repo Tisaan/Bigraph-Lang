@@ -24,6 +24,10 @@ pub struct ProgramIndex {
     /// Nominal subtyping, fully materialized for declared types.
     subtypes: HashMap<String, HashMap<String, bool>>,
     type_names: HashSet<String>,
+    /// ADT constructor name -> (adt, variant).
+    ctors: HashMap<String, (String, String)>,
+    /// (adt, variant) -> payload fields.
+    variant_fields: HashMap<(String, String), Vec<(String, FieldSort)>>,
 }
 
 impl ProgramIndex {
@@ -85,6 +89,19 @@ impl ProgramIndex {
             }
         }
 
+        // --- ADTs: constructors and variant payloads ---
+        let mut ctors: HashMap<String, (String, String)> = HashMap::new();
+        let mut variant_fields: HashMap<(String, String), Vec<(String, FieldSort)>> =
+            HashMap::new();
+        for t in &program.types {
+            if let Some(variants) = &t.variants {
+                for (v, fs) in variants {
+                    ctors.insert(v.clone(), (t.name.clone(), v.clone()));
+                    variant_fields.insert((t.name.clone(), v.clone()), fs.clone());
+                }
+            }
+        }
+
         Self {
             by_label,
             priority,
@@ -92,6 +109,8 @@ impl ProgramIndex {
             fields,
             subtypes,
             type_names,
+            ctors,
+            variant_fields,
         }
     }
 
@@ -133,6 +152,30 @@ impl ProgramIndex {
             .and_then(|m| m.get(sup))
             .copied()
             .unwrap_or(sub == sup)
+    }
+
+    /// If `name` is an ADT constructor, returns (adt, variant).
+    pub fn ctor_of(&self, name: &str) -> Option<(&str, &str)> {
+        self.ctors.get(name).map(|(a, v)| (a.as_str(), v.as_str()))
+    }
+
+    /// Payload fields of ADT variant (`adt`, `variant`).
+    pub fn variant_fields(&self, adt: &str, variant: &str) -> &[(String, FieldSort)] {
+        self.variant_fields
+            .get(&(adt.to_string(), variant.to_string()))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Does an object of type `obj_type` (product type or variant name) satisfy
+    /// pointer `@target`? Width subtyping for ADTs, depth (`extends`) for
+    /// product types.
+    pub fn object_matches_ptr(&self, obj_type: &str, target: &str) -> bool {
+        if let Some((adt, _)) = self.ctor_of(obj_type) {
+            adt == target
+        } else {
+            self.is_subtype(obj_type, target)
+        }
     }
 }
 
@@ -214,14 +257,17 @@ mod tests {
                     name: "B".into(),
                     extends: None,
                     fields: vec![("v".into(), FieldSort::Int)],
+                    variants: None,
                 },
                 crate::ast::TypeDecl {
                     name: "D".into(),
                     extends: Some("B".into()),
                     fields: vec![("extra".into(), FieldSort::Str)],
+                    variants: None,
                 },
             ],
             priorities: vec![("work".into(), vec!["specific".into(), "fallback".into()])],
+            matches: vec![],
         }
     }
 

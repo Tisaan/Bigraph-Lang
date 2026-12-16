@@ -29,6 +29,68 @@ fn desugar_rule_ops_guarded(
     orig_guard: Option<Guard>,
     ctr: &mut u32,
 ) -> Vec<Rule> {
+    let mut sites: Vec<(String, String)> = Vec::new();
+    let rules = desugar_rule_ops_sites(entry, ops, inv, orig_guard, ctr, &mut sites);
+    let _ = sites; // match sites are collected by the caller via desugar()
+    rules
+}
+
+/// Rename sugar-generated labels of a function body so they keep the reserved
+/// `__fn_<name>__…` prefix (the checker recognizes `ret` inside a fn by the
+/// label prefix). The entry label `__fn_<name>` itself is unchanged.
+fn rename_sugar_labels(mut rules: Vec<Rule>, prefix: &str, entry: &str) -> Vec<Rule> {
+    let mut map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for r in &rules {
+        if r.name != entry && r.name.starts_with("__") {
+            map.insert(
+                r.name.clone(),
+                format!("{prefix}{}", r.name.trim_start_matches("__")),
+            );
+        }
+    }
+    fn relabel_guard(g: &Guard, map: &std::collections::HashMap<String, String>) -> Guard {
+        match g {
+            Guard::At(l) => Guard::At(map.get(l).cloned().unwrap_or_else(|| l.clone())),
+            Guard::And(a, b) => Guard::And(
+                Box::new(relabel_guard(a, map)),
+                Box::new(relabel_guard(b, map)),
+            ),
+            Guard::Not(i) => Guard::Not(Box::new(relabel_guard(i, map))),
+            other => other.clone(),
+        }
+    }
+    fn relabel_ops(ops: &mut [Op], map: &std::collections::HashMap<String, String>) {
+        for op in ops.iter_mut() {
+            match op {
+                Op::Goto(l) => {
+                    if let Some(n) = map.get(l) {
+                        *l = n.clone();
+                    }
+                }
+                Op::GotoVar(_) | Op::Call { .. } | Op::CallVar { .. } | Op::Ret(_) => {}
+                _ => {}
+            }
+        }
+    }
+    for r in &mut rules {
+        if let Some(n) = map.get(&r.name) {
+            r.name = n.clone();
+        }
+        r.guard = relabel_guard(&r.guard, &map);
+        relabel_ops(&mut r.effect, &map);
+    }
+    rules
+}
+
+/// Core desugar that also reports desugared match sites (label, scrutinee).
+fn desugar_rule_ops_sites(
+    entry: &str,
+    ops: &[Op],
+    inv: &Option<Vec<InvConstraint>>,
+    orig_guard: Option<Guard>,
+    ctr: &mut u32,
+    sites: &mut Vec<(String, String)>,
+) -> Vec<Rule> {
     let mut rules: Vec<Rule> = Vec::new();
     let mut cur_label = entry.to_string();
     let mut cur_guard = orig_guard;
@@ -132,6 +194,56 @@ fn desugar_rule_ops_guarded(
                 append_goto(&mut rules, &else_last, end.clone(), None);
                 cur_label = end;
             }
+            Op::Match { scrutinee, arms } => {
+                let disp = fresh(ctr, "match");
+                let end = fresh(ctr, "matchend");
+                flush(
+                    &mut rules,
+                    &cur_label,
+                    &mut acc,
+                    inv,
+                    &mut cur_guard,
+                    Some(disp.clone()),
+                );
+                sites.push((disp.clone(), scrutinee.clone()));
+                // ctors named by non-wildcard arms (for the wildcard's negation)
+                let named: Vec<&String> = arms.iter().filter_map(|(c, _)| c.as_ref()).collect();
+                for (ctor, body) in arms {
+                    let arm_lbl = fresh(ctr, "marm");
+                    let g = match ctor {
+                        Some(c) => Guard::And(
+                            Box::new(Guard::At(disp.clone())),
+                            Box::new(Guard::IsCtor(scrutinee.clone(), c.clone())),
+                        ),
+                        None => {
+                            // wildcard: none of the named ctors — kept exclusive
+                            // with every ctor arm by the Z3 tag-atom machinery
+                            let mut g = Guard::At(disp.clone());
+                            for c in &named {
+                                g = Guard::And(
+                                    Box::new(g),
+                                    Box::new(Guard::Not(Box::new(Guard::IsCtor(
+                                        scrutinee.clone(),
+                                        (*c).clone(),
+                                    )))),
+                                );
+                            }
+                            g
+                        }
+                    };
+                    rules.push(Rule {
+                        name: fresh(ctr, "marm"),
+                        inv: None,
+                        guard: g,
+                        effect: vec![Op::Goto(arm_lbl.clone())],
+                    });
+                    let arm_rules = desugar_rule_ops(&arm_lbl, body, &None, ctr);
+                    let arm_last = arm_rules.last().unwrap().name.clone();
+                    rules.extend(arm_rules);
+                    append_goto(&mut rules, &arm_last, end.clone(), None);
+                }
+                cur_label = end;
+            }
             Op::While {
                 cond,
                 body,
@@ -184,18 +296,56 @@ fn desugar_rule_ops_guarded(
 
 pub fn desugar(program: &Program) -> Program {
     let mut out = Vec::new();
+    let mut match_sites: Vec<MatchSite> = Vec::new();
+    // One counter shared by rules and fns so generated labels never collide.
     let mut ctr = 0u32;
-    // `alloc(x, Name)` is a typed alloc only if Name is a declared type;
-    // otherwise it's an anonymous single-field shape (backward compat).
-    let mut prog = program.clone();
-    for r in &mut prog.rules {
-        for op in &mut r.effect {
-            if let Op::AllocTyped(v, t) = op
-                && !prog.types.iter().any(|td| &td.name == t)
-            {
-                *op = Op::Alloc2(v.clone(), vec![t.clone()]);
+    // `alloc(x, Name)` is a typed alloc only if Name is a declared type or an
+    // ADT constructor; otherwise it's an anonymous single-field shape
+    // (backward compat). Rewrites nested if/while/match bodies too.
+    let type_names: std::collections::HashSet<String> =
+        program.types.iter().map(|t| t.name.clone()).collect();
+    let ctors: std::collections::HashSet<String> = program
+        .types
+        .iter()
+        .filter_map(|t| t.variants.as_ref())
+        .flat_map(|vs| vs.iter().map(|(v, _)| v.clone()))
+        .collect();
+    fn rewrite_allocs(
+        ops: &mut [Op],
+        type_names: &std::collections::HashSet<String>,
+        ctors: &std::collections::HashSet<String>,
+    ) {
+        for op in ops.iter_mut() {
+            match op {
+                Op::AllocTyped(v, t) => {
+                    if type_names.contains(t) {
+                        // product type — unchanged
+                    } else if ctors.contains(t) {
+                        *op = Op::AllocTypedCtor(v.clone(), t.clone());
+                    } else {
+                        *op = Op::Alloc2(v.clone(), vec![t.clone()]);
+                    }
+                }
+                Op::If { then, els, .. } => {
+                    rewrite_allocs(then, type_names, ctors);
+                    rewrite_allocs(els, type_names, ctors);
+                }
+                Op::While { body, .. } => rewrite_allocs(body, type_names, ctors),
+                Op::Match { arms, .. } => {
+                    for (_, body) in arms.iter_mut() {
+                        rewrite_allocs(body, type_names, ctors);
+                    }
+                }
+                _ => {}
             }
         }
+    }
+    let mut prog = program.clone();
+    for r in &mut prog.rules {
+        rewrite_allocs(&mut r.effect, &type_names, &ctors);
+    }
+    for f in &mut prog.fns {
+        rewrite_allocs(&mut f.body, &type_names, &ctors);
     }
     let program = &prog;
     let has_start = program.rules.iter().any(|r| r.name == "start");
@@ -204,24 +354,47 @@ pub fn desugar(program: &Program) -> Program {
         .iter()
         .any(|r| matches!(&r.guard, Guard::At(l) if l == "end"));
     for r in &program.rules {
-        out.extend(desugar_rule_ops_guarded(
+        let mut sites = Vec::new();
+        out.extend(desugar_rule_ops_sites(
             &r.name,
             &r.effect,
             &r.inv,
             Some(r.guard.clone()),
             &mut ctr,
+            &mut sites,
         ));
+        match_sites.extend(
+            sites
+                .into_iter()
+                .map(|(label, scrutinee)| MatchSite { label, scrutinee }),
+        );
     }
     // Functions compile to unguarded rules at reserved labels. They are not
     // user-visible states and carry no `at()` precondition, so a function can
-    // be called from any program state.
+    // be called from any program state. Sugar-generated labels inside a fn
+    // body keep a reserved `__fn_<name>...`-style prefix so the checker can
+    // still recognize `ret` as belonging to the function.
     for f in &program.fns {
-        out.extend(desugar_rule_ops(
+        let mut sites = Vec::new();
+        let body_rules = desugar_rule_ops_sites(
             &crate::ast::fn_label(&f.name),
             &f.body,
             &None,
+            None,
             &mut ctr,
-        ));
+            &mut sites,
+        );
+        // rewrite generated rule names/labels so they stay under the fn's
+        // reserved prefix: __fn_name__if_1 etc. The entry keeps __fn_name.
+        let fnlbl = crate::ast::fn_label(&f.name);
+        let prefix = format!("{fnlbl}__");
+        let renamed = rename_sugar_labels(body_rules, &prefix, &fnlbl);
+        out.extend(renamed);
+        match_sites.extend(
+            sites
+                .into_iter()
+                .map(|(label, scrutinee)| MatchSite { label, scrutinee }),
+        );
     }
     // Sugar: implicit `start` and `end`.
     if !has_start {
@@ -249,6 +422,7 @@ pub fn desugar(program: &Program) -> Program {
         fns: program.fns.clone(),
         types: program.types.clone(),
         priorities: program.priorities.clone(),
+        matches: match_sites,
     };
     infer_inv(p)
 }
@@ -287,9 +461,10 @@ fn infer_inv(mut p: Program) -> Program {
         };
         for op in &r.effect {
             match op {
-                Op::Alloc2(v, _) | Op::AllocTyped(v, _) | Op::Drop(v) => {
-                    push_kind(&mut inv, &mut seen, v, VarKind::Own)
-                }
+                Op::Alloc2(v, _)
+                | Op::AllocTyped(v, _)
+                | Op::AllocTypedCtor(v, _)
+                | Op::Drop(v) => push_kind(&mut inv, &mut seen, v, VarKind::Own),
                 Op::Move(_, s) => push_kind(&mut inv, &mut seen, s, VarKind::Own),
                 Op::Read(_, s, _) | Op::Write(s, _, _) | Op::WriteNull(s, _) => {
                     push_kind(&mut inv, &mut seen, s, VarKind::Own)
@@ -306,7 +481,7 @@ fn infer_inv(mut p: Program) -> Program {
                     };
                     push_kind(&mut inv, &mut seen, v, k);
                 }
-                Op::Add(v, _) | Op::AddFieldConst(v, _, _) => {
+                Op::Add(v, _) | Op::AddFieldConst(v, _, _) | Op::AddVar(v, _) => {
                     push_kind(&mut inv, &mut seen, v, VarKind::Const)
                 }
                 _ => {}

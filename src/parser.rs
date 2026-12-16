@@ -120,6 +120,8 @@ fn lex(src: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
                     "type" => Some("type"),
                     "priority" => Some("priority"),
                     "len" => Some("len"),
+                    "is" => Some("is"),
+                    "match" => Some("match"),
                     _ => None,
                 };
                 match s.as_str() {
@@ -298,7 +300,7 @@ fn lex(src: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
                 offs.push(off);
             }
             // A bare '&' is the borrow sugar (`y = &x`); '&&' is handled above.
-            c if "(){}[]:;.,=<>!+*-&".contains(c) => {
+            c if "(){}[]:;.,=<>!+*-&|".contains(c) => {
                 chars.next();
                 if c == '+' && chars.peek().map(|(_, c2)| *c2) == Some('=') {
                     chars.next();
@@ -430,7 +432,45 @@ impl Parser {
             fns,
             types,
             priorities,
+            matches: Vec::new(), // filled in by desugar()
         })
+    }
+
+    /// `match x { Circle { … } | Point { … } | _ { … } }` — arms separated by
+    /// `|`, each arm is `Ctor { ops }` or `_ { ops }` (wildcard, at most one).
+    fn parse_match(&mut self) -> PResult<Op> {
+        self.eat_kw("match")?;
+        let scrutinee = self.ident()?;
+        self.eat_punct('{')?;
+        let mut arms: Vec<(Option<String>, Vec<Op>)> = Vec::new();
+        loop {
+            if matches!(self.peek(), Tok::Punct('}')) {
+                break;
+            }
+            let ctor = if matches!(self.peek(), Tok::Ident(s) if s == "_") {
+                self.next();
+                None
+            } else {
+                Some(self.ident()?)
+            };
+            self.eat_punct('{')?;
+            let mut body = Vec::new();
+            while !matches!(self.peek(), Tok::Punct('}')) {
+                body.push(self.parse_op()?);
+                if matches!(self.peek(), Tok::Punct(';')) {
+                    self.next();
+                }
+            }
+            self.eat_punct('}')?;
+            arms.push((ctor, body));
+            if matches!(self.peek(), Tok::Punct('|')) {
+                self.next();
+            } else {
+                break;
+            }
+        }
+        self.eat_punct('}')?;
+        Ok(Op::Match { scrutinee, arms })
     }
 
     /// `fn name(p1: T, …) -> R { ops }` — a function with its own typed body,
@@ -632,18 +672,61 @@ impl Parser {
         }
     }
 
-    /// `type Name = { field: sort, … }` or `type Name = Base { … }` (subtype) —
-    /// sort is int|float|string|bool|sym|@Type|[sort; n]
+    /// `type Name = { field: sort, … }`, `type Name = Base { … }` (subtype),
+    /// or an ADT: `type Name = Variant { … } | Variant2 | …` — sort is
+    /// int|float|string|bool|sym|@Type|[sort; n]
     fn parse_type_decl(&mut self) -> PResult<TypeDecl> {
         self.eat_kw("type")?;
         let name = self.ident()?;
         self.eat_punct('=')?;
-        // optional base type: `type D = B { … }` (D extends B, D <: B)
-        let extends = if matches!(self.peek(), Tok::Ident(_)) {
-            Some(self.ident()?)
-        } else {
-            None
-        };
+        // After `type Name =` we have one of:
+        //   { field: sort, … }                     — anonymous-shape product
+        //   Base { … }                             — product extending Base
+        //   Variant { … } | Variant2 | …           — ADT (sum of constructors)
+        // The Base-vs-Variant ambiguity (`Ident { … }`) resolves after the
+        // first block: a following '|' means the ident was the first variant.
+        if matches!(self.peek(), Tok::Ident(_)) {
+            let first = self.ident()?;
+            let block = self.parse_field_block()?;
+            if matches!(self.peek(), Tok::Punct('|')) {
+                // ADT: `first` was the first constructor
+                let mut variants = vec![(first, block)];
+                while matches!(self.peek(), Tok::Punct('|')) {
+                    self.next();
+                    let vname = self.ident()?;
+                    let fields = if matches!(self.peek(), Tok::Punct('{')) {
+                        self.parse_field_block()?
+                    } else {
+                        Vec::new()
+                    };
+                    variants.push((vname, fields));
+                }
+                return Ok(TypeDecl {
+                    name,
+                    extends: None,
+                    fields: Vec::new(),
+                    variants: Some(variants),
+                });
+            }
+            // product extending `first`
+            return Ok(TypeDecl {
+                name,
+                extends: Some(first),
+                fields: block,
+                variants: None,
+            });
+        }
+        let fields = self.parse_field_block()?;
+        Ok(TypeDecl {
+            name,
+            extends: None,
+            fields,
+            variants: None,
+        })
+    }
+
+    /// `{ field: sort, … }` — a field block (product type or ADT variant payload)
+    fn parse_field_block(&mut self) -> PResult<Vec<(String, FieldSort)>> {
         self.eat_punct('{')?;
         let mut fields = Vec::new();
         loop {
@@ -661,11 +744,7 @@ impl Parser {
             }
         }
         self.eat_punct('}')?;
-        Ok(TypeDecl {
-            name,
-            extends,
-            fields,
-        })
+        Ok(fields)
     }
 
     fn parse_rule(&mut self) -> PResult<Rule> {
@@ -770,6 +849,13 @@ impl Parser {
                     Tok::Kw("notnull") => {
                         g = Guard::And(Box::new(g), Box::new(Guard::NotNull(head)))
                     }
+                    Tok::Kw("is") => {
+                        let ctor = self.ident()?;
+                        g = Guard::And(
+                            Box::new(g),
+                            Box::new(Guard::IsCtor(head, ctor)),
+                        );
+                    }
                     Tok::Punct('Q') => {
                         match self.peek().clone() {
                             Tok::Kw("null") => {
@@ -823,7 +909,7 @@ impl Parser {
                         return Err(self.err_at(
                             &loc,
                             format!(
-                                "bad guard on '{head}': expected ==, !=, <, <=, >, >=, null or notnull, got {}",
+                                "bad guard on '{head}': expected ==, !=, <, <=, >, >=, null, notnull or 'is Ctor', got {}",
                                 tok_desc(&t)
                             ),
                         ))
@@ -932,6 +1018,10 @@ impl Parser {
             match self.next() {
                 Tok::Kw("null") => Guard::IsNull(head),
                 Tok::Kw("notnull") => Guard::NotNull(head),
+                Tok::Kw("is") => {
+                    let ctor = self.ident()?;
+                    Guard::IsCtor(head, ctor)
+                }
                 Tok::Punct('Q') => match self.peek().clone() {
                     Tok::Kw("null") => {
                         self.next();
@@ -975,7 +1065,7 @@ impl Parser {
                     return Err(self.err_at(
                         &loc,
                         format!(
-                            "bad condition atom on '{head}': expected ==, !=, <, <=, >, >=, null or notnull, got {}",
+                            "bad condition atom on '{head}': expected ==, !=, <, <=, >, >=, null, notnull or 'is Ctor', got {}",
                             tok_desc(&t)
                         ),
                     ))
@@ -1044,6 +1134,9 @@ impl Parser {
                     els,
                 });
             }
+            Tok::Kw("match") => {
+                return self.parse_match();
+            }
             Tok::Kw("while") => {
                 self.next();
                 let inv = if matches!(self.peek(), Tok::Punct('[')) {
@@ -1106,7 +1199,12 @@ impl Parser {
                     Tok::Punct('}') | Tok::Punct(';') | Tok::Eof => None,
                     Tok::Ident(s) => {
                         self.next();
-                        Some(RetVal::Var(s))
+                        if matches!(self.peek(), Tok::Punct('.')) {
+                            let f = self.parse_path_tail()?;
+                            Some(RetVal::Field(s, f))
+                        } else {
+                            Some(RetVal::Var(s))
+                        }
                     }
                     Tok::Int(_)
                     | Tok::Float(_)
@@ -1320,8 +1418,14 @@ impl Parser {
                             }
                             Tok::Ident(src) => {
                                 self.next();
-                                let f = self.parse_path_tail()?;
-                                Ok(Op::AddFieldConst(dst, src, f))
+                                if matches!(self.peek(), Tok::Punct('.')) {
+                                    let f = self.parse_path_tail()?;
+                                    Ok(Op::AddFieldConst(dst, src, f))
+                                } else {
+                                    // plain var: dst += src — desugared as a
+                                    // read of a const var into a temp + Add
+                                    Ok(Op::AddVar(dst, src))
+                                }
                             }
                             t => Err(self.err_at(
                                 &loc,
@@ -1417,6 +1521,36 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    #[test]
+    fn adt_decls_and_match_parse() {
+        let p = parse(
+            "type Shape = Circle { r: int } | Point\nrule start { when at(start) => alloc(c, Circle); match c { Circle { c.r = 1 } | Point { } } goto(end) }",
+        )
+        .unwrap();
+        let td = &p.types[0];
+        assert_eq!(td.name, "Shape");
+        let variants = td.variants.as_ref().unwrap();
+        assert_eq!(variants.len(), 2);
+        assert_eq!(variants[0].0, "Circle");
+        assert!(
+            p.rules[0]
+                .effect
+                .iter()
+                .any(|op| matches!(op, Op::Match { .. }))
+        );
+        assert!(p.ctor_of("Circle").is_some());
+    }
+
+    #[test]
+    fn product_type_with_extends_still_parses() {
+        let p = parse(
+            "type B = { v: int }\ntype D = B { extra: string }\nrule s { when at(s) => goto(end) }",
+        )
+        .unwrap();
+        assert!(p.types[1].extends.as_deref() == Some("B"));
+        assert!(p.types[1].variants.is_none());
     }
 
     #[test]

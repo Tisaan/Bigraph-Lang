@@ -47,6 +47,14 @@ extra port. Concretely, all of these block the drop:
 Use-after-free and double-free are therefore **unconstructible states**, not
 runtime errors that happen to be caught: no reaction rule can produce them.
 
+ADT tags live outside this device: an object's variant tag (`alloc(x, Circle)`)
+is immutable heap metadata, not a link port, so it never joins a link and the
+exact-link rule above is unchanged by sum types. `x is C` tests the tag at
+match time; `match x { … }` is dispatch sugar whose arms are guarded by those
+tag tests (z3 proves them pairwise exclusive, and the wildcard arm negates the
+named constructors). Exhaustiveness is a static check, not a runtime one: a
+match that cannot cover some possible variant is rejected before running.
+
 ## 3. The static approximation: link grades
 
 Pattern matching is dynamic; the checker needs the same property *before*

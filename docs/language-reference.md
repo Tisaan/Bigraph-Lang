@@ -16,7 +16,7 @@ use-after-free and double-free are unconstructible, statically *and* dynamically
 ./target/debug/lambda_bigraph run examples/bad-drop-borrow.lb  # rejected, exit 1
 ```
 
-Positive examples exit 0; the `bad-*.lb` files (15 of them) are negative tests and
+Positive examples exit 0; the `bad-*.lb` files (18 of them) are negative tests and
 exit 1 with the static error on stderr. New here? See the
 [tutorial](tutorial.md), [guides](guides.md), and
 [safety model](safety-model.md) in this directory.
@@ -72,9 +72,27 @@ just like `@T` fields. Element sorts can also appear in custom types
 (`type Row = { cells: [int; 8] }`).
 
 Deferred index forms (not implemented): `string`/`sym` keys would be a
-different, map-like type; enum-like values would first need sum types; and a
-generic `Index` protocol would need a trait/type-class story. Arrays stay
-`int`-indexed until one of those is added properly.
+different, map-like type; and a generic `Index` protocol would need a
+trait/type-class story. Arrays stay `int`-indexed until one of those is added
+properly.
+
+**ADTs (sum types):** `type Shape = Circle { r: int } | Square { side: int } | Point`
+declares a sum type whose constructors each carry their own payload fields (a
+variant with no fields is just a name). `alloc(x, Circle)` allocates an object
+tagged with the `Circle` variant. The tag is **immutable heap metadata**: it is
+fixed at `alloc` and never changes, so the §2 exact-link `drop` rule is unchanged.
+`x is Circle` is a guard usable in rule guards and `if`/`while` conditions, and
+`match x { Circle { ops } | Square { ops } | _ { ops } }` dispatches on the tag —
+`match` is pure sugar that desugars to guarded dispatch rules (`IsCtor` guards;
+the `_` arm negates the named constructors, so z3 still proves the arms
+mutually exclusive). Exhaustiveness is **checked statically**: the match must
+cover every variant the scrutinee can hold at that point (or have a `_` arm),
+otherwise the program is rejected before running. Field access is
+variant-checked: `c.r` only type-checks on paths where every possible variant
+of `c` declares `r` with a compatible sort. **Width subtyping**: a pointer field
+`@Shape` accepts an object of *any* variant of `Shape` (`examples/bad-adt-ptr.lb`
+shows an unrelated type being rejected); product `extends` depth subtyping is
+unchanged.
 
 **Inferred `inv:`:** if a rule omits `inv:`, the desugarer infers it from op usage —
 `alloc`/`drop`/`move`/`read`/`write` on `x` → `x:own`; `borrow(y,x)` → `y:ref, x:own`;
@@ -89,6 +107,7 @@ some rule in the program borrows it. Explicit `inv:` still wins when present.
 | `x == null` / `x != null` | `x` is null / not null (also `x.field`) |
 | `x < n`, `x <= n`, `x > n`, `x >= n` | numeric comparison (z3-checked) |
 | `x == lit` / `x != lit` | equality with a literal of any sort (`=` alone is assignment in effects) |
+| `x is Ctor` | ADT variant test (`alloc(x, Ctor)` tagged `x`; z3 tag atoms are pairwise exclusive) |
 
 Guards on the same `at(label)` must be mutually exclusive (checked with z3) —
 **or** disambiguated by an explicit priority directive (§9.5):
@@ -112,6 +131,7 @@ required between rules at the *same* priority level — so a catch-all
 | `ret` / `ret v` | return from the function, optionally binding `v` in the caller's `dst` |
 | `alloc(x, f1, f2, …)` | allocate an anonymous-shape object, `x` becomes the owning handle |
 | `alloc(x, T)` | allocate an object of **custom type `T`** (declared with `type T = { f: sort, … }`) |
+| `alloc(x, Circle)` | allocate an object of **ADT variant `Circle`** (declared in `type Shape = Circle { … } | …`) |
 | `borrow(y, x)` or `y = &x` | shared borrow: joins `y`'s link with `x`'s (grade 1 → ω) |
 | `read(y, x, f)` — `y = x.f` | read a field; multi-hop paths (`h.next.val`) walk pointer links. Data fields copy the value; **pointer fields (`@T`) yield a `ref`** bound to the target's link |
 | `write(x, f, y)` / `x.f = y` / `x.f = <lit>` / `x.f = null` | write a field; on a pointer field, `x.f = y` joins the field port into `y`'s link (a real edge); `= null` clears it. Data fields are **sort-checked** against the type declaration (statically and at runtime) |
@@ -120,7 +140,9 @@ required between rules at the *same* priority level — so a catch-all
 | `drop(x)` | free — **only legal when the link is exactly `{own(x), selfOf}`** |
 | `x = lit` | assign a value: `42`, `2.5`, `"str"`, `true`, `'sym`, `@label` |
 | `x += n` | numeric add |
+| `x += y` | add another variable |
 | `x += h.next.val` | sugar: add a (data) field |
+| `match x { C { … } \| _ { … } }` | **sugar** — desugars to `x is C` guarded dispatch rules; checked exhaustive statically |
 | `if (cond) { … } else { … }` | **sugar** — desugars to guarded dispatch rules |
 | `while [inv: …] (cond) { … }` | **sugar** — desugars to a self-referential rule; `inv:` optional |
 
@@ -202,6 +224,10 @@ explicit `inv:` overrides the inference.
 | `examples/bad-priority-unknown.lb` | **rejected statically**: priority names a nonexistent rule |
 | `examples/bad-priority-wrong-label.lb` | **rejected statically**: priority lists a rule under the wrong label |
 | `examples/array-basics.lb` | **fixed-size arrays**: `alloc(a, [int; 4])`, literal/variable `int` indices, `len(a)`, and a `[@Box; 2]` pointer array |
+| `examples/adt-shapes.lb` | **ADTs (sum types)**: `type Shape = Circle {…} | Square {…} | Point`, `alloc(x, Circle)`, `x is Circle` guards, statically-exhaustive `match`, `@Shape` width subtyping, acc = 21 |
+| `examples/bad-adt-ptr.lb` | **rejected statically**: `@Shape` field assigned an object of unrelated type `Other` (width subtyping is by ADT, not by name) |
+| `examples/bad-adt-nonexhaustive.lb` | **rejected statically**: `match` missing the `Point` arm and no `_` — non-exhaustive match |
+| `examples/bad-adt-field.lb` | **rejected statically**: reading `c.side` in the `Circle` arm — variant `Circle` declares no `side` |
 
 ## Architecture
 

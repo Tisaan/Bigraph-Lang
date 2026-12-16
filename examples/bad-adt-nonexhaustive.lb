@@ -1,0 +1,22 @@
+// NEGATIVE (compile-time): match on a Shape without a Point arm and no
+// wildcard is not exhaustive — rejected statically.
+
+type Shape = Circle { r: int } | Square { side: int } | Point
+
+type Shape2 = Circle { r: int } | Square { side: int } | Point
+
+fn pick2(c: own) -> int {
+  n = 0;
+  match c {
+    Circle { n = c.r; ret n }
+    | Square { n = c.side; ret n }
+  }
+  ret 0
+}
+
+rule start {
+  when at(start)
+  => alloc(c, Circle); c.r = 1;
+     n = call(pick2, c);
+     goto(end)
+}

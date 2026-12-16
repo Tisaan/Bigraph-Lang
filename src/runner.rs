@@ -45,11 +45,19 @@ impl Runner {
         n
     }
 
-    /// Declared sort of field `f` of the object behind obj_id, if the object
-    /// has a custom type declaring it (effective fields incl. inherited ones).
-    /// Uses the optimization layer's cached field lists.
+    /// Declared sort of field `f` of the object behind obj_id: ADT variant
+    /// payload fields when the object is tagged, else the product type's
+    /// effective fields (incl. inherited ones). Cached field lists.
     fn field_sort_of(&self, index: &ProgramIndex, obj_id: Name, f: &str) -> Option<FieldSort> {
-        let tname = self.heap.objs.get(&obj_id)?.type_name.as_ref()?;
+        let obj = self.heap.objs.get(&obj_id)?;
+        if let Some((adt, variant)) = &obj.tag {
+            return index
+                .variant_fields(adt, variant)
+                .iter()
+                .find(|(n, _)| n == f)
+                .map(|(_, s)| s.clone());
+        }
+        let tname = obj.type_name.as_ref()?;
         index
             .effective_fields(tname)
             .iter()
@@ -294,6 +302,13 @@ impl Runner {
                 self.heap.get_value(n) == Some(val)
             }
             Guard::Ne(v, val) => !self.eval_guard(index, &Guard::Eq(v.clone(), val.clone())),
+            Guard::IsCtor(v, c) => {
+                let n = self.var_num(v);
+                match self.heap.tag_of_var(n) {
+                    Some((_, variant)) => &variant == c,
+                    None => false, // not an ADT object (or null) → test fails
+                }
+            }
             Guard::Not(inner) => !self.eval_guard(index, inner),
         }
     }
@@ -468,6 +483,13 @@ impl Runner {
                         _ => value = self.heap.get_value(src).cloned(),
                     }
                 }
+                RetVal::Field(obj, field) => {
+                    let sn = self.var_num(obj);
+                    let v = self.heap.resolve_field(sn, field).cloned().ok_or_else(|| {
+                        format!("ret {obj}.{field}: field holds no value (null or pointer)")
+                    })?;
+                    value = Some(v);
+                }
             }
         }
 
@@ -514,6 +536,9 @@ impl Runner {
         next_pc: &mut (String, usize),
     ) -> Result<(), String> {
         match op {
+            Op::Match { .. } => {
+                return Err("internal: match sugar op reached the runner (desugar first)".into());
+            }
             Op::Goto(l) => *next_pc = (l.clone(), 0),
             Op::GotoVar(x) => {
                 let n = self.var_num(x);
@@ -576,6 +601,25 @@ impl Runner {
                     .collect();
                 self.heap.alloc_typed(n, fields, Some(tname.clone()));
             }
+            Op::AllocTypedCtor(v, ctor) => {
+                let Some((adt, variant)) = index.ctor_of(ctor) else {
+                    return Err(format!(
+                        "alloc({v}, {ctor}): '{ctor}' is not a declared type or ADT constructor"
+                    ));
+                };
+                let n = self.var_num(v);
+                let fields: Vec<String> = index
+                    .variant_fields(adt, variant)
+                    .iter()
+                    .map(|(f, _)| f.clone())
+                    .collect();
+                self.heap.alloc_tagged(
+                    n,
+                    fields,
+                    Some(variant.to_string()),
+                    Some((adt.to_string(), variant.to_string())),
+                );
+            }
             Op::AllocArray(v, sort) => {
                 let FieldSort::Array(elem, len) = sort else {
                     return Err(format!("alloc({v}, {}): expected [sort; n]", sort.name()));
@@ -624,7 +668,7 @@ impl Runner {
                     }
                     if let Some(o) = self.heap.obj_of_var(sn)
                         && let Some(t) = self.heap.objs.get(&o).and_then(|ob| ob.type_name.clone())
-                        && !index.is_subtype(&t, &pt)
+                        && !index.object_matches_ptr(&t, &pt)
                     {
                         return Err(format!(
                             "{arr}[{i}] = {src}: element expects @{pt}, but {src} holds {t}"
@@ -722,7 +766,7 @@ impl Runner {
                         .obj_of_var(sn)
                         .and_then(|o| self.heap.objs.get(&o).and_then(|ob| ob.type_name.clone()));
                     if let Some(tname) = src_type
-                        && !index.is_subtype(&tname, &pt)
+                        && !index.object_matches_ptr(&tname, &pt)
                     {
                         return Err(format!(
                             "write {dst}.{f} = {src}: field '{last_seg}' expects @{pt} (or a subtype) but {src} holds an object of type {tname}"
@@ -821,6 +865,27 @@ impl Runner {
                 let add = val.as_num().ok_or_else(|| {
                     format!("add {v} += {val:?}: rhs must be a number (int or float)")
                 })?;
+                let sum = cur + add;
+                let new = if sum.fract() == 0.0 && sum.abs() < 9.0e15 {
+                    Value::Int(sum as i64)
+                } else {
+                    Value::Float(sum)
+                };
+                self.heap.set_value(n, new);
+            }
+            Op::AddVar(v, src) => {
+                let n = self.var_num(v);
+                let sn = self.var_num(src);
+                let cur = self
+                    .heap
+                    .get_value(n)
+                    .and_then(|x| x.as_num())
+                    .unwrap_or(0.0);
+                let add = self
+                    .heap
+                    .get_value(sn)
+                    .and_then(|x| x.as_num())
+                    .ok_or_else(|| format!("add {v} += {src}: {src} holds no numeric value"))?;
                 let sum = cur + add;
                 let new = if sum.fract() == 0.0 && sum.abs() < 9.0e15 {
                     Value::Int(sum as i64)

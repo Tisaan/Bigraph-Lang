@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.1 — 2026-12-15
+## 0.2.1 — 2026-12-16
 
 Breaking change: functions are independent of rules.
 
@@ -18,9 +18,18 @@ Breaking change: functions are independent of rules.
 - Fixed-size arrays `[T; n]`: `alloc(a, [int; 4])`, `a[i]` read/write,
   `a[i] = null` for pointer elements, `len(a)`. Indices are `int` only;
   literal indices are bounds-checked statically and all accesses are checked
-  by the runtime matcher. `string`/`sym` keys, enum-like values and a generic
-  `Index` protocol are recorded as deferred.
-- Verified: 16 unit tests, 6-case suite, 25 examples.
+  by the runtime matcher. `string`/`sym` keys and a generic `Index` protocol
+  are recorded as deferred.
+- ADTs (sum types): `type Shape = Circle { r: int } | Square { side: int } | Point`.
+  `alloc(x, Circle)` tags the new object with the immutable variant `Circle`
+  (heap metadata; the exact-link `drop` rule is unchanged). `x is Circle` is a
+  guard (rules and `if`/`while` conditions); `match x { Circle { … } | _ { … } }`
+  desugars to `IsCtor`-guarded dispatch rules (the `_` arm negates the named
+  constructors, so z3 exclusivity still holds) and is checked **statically
+  exhaustive**. Field access is variant-checked (every possible variant must
+  declare the field). `@Shape` accepts any variant of the ADT (width subtyping);
+  product `extends` depth subtyping is unchanged. `x += y` (variable rhs) added.
+- Verified: 20 unit tests, 6-case suite, 29 examples.
 
 ## 0.2.0 — 2026-12-15
 

@@ -23,7 +23,12 @@ pub struct Obj {
     pub id: Name,
     pub fields: Vec<String>,
     /// Custom type name, if allocated via `alloc(x, T)`.
+    /// For an ADT constructor `alloc(x, Circle)` this holds the VARIANT name
+    /// (`Circle`); the ADT name is recoverable from the program.
     pub type_name: Option<String>,
+    /// ADT constructor tag, if allocated via `alloc(x, C)` where `C` is a
+    /// variant of a sum type. Immutable after allocation.
+    pub tag: Option<(String, String)>, // (adt, variant)
     /// Array element sort and length, if this is `[T; n]`.
     pub array: Option<(FieldSort, usize)>,
 }
@@ -114,6 +119,13 @@ impl Heap {
             }
         }
         None
+    }
+
+    /// ADT tag (adt, variant) of the object behind var, if any.
+    pub fn tag_of_var(&self, var: Name) -> Option<(String, String)> {
+        self.obj_of_var(var)
+            .and_then(|id| self.objs.get(&id))
+            .and_then(|o| o.tag.clone())
     }
 
     /// If field `f` of obj `obj_id` is a pointer field joined to a live
@@ -244,12 +256,24 @@ impl Heap {
         self.alloc_typed(var, fields, None)
     }
 
-    /// Allocate an object, optionally of a named custom type.
+    /// Allocate an object, optionally of a named custom type. For an ADT
+    /// constructor, `type_name` is the variant name and `tag` = (adt, variant).
     pub fn alloc_typed(
         &mut self,
         var: Name,
         fields: Vec<String>,
         type_name: Option<String>,
+    ) -> Name {
+        self.alloc_tagged(var, fields, type_name, None)
+    }
+
+    /// Allocate an object with an optional ADT tag (immutable constructor).
+    pub fn alloc_tagged(
+        &mut self,
+        var: Name,
+        fields: Vec<String>,
+        type_name: Option<String>,
+        tag: Option<(String, String)>,
     ) -> Name {
         let id = self.fresh();
         self.objs.insert(
@@ -258,6 +282,7 @@ impl Heap {
                 id,
                 fields: fields.clone(),
                 type_name,
+                tag,
                 array: None,
             },
         );
@@ -280,6 +305,7 @@ impl Heap {
                 id,
                 fields: fields.clone(),
                 type_name: None,
+                tag: None,
                 array: Some((elem, len)),
             },
         );
@@ -514,6 +540,12 @@ impl Heap {
                 let e = objs.entry(*id).or_insert_with(|| o.clone());
                 if e.type_name.is_none() {
                     e.type_name = o.type_name.clone();
+                }
+                if e.tag.is_none() {
+                    e.tag = o.tag.clone();
+                }
+                if e.array.is_none() {
+                    e.array = o.array.clone();
                 }
                 for f in &o.fields {
                     if !e.fields.contains(f) {

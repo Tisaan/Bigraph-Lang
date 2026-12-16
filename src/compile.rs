@@ -185,7 +185,8 @@ fn guard_truth_in(g: &Guard, label: &str, facts: &Facts) -> Option<bool> {
             })
         }),
         // Nullness and field paths are dynamic state, not literal facts.
-        Guard::IsNull(_) | Guard::NotNull(_) => None,
+        // Neither is the ADT tag (heap metadata, not a scalar literal).
+        Guard::IsNull(_) | Guard::NotNull(_) | Guard::IsCtor(_, _) => None,
     }
 }
 
@@ -198,7 +199,7 @@ fn guard_reads(g: &Guard, vars: &mut HashSet<String>, fields: &mut HashSet<Strin
             guard_reads(b, vars, fields);
         }
         Guard::Not(inner) => guard_reads(inner, vars, fields),
-        Guard::Eq(v, _) | Guard::Ne(v, _) | Guard::Cmp(v, _, _) => {
+        Guard::Eq(v, _) | Guard::Ne(v, _) | Guard::Cmp(v, _, _) | Guard::IsCtor(v, _) => {
             vars.insert(v.clone());
         }
         Guard::IsNull(p) | Guard::NotNull(p) => {
@@ -221,10 +222,12 @@ fn effect_writes(effects: &[Op], vars: &mut HashSet<String>, fields: &mut HashSe
             Op::Set(v, _)
             | Op::Add(v, _)
             | Op::AddFieldConst(v, _, _)
+            | Op::AddVar(v, _)
             | Op::Read(v, _, _)
             | Op::MoveField(v, _, _)
             | Op::Alloc2(v, _)
             | Op::AllocTyped(v, _)
+            | Op::AllocTypedCtor(v, _)
             | Op::Drop(v)
             | Op::Borrow(v, _) => {
                 vars.insert(v.clone());
@@ -343,10 +346,12 @@ fn transfer(program: &Program, effects: &[Op], facts: &mut Facts) -> Transfer {
             // would prevent the fixpoint from converging.
             Op::Add(v, _)
             | Op::AddFieldConst(v, _, _)
+            | Op::AddVar(v, _)
             | Op::Read(v, _, _)
             | Op::MoveField(v, _, _)
             | Op::Alloc2(v, _)
             | Op::AllocTyped(v, _)
+            | Op::AllocTypedCtor(v, _)
             | Op::AllocArray(v, _)
             | Op::Drop(v) => {
                 facts.lit.remove(v);
@@ -363,7 +368,8 @@ fn transfer(program: &Program, effects: &[Op], facts: &mut Facts) -> Transfer {
             | Op::WriteLit(_, _, _)
             | Op::WriteNull(_, _)
             | Op::If { .. }
-            | Op::While { .. } => {}
+            | Op::While { .. }
+            | Op::Match { .. } => {}
         }
     }
     out
