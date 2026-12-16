@@ -62,6 +62,20 @@ function value (`fn add`) carries that signature, so `call *cb` is statically
 checked even when the target is chosen at runtime. The old `fn f = label` form
 is a **breaking error**.
 
+**Arrays:** `alloc(a, [int; 4])` allocates a fixed-size array. Indices must be
+`int` (literals or variables); literal indices are bounds-checked statically and
+all indices are checked by the runtime matcher, so out-of-bounds access cannot
+match. `v = a[i]`, `a[i] = v`, `a[i] = null` (pointer arrays) and `n = len(a)`
+are the operations. An array is an ordinary `own` handle; `[@T; n]` elements are
+real link edges, accept subtypes of `T` and block `drop` of a pointed-to object
+just like `@T` fields. Element sorts can also appear in custom types
+(`type Row = { cells: [int; 8] }`).
+
+Deferred index forms (not implemented): `string`/`sym` keys would be a
+different, map-like type; enum-like values would first need sum types; and a
+generic `Index` protocol would need a trait/type-class story. Arrays stay
+`int`-indexed until one of those is added properly.
+
 **Inferred `inv:`:** if a rule omits `inv:`, the desugarer infers it from op usage —
 `alloc`/`drop`/`move`/`read`/`write` on `x` → `x:own`; `borrow(y,x)` → `y:ref, x:own`;
 `x = lit` → `x:const` (or `x:label` for `@lit`); and every own var is `1` (linear) unless
@@ -187,6 +201,7 @@ explicit `inv:` overrides the inference.
 | `examples/bad-priority-overlap.lb` | **rejected statically**: overlapping guards at the *same* priority level (no directive separates them) |
 | `examples/bad-priority-unknown.lb` | **rejected statically**: priority names a nonexistent rule |
 | `examples/bad-priority-wrong-label.lb` | **rejected statically**: priority lists a rule under the wrong label |
+| `examples/array-basics.lb` | **fixed-size arrays**: `alloc(a, [int; 4])`, literal/variable `int` indices, `len(a)`, and a `[@Box; 2]` pointer array |
 
 ## Architecture
 
@@ -249,6 +264,7 @@ so examples actually compute — see `examples/compute.lb` (`acc` ends at 6).
 - `inv:` inference is per-rule, not a real loop-invariant fixpoint (v2 item).
 - Custom types support nominal **subtyping** via `extends` (checked
   statically and at runtime); there is no structural typing yet. Pointer
-  fields support single edges (no arrays `T[n]`).
+  fields support single edges; fixed-size `int`-indexed arrays `[T; n]` are
+  supported, but map-like `string`/`sym` indexing is not.
 - No I/O, no concurrency, no bounds safety (`obj[n]`), no cycle GC.
 - The Rocq machine-checked proof of the core calculus is not done yet (see §10 of the idea doc).

@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 pub type Name = u32;
 
 /// D-sorted data value stored on cnst ports (§1, extended 2026-12-11).
-pub use crate::ast::Value;
+pub use crate::ast::{FieldSort, Value};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Port {
@@ -24,6 +24,8 @@ pub struct Obj {
     pub fields: Vec<String>,
     /// Custom type name, if allocated via `alloc(x, T)`.
     pub type_name: Option<String>,
+    /// Array element sort and length, if this is `[T; n]`.
+    pub array: Option<(FieldSort, usize)>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -256,6 +258,7 @@ impl Heap {
                 id,
                 fields: fields.clone(),
                 type_name,
+                array: None,
             },
         );
         self.new_link_with([Port::Own(var), Port::SelfOf(id)]);
@@ -264,6 +267,72 @@ impl Heap {
         }
         self.frame_mut().owns.insert(var);
         id
+    }
+
+    /// Allocate a fixed-size array. Element places are `Field(id, "i")` ports
+    /// (one link each), so pointer arrays reuse the ordinary link graph.
+    pub fn alloc_array(&mut self, var: Name, elem: FieldSort, len: usize) -> Name {
+        let id = self.fresh();
+        let fields: Vec<String> = (0..len).map(|i| i.to_string()).collect();
+        self.objs.insert(
+            id,
+            Obj {
+                id,
+                fields: fields.clone(),
+                type_name: None,
+                array: Some((elem, len)),
+            },
+        );
+        self.new_link_with([Port::Own(var), Port::SelfOf(id)]);
+        for f in &fields {
+            self.new_link_with([Port::Field(id, f.clone())]);
+        }
+        self.frame_mut().owns.insert(var);
+        id
+    }
+
+    /// Length of an array object (None for ordinary objects).
+    pub fn array_len(&self, var: Name) -> Option<usize> {
+        self.obj_of_var(var)
+            .and_then(|id| self.objs.get(&id))
+            .and_then(|o| o.array.as_ref().map(|(_, n)| *n))
+    }
+
+    fn array_obj_and_index(&self, var: Name, i: i64) -> Result<(Name, String), String> {
+        let id = self.obj_of_var(var).ok_or("array is null or dangling")?;
+        let len = self
+            .objs
+            .get(&id)
+            .and_then(|o| o.array.as_ref().map(|(_, n)| *n))
+            .ok_or("variable is not an array")?;
+        if i < 0 || i as usize >= len {
+            return Err(format!("array index {i} out of bounds (len {len})"));
+        }
+        Ok((id, i.to_string()))
+    }
+
+    /// Read a data-array element. `None` means unwritten.
+    pub fn array_get(&self, var: Name, i: i64) -> Result<Option<&Value>, String> {
+        let (id, key) = self.array_obj_and_index(var, i)?;
+        Ok(self.read_field(id, &key))
+    }
+
+    pub fn array_set(&mut self, var: Name, i: i64, v: Value) -> Result<(), String> {
+        let (id, key) = self.array_obj_and_index(var, i)?;
+        self.write_field(id, &key, v);
+        Ok(())
+    }
+
+    pub fn array_set_ptr(&mut self, var: Name, i: i64, target: Name) -> Result<(), String> {
+        let (id, key) = self.array_obj_and_index(var, i)?;
+        self.set_ptr_field(id, &key, target);
+        Ok(())
+    }
+
+    pub fn array_clear_ptr(&mut self, var: Name, i: i64) -> Result<(), String> {
+        let (id, key) = self.array_obj_and_index(var, i)?;
+        self.clear_ptr_field(id, &key);
+        Ok(())
     }
 
     /// The §2 drop rule: the link must be EXACTLY {own(x), selfOf(s)} —

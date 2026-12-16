@@ -85,7 +85,8 @@ fires and exclusivity is only required within the same priority level
 
 ## 6. What is *not* guaranteed (v1 limits)
 
-- No I/O, no concurrency, no arrays `obj[n]` / bounds checks, no cycle GC
+- No I/O, no concurrency, no resizable arrays (fixed `[T; n]` with `int`
+  indices and matcher-enforced bounds is supported), no cycle GC
   (cycles of pointer fields leak — every edge is a link port, so the exact-link
   rule refuses to free them; that's deliberate: freeing would create dangling
   `Field` ports).

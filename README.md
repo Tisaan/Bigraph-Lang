@@ -19,7 +19,7 @@ exactly `{own(x), selfOf(s)}`. Use-after-free and double-free are therefore
 | [`docs/`](docs/) | **start here**: [tutorial](docs/tutorial.md) (9 steps), [guides](docs/guides.md) (task recipes), [safety model](docs/safety-model.md) |
 | [`ideas/bigraph-memory-safety.md`](ideas/bigraph-memory-safety.md) | the full design doc: core calculus, safety theorems, pattern types, restriction set, SMT division of labor, rule-based control flow, build plan |
 | [`src/`](src/) | working Rust prototype: parser, static checker (z3), bigraph heap, dynamic runner; [language reference](docs/language-reference.md) |
-| `examples/*.lb` | 24 runnable programs, incl. 15 negative tests (exit 1) |
+| `examples/*.lb` | 25 runnable programs, incl. 15 negative tests (exit 1) |
 
 ## Quick start
 
@@ -58,14 +58,16 @@ rule priorities (`priority lbl: a > b`), compile-time sort checks at joins, a
 dead-state check, and comptime dispatch specialization are implemented — see the
 AS-BUILT log in the idea doc and `src/compile.rs`.
 Not yet done: machine-checked (Rocq) proof of the core calculus, SMT-inferred loop
-invariants, I/O, concurrency, arrays/bounds, cycle GC. See §10 of the idea doc and
+invariants, I/O, concurrency, resizable arrays (fixed-size `[T; n]` with `int`
+indices and matcher-enforced bounds exist), cycle GC. See §10 of the idea doc and
 `docs/language-reference.md` → Known v1 limitations.
 
 ## Releases
 
 - **v0.2.1** (2026-12-15) — **breaking**: `fn f = label` is an error; functions
   are independent declarations with typed parameters, returns and `dst = call(...)`
-  / `call *cb(...)`.
+  / `call *cb(...)`. Also adds fixed-size `int`-indexed arrays `[T; n]` with
+  matcher-enforced bounds.
 - **v0.2.0** (2026-12-15) — comptime path specialization: literal-fact dispatch
   pruning, direct dispatch, static indirect control flow, pinned selection,
   priority-ordered/CSE guard evaluation and Z3 dead-branch pruning. See

@@ -123,6 +123,8 @@ pub enum FieldSort {
     /// target object's link, so `h.next = t` makes a real edge and
     /// `h.next = null` / `h.next != null` guards work on it.
     Ptr(String),
+    /// Fixed-size array of an element sort (`[int; 4]`, `[@T; 8]`).
+    Array(Box<FieldSort>, usize),
 }
 
 impl FieldSort {
@@ -134,6 +136,7 @@ impl FieldSort {
             FieldSort::Bool => "bool".into(),
             FieldSort::Sym => "sym".into(),
             FieldSort::Ptr(t) => format!("@{t}"),
+            FieldSort::Array(elem, n) => format!("[{}, {n}]", elem.name()),
         }
     }
 
@@ -270,6 +273,13 @@ pub enum Guard {
     Ne(String, Value),
 }
 
+/// An array index: an `int` variable or an `int` literal.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Index {
+    Var(String),
+    Lit(i64),
+}
+
 /// A call argument: a variable of the caller's frame or a literal value.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Arg {
@@ -337,10 +347,34 @@ pub enum Op {
     },
     /// `ret` / `ret v` — pop frame, optionally binding a result in the caller.
     Ret(Option<RetVal>),
-    Alloc2(String, Vec<String>),  // alloc(x, f1, f2, …) — anonymous shape
-    AllocTyped(String, String),   // alloc(x, T) — object of custom type T
-    Borrow(String, String),       // y := &x
-    Read(String, String, String), // y := x.field
+    Alloc2(String, Vec<String>), // alloc(x, f1, f2, …) — anonymous shape
+    AllocTyped(String, String),  // alloc(x, T) — object of custom type T
+    AllocArray(String, FieldSort), // alloc(x, [T; n]) — fixed-size array
+    ArrayRead {
+        dst: String,
+        arr: String,
+        idx: Index,
+    }, // v = a[i]
+    ArrayWrite {
+        arr: String,
+        idx: Index,
+        src: String,
+    }, // a[i] = v
+    ArrayWriteLit {
+        arr: String,
+        idx: Index,
+        val: Value,
+    },
+    ArrayWriteNull {
+        arr: String,
+        idx: Index,
+    },
+    ArrayLen {
+        dst: String,
+        arr: String,
+    }, // n = len(a)
+    Borrow(String, String),            // y := &x
+    Read(String, String, String),      // y := x.field
     Write(String, String, String), // x.field := y (data field, or pointer field if the type says @T)
     WriteLit(String, String, Value), // x.field := <literal> (sugar)
     WriteNull(String, String),     // x.field := null (pointer field)

@@ -38,6 +38,8 @@ pub struct Summary {
     /// equal). The abstract heap is NOT joined at merges, so this map is the
     /// fallback for resolving a var's object type at a join point.
     pub types: HashMap<String, String>,
+    /// var -> (element sort, length) for array handles (join = keep-if-equal)
+    pub arrays: HashMap<String, (FieldSort, usize)>,
     pub heap: Heap,
 }
 
@@ -119,17 +121,15 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
             }
         }
     }
-    // field sorts referencing types must name a declared type
+    // field (and array element) sorts referencing types must name a declared type
     for td in &program.types {
         for (f, s) in &td.fields {
-            if let FieldSort::Ptr(pt) = s
-                && program.type_decl(pt).is_none()
-            {
-                errors.push(format!(
-                    "type {}: field '{f}: @{pt}' references unknown type '{pt}'",
-                    td.name
-                ));
-            }
+            check_sort_refs(
+                program,
+                s,
+                &format!("type {}: field '{f}'", td.name),
+                &mut errors,
+            );
         }
     }
 
@@ -498,6 +498,11 @@ fn join(a: &Summary, b: &Summary) -> Summary {
             out.types.insert(k.clone(), v.clone());
         }
     }
+    for (k, v) in a.arrays.iter() {
+        if b.arrays.get(k) == Some(v) {
+            out.arrays.insert(k.clone(), v.clone());
+        }
+    }
     // lit: keep only if present and equal in both
     out.lit = a
         .lit
@@ -539,6 +544,16 @@ fn seed_inv(ctx: &mut Summary, inv: &[InvConstraint]) {
                 }
             }
         }
+    }
+}
+
+fn check_sort_refs(program: &Program, sort: &FieldSort, where_: &str, errors: &mut Vec<String>) {
+    match sort {
+        FieldSort::Ptr(pt) if program.type_decl(pt).is_none() => errors.push(format!(
+            "{where_}: sort @{pt} references unknown type '{pt}'"
+        )),
+        FieldSort::Array(elem, _) => check_sort_refs(program, elem, where_, errors),
+        _ => {}
     }
 }
 
@@ -681,6 +696,51 @@ fn verify_inv(ctx: &mut Summary, inv: &[InvConstraint], rule: &str, errors: &mut
 /// int widening into float (same rule as data-field writes).
 fn sort_fits(want: Sort, got: Sort) -> bool {
     want == got || (want == Sort::Float && matches!(got, Sort::Int | Sort::Num))
+}
+
+fn elem_sort(fs: &FieldSort) -> Sort {
+    match fs {
+        FieldSort::Int => Sort::Int,
+        FieldSort::Float => Sort::Float,
+        FieldSort::Str => Sort::Str,
+        FieldSort::Bool => Sort::Bool,
+        FieldSort::Sym => Sort::Sym,
+        FieldSort::Ptr(_) | FieldSort::Array(_, _) => Sort::Top,
+    }
+}
+
+/// Array indices must be `int`; literal (or statically known) indices are also
+/// bounds-checked here. Variable indices keep the matcher's runtime check.
+fn check_array_index(ctx: &Summary, idx: &Index, len: usize) -> Result<(), String> {
+    let known = match idx {
+        Index::Lit(i) => Some(*i),
+        Index::Var(v) => {
+            let sort = ctx
+                .sorts
+                .get(v)
+                .copied()
+                .or_else(|| ctx.lit.get(v).map(Sort::of_value))
+                .ok_or_else(|| {
+                    format!("array index '{v}' has no static sort — assign an int first")
+                })?;
+            if sort != Sort::Int {
+                return Err(format!(
+                    "array index '{v}' has sort {}, expected int",
+                    sort.name()
+                ));
+            }
+            match ctx.lit.get(v) {
+                Some(Value::Int(i)) => Some(*i),
+                _ => None,
+            }
+        }
+    };
+    if let Some(i) = known
+        && (i < 0 || i as usize >= len)
+    {
+        return Err(format!("array index {i} out of bounds (len {len})"));
+    }
+    Ok(())
 }
 
 /// Apply a call's signature to the caller's abstract state: check arguments,
@@ -989,6 +1049,140 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             ctx.alive.insert(v.clone());
             Ok(())
         }
+        Op::AllocArray(v, sort) => {
+            let FieldSort::Array(elem, len) = sort else {
+                return Err(format!("alloc({v}, {:?}): expected [sort; n]", sort.name()));
+            };
+            let n = ctx.var_num(v, VarKind::Own);
+            if ctx.heap.obj_of_var(n).is_none() {
+                ctx.heap.alloc_array(n, (**elem).clone(), *len);
+            }
+            ctx.arrays.insert(v.clone(), ((**elem).clone(), *len));
+            ctx.types.remove(v);
+            ctx.grades.insert(v.clone(), 1);
+            ctx.alive.insert(v.clone());
+            Ok(())
+        }
+        Op::ArrayLen { dst, arr } => {
+            let len = ctx
+                .arrays
+                .get(arr)
+                .map(|(_, n)| *n)
+                .ok_or_else(|| format!("len({arr}): {arr} is not an array"))?;
+            let n = ctx.var_num(dst, VarKind::Const);
+            let value = Value::Int(len as i64);
+            ctx.heap.set_value(n, value.clone());
+            ctx.lit.insert(dst.clone(), value);
+            ctx.sorts.insert(dst.clone(), Sort::Int);
+            Ok(())
+        }
+        Op::ArrayRead { dst, arr, idx } => {
+            let (elem, len) = ctx
+                .arrays
+                .get(arr)
+                .cloned()
+                .ok_or_else(|| format!("{arr}[i]: {arr} is not an array"))?;
+            check_array_index(ctx, idx, len)?;
+            if ctx.grade_of_var(arr) == 0 {
+                return Err(format!("{arr}[i]: {arr} is null — allocate it first"));
+            }
+            match elem {
+                FieldSort::Ptr(_) => {
+                    ctx.var_num(dst, VarKind::Ref); // pointer element yields a ref
+                }
+                fs => {
+                    ctx.sorts.insert(dst.clone(), elem_sort(&fs));
+                    ctx.lit.remove(dst);
+                }
+            }
+            Ok(())
+        }
+        Op::ArrayWrite { arr, idx, src } => {
+            let (elem, len) = ctx
+                .arrays
+                .get(arr)
+                .cloned()
+                .ok_or_else(|| format!("{arr}[i] = {src}: {arr} is not an array"))?;
+            check_array_index(ctx, idx, len)?;
+            if ctx.grade_of_var(arr) == 0 {
+                return Err(format!("{arr}[i] = {src}: {arr} is null"));
+            }
+            let sn = ctx.var_num(src, VarKind::Own);
+            match elem {
+                FieldSort::Ptr(pt) => {
+                    if ctx.grade_of_var(src) == 0 {
+                        return Err(format!(
+                            "{arr}[i] = {src}: pointer element needs a live object"
+                        ));
+                    }
+                    if let Some(t) = type_of_var(program, ctx, src)
+                        && !program.is_subtype(&t, &pt)
+                    {
+                        return Err(format!(
+                            "{arr}[i] = {src}: element expects @{pt} (or subtype), but {src} holds {t}"
+                        ));
+                    }
+                    ctx.grades.insert(src.clone(), ctx.grade_of_var(src).max(2));
+                    let _ = sn;
+                }
+                fs => {
+                    let got = ctx
+                        .sorts
+                        .get(src)
+                        .copied()
+                        .or_else(|| ctx.lit.get(src).map(Sort::of_value))
+                        .unwrap_or(Sort::Top);
+                    if !sort_fits(elem_sort(&fs), got) {
+                        return Err(format!(
+                            "{arr}[i] = {src}: element sort {}, source sort {}",
+                            fs.name(),
+                            got.name()
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+        Op::ArrayWriteLit { arr, idx, val } => {
+            let (elem, len) = ctx
+                .arrays
+                .get(arr)
+                .cloned()
+                .ok_or_else(|| format!("{arr}[i] = {val:?}: {arr} is not an array"))?;
+            check_array_index(ctx, idx, len)?;
+            match elem {
+                FieldSort::Ptr(_) => {
+                    return Err(format!(
+                        "{arr}[i] = {val:?}: pointer element needs an object var or null"
+                    ));
+                }
+                fs => {
+                    if !fs.matches_value(val) {
+                        return Err(format!(
+                            "{arr}[i] = {val:?}: element sort {}, value sort {}",
+                            fs.name(),
+                            val.sort_name()
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+        Op::ArrayWriteNull { arr, idx } => {
+            let (elem, len) = ctx
+                .arrays
+                .get(arr)
+                .cloned()
+                .ok_or_else(|| format!("{arr}[i] = null: {arr} is not an array"))?;
+            check_array_index(ctx, idx, len)?;
+            if !matches!(elem, FieldSort::Ptr(_)) {
+                return Err(format!(
+                    "{arr}[i] = null: element is data sort {}, not a pointer",
+                    elem.name()
+                ));
+            }
+            Ok(())
+        }
         Op::Borrow(y, x) => {
             let xn = ctx.var_num(x, VarKind::Own);
             if ctx.heap.link_of(&Port::Own(xn)).is_none() && ctx.grade_of_var(x) == 0 {
@@ -1077,7 +1271,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                             FieldSort::Str => Sort::Str,
                             FieldSort::Bool => Sort::Bool,
                             FieldSort::Sym => Sort::Sym,
-                            FieldSort::Ptr(_) => unreachable!(),
+                            FieldSort::Ptr(_) | FieldSort::Array(_, _) => unreachable!(),
                         };
                         ctx.sorts.insert(dst.clone(), s);
                     }
@@ -1680,6 +1874,25 @@ mod tests {
                 .any(|e| e.contains("drop(h)") && e.contains("alive")),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn arrays_check_bounds_and_index_sort() {
+        let ok = check_src(
+            r#"
+            rule start { when at(start) => alloc(a, [int; 4]); a[0] = 1; i = 2; v = a[i]; n = len(a); goto(end) }
+            "#,
+        );
+        assert!(ok.is_ok(), "{ok:?}");
+
+        let oob =
+            check_src("rule start { when at(start) => alloc(a, [int; 4]); a[4] = 1; goto(end) }");
+        assert!(oob.is_err(), "literal index 4 is out of bounds");
+
+        let wrong_sort = check_src(
+            "rule start { when at(start) => alloc(a, [int; 4]); s = \"x\"; v = a[s]; goto(end) }",
+        );
+        assert!(wrong_sort.is_err(), "array indices must be int");
     }
 
     #[test]

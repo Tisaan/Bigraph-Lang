@@ -15,7 +15,12 @@ Breaking change: functions are independent of rules.
 - Function bodies compile to unguarded rules at reserved labels; the checker
   seeds them from declared parameters. The built-in suite and `call-and-labels`
   / `fn-value` examples were migrated; docs and the design log updated.
-- Verified: 14 unit tests, 6-case suite, 24 examples.
+- Fixed-size arrays `[T; n]`: `alloc(a, [int; 4])`, `a[i]` read/write,
+  `a[i] = null` for pointer elements, `len(a)`. Indices are `int` only;
+  literal indices are bounds-checked statically and all accesses are checked
+  by the runtime matcher. `string`/`sym` keys, enum-like values and a generic
+  `Index` protocol are recorded as deferred.
+- Verified: 16 unit tests, 6-case suite, 25 examples.
 
 ## 0.2.0 — 2026-12-15
 

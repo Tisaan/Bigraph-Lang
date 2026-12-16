@@ -57,6 +57,16 @@ impl Runner {
             .map(|(_, s)| s.clone())
     }
 
+    /// Element sort of an array object, from the heap (arrays have no type name).
+    fn array_elem_sort(&self, obj_id: Name) -> Option<FieldSort> {
+        self.heap
+            .objs
+            .get(&obj_id)?
+            .array
+            .as_ref()
+            .map(|(elem, _)| elem.clone())
+    }
+
     /// Is field `f` of obj_id a pointer field (declared `@T`)?
     fn field_is_ptr(&self, index: &ProgramIndex, obj_id: Name, f: &str) -> bool {
         matches!(
@@ -480,6 +490,20 @@ impl Runner {
         Ok(())
     }
 
+    fn array_index(&mut self, idx: &Index) -> Result<i64, String> {
+        match idx {
+            Index::Lit(i) => Ok(*i),
+            Index::Var(v) => {
+                let n = self.var_num(v);
+                match self.heap.get_value(n) {
+                    Some(Value::Int(i)) => Ok(*i),
+                    Some(other) => Err(format!("array index '{v}' holds {other:?}, not an int")),
+                    None => Err(format!("array index '{v}' has no value")),
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn exec_op(
         &mut self,
@@ -551,6 +575,83 @@ impl Runner {
                     .map(|(f, _)| f.clone())
                     .collect();
                 self.heap.alloc_typed(n, fields, Some(tname.clone()));
+            }
+            Op::AllocArray(v, sort) => {
+                let FieldSort::Array(elem, len) = sort else {
+                    return Err(format!("alloc({v}, {}): expected [sort; n]", sort.name()));
+                };
+                let n = self.var_num(v);
+                self.heap.alloc_array(n, (**elem).clone(), *len);
+            }
+            Op::ArrayLen { dst, arr } => {
+                let n = self.var_num(arr);
+                let len = self
+                    .heap
+                    .array_len(n)
+                    .ok_or_else(|| format!("len({arr}): {arr} is not an array"))?;
+                let d = self.var_num(dst);
+                self.heap.set_value(d, Value::Int(len as i64));
+            }
+            Op::ArrayRead { dst, arr, idx } => {
+                let i = self.array_index(idx)?;
+                let n = self.var_num(arr);
+                // Pointer element: bind dst as a ref to the element's link.
+                let obj = self.heap.obj_of_var(n).ok_or("array is null")?;
+                if let Some(FieldSort::Ptr(_)) = self.array_elem_sort(obj) {
+                    let d = self.var_num(dst);
+                    self.heap
+                        .borrow_field(d, obj, &i.to_string())
+                        .map_err(|e| format!("{arr}[{i}]: {e}"))?;
+                } else {
+                    let v = self
+                        .heap
+                        .array_get(n, i)
+                        .map_err(|e| format!("{arr}[{i}]: {e}"))?
+                        .cloned()
+                        .ok_or_else(|| format!("{arr}[{i}]: element has no value (unwritten)"))?;
+                    let d = self.var_num(dst);
+                    self.heap.set_value(d, v);
+                }
+            }
+            Op::ArrayWrite { arr, idx, src } => {
+                let i = self.array_index(idx)?;
+                let n = self.var_num(arr);
+                let obj = self.heap.obj_of_var(n).ok_or("array is null")?;
+                let sn = self.var_num(src);
+                if let Some(FieldSort::Ptr(pt)) = self.array_elem_sort(obj) {
+                    if !self.heap.target_alive(sn, "own") {
+                        return Err(format!("{arr}[{i}] = {src}: source is dangling"));
+                    }
+                    if let Some(o) = self.heap.obj_of_var(sn)
+                        && let Some(t) = self.heap.objs.get(&o).and_then(|ob| ob.type_name.clone())
+                        && !index.is_subtype(&t, &pt)
+                    {
+                        return Err(format!(
+                            "{arr}[{i}] = {src}: element expects @{pt}, but {src} holds {t}"
+                        ));
+                    }
+                    self.heap
+                        .array_set_ptr(n, i, sn)
+                        .map_err(|e| format!("{arr}[{i}] = {src}: {e}"))?;
+                } else if let Some(v) = self.heap.get_value(sn).cloned() {
+                    self.heap
+                        .array_set(n, i, v)
+                        .map_err(|e| format!("{arr}[{i}] = {src}: {e}"))?;
+                }
+            }
+            Op::ArrayWriteLit { arr, idx, val } => {
+                let i = self.array_index(idx)?;
+                let n = self.var_num(arr);
+                self.heap
+                    .array_set(n, i, val.clone())
+                    .map_err(|e| format!("{arr}[{i}] = {val:?}: {e}"))?;
+            }
+            Op::ArrayWriteNull { arr, idx } => {
+                let i = self.array_index(idx)?;
+                let n = self.var_num(arr);
+                self.heap
+                    .array_clear_ptr(n, i)
+                    .map_err(|e| format!("{arr}[{i}] = null: {e}"))?;
             }
             Op::Borrow(y, x) => {
                 let xn = self.var_num(x);

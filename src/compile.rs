@@ -347,9 +347,14 @@ fn transfer(program: &Program, effects: &[Op], facts: &mut Facts) -> Transfer {
             | Op::MoveField(v, _, _)
             | Op::Alloc2(v, _)
             | Op::AllocTyped(v, _)
+            | Op::AllocArray(v, _)
             | Op::Drop(v) => {
                 facts.lit.remove(v);
             }
+            Op::ArrayLen { dst, .. } | Op::ArrayRead { dst, .. } => {
+                facts.lit.remove(dst);
+            }
+            Op::ArrayWrite { .. } | Op::ArrayWriteLit { .. } | Op::ArrayWriteNull { .. } => {}
             // indirect control flow / calls without a static target carry no
             // facts; field writes don't change scalar literal facts.
             Op::Ret(_)

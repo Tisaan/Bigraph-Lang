@@ -119,6 +119,7 @@ fn lex(src: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
                     "while" => Some("while"),
                     "type" => Some("type"),
                     "priority" => Some("priority"),
+                    "len" => Some("len"),
                     _ => None,
                 };
                 match s.as_str() {
@@ -508,6 +509,19 @@ impl Parser {
         }
     }
 
+    fn parse_index(&mut self) -> PResult<Index> {
+        self.eat_punct('[')?;
+        let idx = match self.peek().clone() {
+            Tok::Int(i) => {
+                self.next();
+                Index::Lit(i)
+            }
+            _ => Index::Var(self.ident()?),
+        };
+        self.eat_punct(']')?;
+        Ok(idx)
+    }
+
     fn parse_arg(&mut self) -> PResult<Arg> {
         Ok(match self.peek().clone() {
             Tok::Int(_)
@@ -586,8 +600,40 @@ impl Parser {
         Ok((label, order))
     }
 
+    /// Field/element sort: `int | float | string | bool | sym | @T | [T; n]`.
+    fn parse_field_sort(&mut self) -> PResult<FieldSort> {
+        let loc = self.loc();
+        match self.next() {
+            Tok::Label(t) => Ok(FieldSort::Ptr(t)),
+            Tok::Punct('[') => {
+                let elem = self.parse_field_sort()?;
+                self.eat_punct(';')?;
+                let n = self.int()?;
+                if n < 0 {
+                    return Err(self.err_at(&loc, "array length must be non-negative"));
+                }
+                self.eat_punct(']')?;
+                Ok(FieldSort::Array(Box::new(elem), n as usize))
+            }
+            Tok::Ident(s) => match s.as_str() {
+                "int" => Ok(FieldSort::Int),
+                "float" => Ok(FieldSort::Float),
+                "string" | "str" => Ok(FieldSort::Str),
+                "bool" => Ok(FieldSort::Bool),
+                "sym" => Ok(FieldSort::Sym),
+                other => Err(self.err(format!(
+                    "unknown sort '{other}' — expected int, float, string, bool, sym, @TypeName or [sort; n]"
+                ))),
+            },
+            t => Err(self.err_at(
+                &loc,
+                format!("expected a sort, got {}", tok_desc(&t)),
+            )),
+        }
+    }
+
     /// `type Name = { field: sort, … }` or `type Name = Base { … }` (subtype) —
-    /// sort is int|float|string|bool|sym|@Type
+    /// sort is int|float|string|bool|sym|@Type|[sort; n]
     fn parse_type_decl(&mut self) -> PResult<TypeDecl> {
         self.eat_kw("type")?;
         let name = self.ident()?;
@@ -606,25 +652,7 @@ impl Parser {
             }
             let fname = self.ident()?;
             self.eat_punct(':')?;
-            let sort = if matches!(self.peek(), Tok::Label(_)) {
-                match self.next() {
-                    Tok::Label(t) => FieldSort::Ptr(t),
-                    _ => unreachable!(),
-                }
-            } else {
-                match self.ident()?.as_str() {
-                    "int" => FieldSort::Int,
-                    "float" => FieldSort::Float,
-                    "string" | "str" => FieldSort::Str,
-                    "bool" => FieldSort::Bool,
-                    "sym" => FieldSort::Sym,
-                    other => {
-                        return Err(self.err(format!(
-                            "unknown field sort '{other}' in type {name} — expected int, float, string, bool, sym or @TypeName"
-                        )))
-                    }
-                }
-            };
+            let sort = self.parse_field_sort()?;
             fields.push((fname, sort));
             if matches!(self.peek(), Tok::Punct(',')) {
                 self.next();
@@ -1105,6 +1133,11 @@ impl Parser {
                 self.eat_punct('(')?;
                 let v = self.ident()?;
                 self.eat_punct(',')?;
+                if matches!(self.peek(), Tok::Punct('[')) {
+                    let sort = self.parse_field_sort()?;
+                    self.eat_punct(')')?;
+                    return Ok(Op::AllocArray(v, sort));
+                }
                 let loc = self.loc();
                 match self.next() {
                     // alloc(x, TypeName) — custom type: single ident followed by ')'
@@ -1167,6 +1200,26 @@ impl Parser {
             }
             Tok::Ident(dst) => {
                 self.next();
+                // array write: dst[i] = value | srcvar | null
+                if matches!(self.peek(), Tok::Punct('[')) {
+                    let idx = self.parse_index()?;
+                    self.eat_punct('=')?;
+                    return match self.peek().clone() {
+                        Tok::Ident(src) => {
+                            self.next();
+                            Ok(Op::ArrayWrite { arr: dst, idx, src })
+                        }
+                        Tok::Kw("null") => {
+                            self.next();
+                            Ok(Op::ArrayWriteNull { arr: dst, idx })
+                        }
+                        _ => Ok(Op::ArrayWriteLit {
+                            arr: dst,
+                            idx,
+                            val: self.parse_value()?,
+                        }),
+                    };
+                }
                 // field write: dst.field = value | dst.field = srcvar | dst.field = null
                 if matches!(self.peek(), Tok::Punct('.')) {
                     let f = self.parse_path_tail()?;
@@ -1222,10 +1275,20 @@ impl Parser {
                             Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::Bool(_) | Tok::Sym(_) | Tok::Label(_) | Tok::Kw("fn") => {
                                 Ok(Op::Set(dst, self.parse_value()?))
                             }
+                            Tok::Kw("len") => {
+                                self.next();
+                                self.eat_punct('(')?;
+                                let arr = self.ident()?;
+                                self.eat_punct(')')?;
+                                Ok(Op::ArrayLen { dst, arr })
+                            }
                             Tok::Ident(src) => {
                                 self.next();
-                                // dst = src | dst = src.field.path
-                                if matches!(self.peek(), Tok::Punct('.')) {
+                                // dst = src | dst = src.field.path | dst = src[i]
+                                if matches!(self.peek(), Tok::Punct('[')) {
+                                    let idx = self.parse_index()?;
+                                    Ok(Op::ArrayRead { dst, arr: src, idx })
+                                } else if matches!(self.peek(), Tok::Punct('.')) {
                                     let f = self.parse_path_tail()?;
                                     Ok(Op::Read(dst, src, f))
                                 } else {
@@ -1354,6 +1417,30 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    #[test]
+    fn arrays_parse_with_int_indices() {
+        let p = parse(
+            "rule start { when at(start) => alloc(a, [int; 4]); a[0] = 1; i = 2; v = a[i]; n = len(a); goto(end) }",
+        )
+        .unwrap();
+        assert!(matches!(
+            &p.rules[0].effect[0],
+            Op::AllocArray(_, FieldSort::Array(_, 4))
+        ));
+        assert!(
+            p.rules[0]
+                .effect
+                .iter()
+                .any(|op| matches!(op, Op::ArrayRead { .. }))
+        );
+        assert!(
+            p.rules[0]
+                .effect
+                .iter()
+                .any(|op| matches!(op, Op::ArrayLen { .. }))
+        );
     }
 
     #[test]
