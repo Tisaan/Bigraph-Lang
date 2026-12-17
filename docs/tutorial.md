@@ -53,6 +53,10 @@ rule small {
 }
 ```
 
+(Here the rules are named `big`/`small`, so they keep `at(work)`. When the rule
+name *is* the label, `at(...)` can be dropped — and a trailing `goto(end)`
+is implicit — so a one-state program is just `rule work { when n > 10 => acc = 1 }`.)
+
 `n = 7`, so `small` fires: `acc = Int(2)`.
 
 Sugar: when the `at(...)` label equals the rule name it can be omitted, and a
@@ -135,13 +139,13 @@ rule init {
 }
 
 rule sum {
-  when at(sum) && h.next != null
+  when h.next != null
   => acc += h.val; h = move h.next; goto(sum)   // walk the list
 }
 
 rule tail {
   when at(sum) && h.next == null
-  => acc += h.val; drop(h); goto(end)           // last node: free it
+  => acc += h.val; drop(h)                      // last node: free it; implicit goto(end)
 }
 ```
 
@@ -172,7 +176,7 @@ priority work: specific > fallback
 rule init { when at(init) => n = 1; goto(work) }
 
 rule specific { when at(work) && n == 1 => acc = 10; goto(end) }
-rule fallback { when at(work)            => acc = 99; goto(end) }
+rule fallback { when at(work)            => acc = 99 }
 ```
 
 `specific` fires first, so `acc = Int(10)`. Without the `priority` line the
@@ -248,5 +252,5 @@ case (assigning an unrelated type to a `@B` field).
 - **Why it works** — `safety-model.md` (the bigraph model of memory, link
   grades, the exact-link drop rule) and the full design doc
   `../ideas/bigraph-memory-safety.md`.
-- **All runnable programs** — `../examples/*.lb` (29 files:
+- **All runnable programs** — `../examples/*.lb` (32 files:
   positive + negative).

@@ -263,14 +263,17 @@ explicit `inv:` overrides the inference.
 ## Architecture
 
 ```
-src/ast.rs       AST: Program { rules, fns }, Rule, Guard, Op, Value
-src/parser.rs    hand-rolled lexer + parser
-src/heap.rs      the bigraph: frames stack, objs, link partition; drop = exact-link match
-src/checker.rs   static checker: kinds + grades, z3 guard exclusivity
-src/runner.rs    dynamic runner: pc = (label, op-index), matcher-enforced safety
+src/ast.rs       AST: Program { rules, fns, types, priorities, state_rels, matches }
+src/parser.rs    hand-rolled lexer + parser (rule sugar: optional at(name), parens)
+src/sugar.rs     desugaring: if/while/match → rules, implicit start/end + goto(end)
+src/heap.rs      the bigraph: frames stack, objs, dense link partition; drop = exact-link match
+src/checker.rs   static checker: kinds + grades, z3 guard exclusivity, state relations
+src/bytecode.rs  flat instruction arena (Ins) over interned u32 operands
+src/sym.rs       process-global interner: every name → one u32 id
+src/runner.rs    dynamic runner: pc = (label_id, opidx), matcher-enforced safety
 src/opt.rs       optimization layer: precomputed rule/priority/type indexes
 src/compile.rs   comptime path specialization: literal-fact dispatch pruning
-src/main.rs      built-in suite + `run <file>` CLI
+src/main.rs      built-in suite + `run <file>` CLI (prints all final top-level vars)
 ```
 
 `src/opt.rs` builds a `ProgramIndex` once per run: `at(label) → rules`,
@@ -319,6 +322,9 @@ so examples actually compute — see `examples/compute.lb` (`acc` ends at 6).
 ## Known v1 limitations
 
 - `inv:` inference is per-rule, not a real loop-invariant fixpoint (v2 item).
+- State relationships (§9.6) are reachability/dominance over *all* paths, not
+  simple paths (simple-path reachability is NP-hard) — with a cycle through
+  `b`, `after: b` holds trivially.
 - Custom types support nominal **subtyping** via `extends` (checked
   statically and at runtime); there is no structural typing yet. Pointer
   fields support single edges; fixed-size `int`-indexed arrays `[T; n]` are

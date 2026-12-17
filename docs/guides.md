@@ -13,10 +13,10 @@ exclusive with z3:
 
 ```text
 rule start {
-  when at(start) => mode = 'fast; goto(work)
+  when => mode = 'fast; goto(work)
 }
-rule fast_path { when at(work) && mode == 'fast => acc = 1; goto(end) }
-rule slow_path { when at(work) && mode != 'fast => acc = 2; goto(end) }
+rule fast_path { when at(work) && mode == 'fast => acc = 1 }
+rule slow_path { when at(work) && mode != 'fast => acc = 2 }
 ```
 
 See `examples/dispatch.lb` (all value sorts in guards).
@@ -29,8 +29,8 @@ use a `priority` directive (§9.5):
 ```text
 priority work: specific > fallback
 
-rule specific { when at(work) && n == 1 => acc = 10; goto(end) }
-rule fallback { when at(work)            => acc = 99; goto(end) }
+rule specific { when at(work) && n == 1 => acc = 10 }
+rule fallback { when at(work)            => acc = 99 }   // implicit goto(end)
 ```
 
 `specific` fires when its guard holds; otherwise `fallback`. See
@@ -42,14 +42,27 @@ still rejected: `examples/bad-priority-overlap.lb`.
 States = labels; transitions = rules with guards on state variables:
 
 ```text
-rule start  { when at(start)  => state = 'idle;  goto(loop) }
+rule start  { when => state = 'idle;  goto(loop) }
 rule run    { when at(loop) && state == 'idle  => state = 'busy;  goto(loop) }
 rule stop   { when at(loop) && state == 'busy  => state = 'done;  goto(end) }
-rule idle   { when at(loop) && state == 'done  => acc = 0;          goto(end) }
+rule idle   { when at(loop) && state == 'done  => acc = 0 }
 ```
 
 Rules sharing `at(loop)` must have exclusive guards (or priorities) — here
 the `state == …` equalities are provably disjoint by z3.
+
+### 3b. Declaring state relationships (§9.6)
+
+If a state must only be reachable *through* another, declare it — the checker
+verifies it over the goto CFG and rejects violations at compile time:
+
+```text
+state fin { after: mid; not: err }   // every path to fin passes mid; none visits err
+```
+
+See `examples/state-relations.lb` (accepted) and `examples/bad-state-after.lb` /
+`bad-state-not.lb` (rejected). Indirect jumps (`goto *x`) make the check
+conservative: they count as edges to every declared state.
 
 ## 4. Error handling without exceptions
 
@@ -58,8 +71,8 @@ Model errors as a value + a guarded handler (with priority if needed):
 ```text
 priority handle: on_error > ok
 
-rule ok       { when at(handle) && err == 0    => acc = 42; goto(end) }
-rule on_error { when at(handle)               => acc = -1; goto(end) }
+rule ok       { when at(handle) && err == 0    => acc = 42 }
+rule on_error { when at(handle)               => acc = -1 }
 ```
 
 ## 5. Linked list / tree traversal (ownership walk)
@@ -91,7 +104,7 @@ and at runtime:
 
 ```text
 rule bad {
-  when at(bad) => alloc(h, v); borrow(r, h); drop(h); goto(end)   // rejected
+  when => alloc(h, v); borrow(r, h); drop(h)   // rejected
 }
 ```
 
@@ -120,11 +133,11 @@ type Holder = { next: @B }
 ```text
 fn helper(n: int) -> int { n += 1; ret n }
 rule init {
-  when at(init)
+  when
   => cb = fn helper; cont = @after;
      acc = call(helper, 41); acc = call *cb (acc); goto *cont
 }
-rule after { when at(after) => goto(end) }
+rule after { when => goto(end) }
 ```
 
 Functions are independent of rules (no `at()` precondition). Calls pass
@@ -152,6 +165,7 @@ a `while` is optional (inferred). See `examples/sugar-if-while.lb`.
 | runtime error format | `at pc=(<label>,<opidx>) in rule '<name>' op <Op>: <reason>` |
 | parse error format | `line L, col C: <what was expected>, got <token>` |
 | dead states | any `at(l)` never targeted by goto/fn/`@label` is a compile error (`examples/bad-dead-state.lb`) |
+| final state of the program | after `dynamic: halted at …`, every top-level variable is printed (`name = value`; handles as `own(obj N)` / `ref(obj N)` / `null`) |
 
 ## 11. Checklist before a program passes the checker
 
@@ -163,3 +177,4 @@ a `while` is optional (inferred). See `examples/sugar-if-while.lb`.
 4. Every typed-field write has a provable sort (not ⊤) and a matching pointee
    type for `@T` fields.
 5. `call`/`goto *x` targets exist and hold the right kind (fn / label).
+6. `state a { after: b; not: c }` relations hold over the goto CFG (§9.6).

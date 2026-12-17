@@ -42,7 +42,7 @@ is deliberately left for later. It is a *design note*, not a commitment: the
      are `(label_id, opidx)` pairs instead of `"label#opidx"` strings.
   6. Source `(label, opidx)` metadata rides on the lowering, so error messages
      and `LB_TRACE` are byte-identical to the AST-level runner (verified by
-     diffing old vs new binaries over all 29 examples + suite + trace mode).
+     diffing old vs new binaries over all 32 examples + suite + trace mode).
 
 Runtime safety checks — the exact-link `drop`, borrows, field sorts and
 subtyping — were not removed. The matcher remains the backstop because the

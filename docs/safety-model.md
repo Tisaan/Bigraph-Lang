@@ -82,7 +82,23 @@ int on the other is rejected at compile time (`bad-type-join.lb`) — the checke
 must *prove* the sort, it never assumes it. Runtime checks remain as a
 backstop when the static sort is ⊤.
 
-## 5. Priorities and exclusivity (§9.5)
+## 5. State relationships (§9.6)
+
+On top of per-label guards, a program may declare **how states relate on the
+goto CFG** — checked statically, like the dead-state check:
+
+```
+state fin { after: mid; not: err }
+```
+
+`after: mid` means *mid dominates fin* — every path from the entry to `fin`
+passes through `mid` ("to be in `fin` you must have passed by `mid`");
+`not: err` means no path to `fin` visits `err`. Violations are compile errors.
+Indirect jumps (`goto *x`) count as edges to every declared state, so the
+check stays sound (never a false rejection) but proves less. Fn bodies live
+under reserved `__fn_*` labels and are not user states.
+
+## 6. Priorities and exclusivity (§9.5)
 
 Several rules may guard the same `at(label)`. To keep execution
 deterministic, guards on one label must be **mutually exclusive** — proven by
@@ -91,7 +107,7 @@ z3 (`guard_i ∧ guard_j` unsat) — **or** disambiguated by an explicit
 fires and exclusivity is only required within the same priority level
 (that's how catch-all rules coexist with specific handlers).
 
-## 6. What is *not* guaranteed (v1 limits)
+## 7. What is *not* guaranteed (v1 limits)
 
 - No I/O, no concurrency, no resizable arrays (fixed `[T; n]` with `int`
   indices and matcher-enforced bounds is supported), no cycle GC
