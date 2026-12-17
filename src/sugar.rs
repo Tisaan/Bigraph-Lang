@@ -21,7 +21,7 @@ pub fn desugar_rule_ops(
 }
 
 /// `orig_guard`: the source rule's own guard (used for the entry segment), so a
-/// rule like `rule exit { when at(loop) && h.next = null => ... }` keeps its guard.
+/// rule like `rule exit { when (h.next == null) => ... }` keeps its guard.
 fn desugar_rule_ops_guarded(
     entry: &str,
     ops: &[Op],
@@ -388,9 +388,15 @@ pub fn desugar(program: &Program) -> Program {
     // still recognize `ret` as belonging to the function.
     for f in &program.fns {
         let mut sites = Vec::new();
+        let mut body = f.body.clone();
+        // Sugar: a function body without a trailing ret implicitly returns
+        // unit (v0.2.2).
+        if !matches!(body.last(), Some(Op::Ret(_))) {
+            body.push(Op::Ret(None));
+        }
         let body_rules = desugar_rule_ops_sites(
             &crate::ast::fn_label(&f.name),
-            &f.body,
+            &body,
             &None,
             None,
             &mut ctr,

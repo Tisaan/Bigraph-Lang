@@ -1,7 +1,10 @@
 // NEGATIVE: drop with a live borrow — rejected statically (grade ω at the
 // drop, need exactly 1); runtime would also refuse: the drop rule does not match.
 
-rule start {
-  when
-  => alloc(h, next); borrow(r, h); drop(h); goto(done)
+state 'start {
+  rule start {
+    alloc(h, next); borrow(r, h); drop(h); goto(done)
+  }
+
 }
+

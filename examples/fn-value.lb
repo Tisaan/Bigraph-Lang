@@ -3,21 +3,28 @@
 // The callback is stored in a var and called indirectly; both targets have the
 // same signature, so the call is statically checked even though the target is
 // chosen at runtime. acc ends at 41+1+0 = 41.
+// halts at end implicitly
 
 fn helper(n: int) -> int {
   n += 1;
   ret n
 }
-
 fn other(n: int) -> int {
   n += 0;
   ret n
 }
 
-rule start {
-  when at(start)
-  => cb = fn helper; acc = call *cb (41);
-     cb = fn other; acc = call *cb (acc); goto(fin)
+state 'start {
+  rule start {
+    cb = fn helper; acc = call *cb (41);
+    cb = fn other; acc = call *cb (acc); goto(fin)
+  }
+
 }
 
-rule fin { when => }   // halts at end implicitly
+state 'fin {
+  rule fin {
+  }
+
+}
+

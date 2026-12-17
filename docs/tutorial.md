@@ -16,8 +16,12 @@ Negative programs exit 1 with the static error on stderr.
 ## Step 1 — the smallest program
 
 ```text
-rule init {
-  when at(init) => acc = 40; acc += 2; goto(end)
+
+state 'init {
+  rule init {
+    acc = 40; acc += 2; goto(end)
+  }
+
 }
 ```
 
@@ -40,16 +44,25 @@ Rules sharing one `at(label)` are selected by their guards. Guards must be
 `priority` directive (see step 6):
 
 ```text
-rule init {
-  when at(init) => n = 7; goto(work)
+
+state 'init {
+  rule init {
+    n = 7; goto(work)
+  }
+
 }
 
-rule big {
-  when at(work) && n > 10 => acc = 1; goto(end)
-}
+state 'work {
+  rule big {
+    when (n > 10) =>
+    acc = 1; goto(end)
+  }
 
-rule small {
-  when at(work) && n <= 10 => acc = 2; goto(end)
+  rule small {
+    when (n <= 10) =>
+    acc = 2; goto(end)
+  }
+
 }
 ```
 
@@ -64,8 +77,12 @@ trailing `goto(end)` can be dropped (a rule without one halts at `end`
 implicitly). So a single-rule program shrinks to:
 
 ```text
-rule init {
-  when => n = 7
+
+state 'init {
+  rule init {
+    n = 7
+  }
+
 }
 ```
 
@@ -80,16 +97,19 @@ assignment (in effects), never equality.
 `sugar.rs`), so you can write them directly inside an effect:
 
 ```text
-rule init {
-  when at(init)
-  => n = 3;
-     acc = 0;
-     while (n > 0) {
-       acc += 1;
-       n += -1;          // no '-=' op: add a negative number
-     };
-     if (acc == 3) { flag = 'yes } else { flag = 'no };
-     goto(end)
+
+state 'init {
+  rule init {
+    n = 3;
+    acc = 0;
+    while (n > 0) {
+    acc += 1;
+    n += -1;          // no '-=' op: add a negative number
+    };
+    if (acc == 3) { flag = 'yes } else { flag = 'no };
+    goto(end)
+  }
+
 }
 ```
 
@@ -103,16 +123,19 @@ the rule semantics of step 2.
 handle. Fields hold real values:
 
 ```text
-rule init {
-  when at(init)
-  => alloc(p, x, y);
-     p.x = 3;
-     p.y = 4;
-     acc = 0;
-     acc += p.x;      // field read in an expression: acc = 3
-     acc += p.y;      // acc = 7
-     drop(p);
-     goto(end)
+
+state 'init {
+  rule init {
+    alloc(p, x, y);
+    p.x = 3;
+    p.y = 4;
+    acc = 0;
+    acc += p.x;      // field read in an expression: acc = 3
+    acc += p.y;      // acc = 7
+    drop(p);
+    goto(end)
+  }
+
 }
 ```
 
@@ -127,25 +150,31 @@ With a **custom type**, a field declared `@T` is a *pointer*: a real edge in
 the link graph.
 
 ```text
+
 type List = { next: @List, val: int }
 
-rule init {
-  when at(init)
-  => alloc(h, List); h.val = 3;
-     alloc(t, List); t.val = 2; h.next = t;
-     alloc(u, List); u.val = 1; t.next = u; u.next = null;
-     acc = 0;
-     goto(sum)
+state 'init {
+  rule init {
+    alloc(h, List); h.val = 3;
+    alloc(t, List); t.val = 2; h.next = t;
+    alloc(u, List); u.val = 1; t.next = u; u.next = null;
+    acc = 0;
+    goto(sum)
+  }
+
 }
 
-rule sum {
-  when h.next != null
-  => acc += h.val; h = move h.next; goto(sum)   // walk the list
-}
+state 'sum {
+  rule sum {
+    when (h.next != null) =>
+    acc += h.val; h = move h.next; goto(sum)   // walk the list
+  }
 
-rule tail {
-  when at(sum) && h.next == null
-  => acc += h.val; drop(h)                      // last node: free it; implicit goto(end)
+  rule tail {
+    when (h.next == null) =>
+    acc += h.val; drop(h)                      // last node: free it; implicit goto(end)
+  }
+
 }
 ```
 
@@ -171,12 +200,26 @@ When two guards overlap and z3 cannot prove them disjoint, declare a
 priority instead:
 
 ```text
-priority work: specific > fallback
 
-rule init { when at(init) => n = 1; goto(work) }
+state 'work {
+  priority (specific > fallback)
+  rule specific {
+    when (n == 1) =>
+    acc = 10; goto(end)
+  }
 
-rule specific { when at(work) && n == 1 => acc = 10; goto(end) }
-rule fallback { when at(work)            => acc = 99 }
+  rule fallback {
+    acc = 99
+  }
+
+}
+
+state 'init {
+  rule init {
+    n = 1; goto(work)
+  }
+
+}
 ```
 
 `specific` fires first, so `acc = Int(10)`. Without the `priority` line the
@@ -206,17 +249,20 @@ detected.
 ## Step 8 — functions and first-class values
 
 ```text
+
 fn helper(n: int) -> int {
   n += 1;
   ret n                    // result goes to the caller's destination
 }
 
-rule init {
-  when at(init)
-  => cb = fn helper;          // first-class function value
-     acc = call(helper, 41);  // direct call with an argument
-     acc = call *cb (acc);    // call through the variable
-     goto(end)
+state 'init {
+  rule init {
+    cb = fn helper;          // first-class function value
+    acc = call(helper, 41);  // direct call with an argument
+    acc = call *cb (acc);    // call through the variable
+    goto(end)
+  }
+
 }
 ```
 
@@ -226,17 +272,22 @@ Labels are first-class too: `cont = @after; …; goto *cont`
 ## Step 9 — subtyping
 
 ```text
+
+// D extends B: D <: B
+
 type B = { v: int }
-type D = B { extra: string }     // D extends B: D <: B
+type D = B { extra: string }
 type Holder = { next: @B }
 
-rule init {
-  when at(init)
-  => alloc(h, Holder);
-     alloc(d, D);
-     h.next = d;               // OK: D <: B
-     d.v = 7;                  // inherited field
-     goto(end)
+state 'init {
+  rule init {
+    alloc(h, Holder);
+    alloc(d, D);
+    h.next = d;               // OK: D <: B
+    d.v = 7;                  // inherited field
+    goto(end)
+  }
+
 }
 ```
 

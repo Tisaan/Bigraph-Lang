@@ -1,19 +1,27 @@
 // Functions + first-class labels: cont = @after; goto *cont jumps to the
 // label held in the var. `after` is a plain rule name here (the state-rel
 // keywords are contextual, not reserved).
+// done halts directly
 
 fn helper(n: int) -> int {
   n += 1;
   ret n
 }
-
 fn other(n: int) -> int {
   ret n
 }
 
-rule start {
-  when
-  => cont = @after; acc = call(helper, 41); goto *cont
+state 'start {
+  rule start {
+    cont = @after; acc = call(helper, 41); goto *cont
+  }
+
 }
 
-rule after { when => goto(done) }   // done halts directly
+state 'after {
+  rule after {
+    goto(done)
+  }
+
+}
+

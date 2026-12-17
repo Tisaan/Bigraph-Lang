@@ -6,14 +6,17 @@ type B = { v: int }
 type D = B { extra: string }
 type Holder = { next: @B }
 
-rule init {
-  when
-  => alloc(h, Holder);
-     alloc(d, D);
-     h.next = d;          // OK statically: D <: B
-     d.v = 7;             // inherited field from B
-     d.extra = "hi";      // own field of D
-     r = d.v;             // read inherited field
-     acc = 0
-     // implicit goto(end)
+state 'init {
+  rule init {
+    alloc(h, Holder);
+    alloc(d, D);
+    h.next = d;          // OK statically: D <: B
+    d.v = 7;             // inherited field from B
+    d.extra = "hi";      // own field of D
+    r = d.v;             // read inherited field
+    acc = 0
+    // implicit goto(end)
+  }
+
 }
+

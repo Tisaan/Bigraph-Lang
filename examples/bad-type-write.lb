@@ -2,7 +2,10 @@
 
 type P = { x: int }
 
-rule start {
-  when
-  => alloc(p, P); p.x = "nope"   // implicit goto(end)
+state 'start {
+  rule start {
+    alloc(p, P); p.x = "nope"   // implicit goto(end)
+  }
+
 }
+

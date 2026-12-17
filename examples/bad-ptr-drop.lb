@@ -5,10 +5,13 @@
 
 type List = { next: @List, val: int }
 
-rule start {
-  when
-  => alloc(h, List); h.val = 1;
-     alloc(t, List); t.val = 2; h.next = t;
-     drop(t);            // must be rejected: Field(h,next) still on t's link
-     // implicit goto(end)
+state 'start {
+  rule start {
+    alloc(h, List); h.val = 1;
+    alloc(t, List); t.val = 2; h.next = t;
+    drop(t);            // must be rejected: Field(h,next) still on t's link
+    // implicit goto(end)
+  }
+
 }
+

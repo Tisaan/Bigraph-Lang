@@ -84,26 +84,29 @@ backstop when the static sort is ⊤.
 
 ## 5. State relationships (§9.6)
 
-On top of per-label guards, a program may declare **how states relate on the
-goto CFG** — checked statically, like the dead-state check:
+On top of per-state guards, a state may declare **how it relates to other
+states on the goto CFG** — checked statically, like the dead-state check:
 
 ```
-state fin { after: mid; not: err }
+state 'fin ['mid -> 'err => ] { ... }
 ```
 
-`after: mid` means *mid dominates fin* — every path from the entry to `fin`
-passes through `mid` ("to be in `fin` you must have passed by `mid`");
-`not: err` means no path to `fin` visits `err`. Violations are compile errors.
-Indirect jumps (`goto *x`) count as edges to every declared state, so the
-check stays sound (never a false rejection) but proves less. Fn bodies live
-under reserved `__fn_*` labels and are not user states.
+- `'a -> 'b` — a path from `'a` to `'b` exists (intermediates allowed).
+- `'a => 'b` — `'b`'s only direct predecessor is `'a`.
+- The final relation's target defaults to the state being declared
+  (`['mid => ]` inside `state 'fin` means `'mid => 'fin`).
+
+Violations are compile errors. Indirect jumps (`goto *x`) count as edges to
+every declared state, so the check stays sound (never a false rejection) but
+proves less. Fn bodies live under reserved `__fn_*` labels and are not user
+states.
 
 ## 6. Priorities and exclusivity (§9.5)
 
 Several rules may guard the same `at(label)`. To keep execution
 deterministic, guards on one label must be **mutually exclusive** — proven by
 z3 (`guard_i ∧ guard_j` unsat) — **or** disambiguated by an explicit
-`priority lbl: a > b > …` directive, in which case the earliest true guard
+`priority (a > b > …)` directive inside a state, in which case the earliest true guard
 fires and exclusivity is only required within the same priority level
 (that's how catch-all rules coexist with specific handlers).
 

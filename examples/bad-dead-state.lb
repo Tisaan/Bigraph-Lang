@@ -2,10 +2,17 @@
 // no goto, fn entry, or @label references 'orphan'. Dead rule, likely a typo
 // (maybe meant goto(orphan) somewhere).
 
-rule init {
-  when at(init) => n = 0; goto(end)
+state 'init {
+  rule init {
+    n = 0; goto(end)
+  }
+
 }
 
-rule orphan {
-  when => n = 1; goto(end)
+state 'orphan {
+  rule orphan {
+    n = 1; goto(end)
+  }
+
 }
+

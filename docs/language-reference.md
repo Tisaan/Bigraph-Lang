@@ -26,30 +26,31 @@ exit 1 with the static error on stderr. New here? See the
 Z3 is taken from the Python `z3-solver` wheel (`pip install z3-solver`); `build.sh` wires
 headers + dylib automatically. Rust via `rustup`.
 
-## The language (v1 surface syntax)
+## The language (v1 surface syntax, v0.2.2 state syntax)
 
-A program is a list of **type declarations**, **fn declarations**, and **rules**:
+A program is a list of **type declarations**, **fn declarations**, and **states**:
 
 ```
 type List = { next: @List, val: int }   // custom type: fields with sorts; @T = pointer field
 
-fn helper(n: int) -> int {              // independent of rules: no at() precondition
+fn helper(n: int) -> int {              // independent of states; ret optional at end
   n += 1; ret n
 }
 
-rule name [ inv: x:own, h:1, ... ] {   // inv: optional (inferred if omitted)
-  when at(label) && <guards>            // guards: null checks, comparisons, equality
-  => op; op; op                         // effects, separated by ';'
+state 'name [inv: x:own, h:1, ...] {    // inv: optional (inferred if omitted)
+  rule r1 {                             // rules live inside their state
+    when (x > 0) && (h != null) =>      // conditions: parenthesized atoms, && joined
+    op; op
+  }
+  rule r2 { op; op }                    // unconditional: no `when` needed
+  priority (r1 > r2)                    // optional priority for this state
 }
 ```
 
-**Sugar in rules:** `at(name)` may be omitted when it equals the rule name
-(`rule work { when n == 1 => … }` ≡ `when at(work) && n == 1`, and a bare
-`when =>` means `when at(name) =>`); guard parens are optional in that position.
-If a rule's effects do not end in `goto`/`ret`, an implicit `goto(end)` is
-appended, so the last rule of a program needs no trailing goto. `end` and
-`done` are both halt labels — `goto(done)` halts directly, no forwarding rule
-needed.
+**State names start with `'`**; `goto('name)` and `goto(name)` both work.
+A rule's label is its enclosing state — there is no `at(...)` in its guard.
+If a rule's effects don't end in `goto`/`ret`, `goto(end)` is implicit; a fn
+body without `ret` gets an implicit unit `ret`. `end`/`done` are halt labels.
 
 **Implicit start/end:** if no rule named `start` exists, one is generated that jumps
 to the first rule; if no rule guards `at(end)`, an empty halt rule is added. So a
@@ -59,9 +60,15 @@ program can be just a list of rules.
 can be called from any state:
 
 ```
+
 fn add(n: int) -> int { n += 1; ret n }
 
-rule start { when => acc = call(add, 41); cb = fn add; r = call *cb (acc) }
+state 'start {
+  rule start {
+    acc = call(add, 41); cb = fn add; r = call *cb (acc)
+  }
+
+}
 ```
 
 Parameter and return types are `int | float | string | bool | sym | label | fn |
@@ -123,26 +130,32 @@ Guards on the same `at(label)` must be mutually exclusive (checked with z3) —
 **or** disambiguated by an explicit priority directive (§9.5):
 
 ```
-priority work: specific > fallback > catchall
+
+state 'work {
+  priority (specific > fallback > catchall)
+}
 ```
 
 Among rules whose guard is true at `work`, the one earliest in the list fires
 (unlisted rules sort last, in source order). Exclusivity (z3) is then only
 required between rules at the *same* priority level — so a catch-all
-(`when at(work)`) can coexist with specific handlers.
+(`when (n == 1)` and unconditional rules) can coexist with specific handlers via priority.
 
 ### State relationships (§9.6)
 
-A top-level directive declares how states relate on the goto CFG — checked
-**statically** (a violation is a compile error, like the dead-state check):
+A relation is declared in a state's `[...]` header and checked **statically**
+over the goto CFG (a violation is a compile error, like the dead-state check):
 
 ```
-state fin { after: mid; not: err }
+
+state 'fin ['mid -> ] {
+}
 ```
 
-- `after: b` — every path from the entry to `a` passes through `b` (`b`
-  *dominates* `a`): "to be in `a` you must have passed by `b`".
-- `not: c` — no path from the entry to `a` visits `c` at all.
+- `'a -> 'b` — a path from `'a` to `'b` exists (intermediate states allowed).
+- `'a => 'b` — `'b` has `'a` as its **only** direct predecessor ("directly followed by").
+- The last relation's target is the state being declared and may be omitted:
+  `['mid => ]` in `state 'fin` means `'mid => 'fin`.
 
 Indirect control flow (`goto *x` / `call *x`) has no static target, so any
 state containing one is conservatively linked to *every* declared state: the
@@ -247,13 +260,13 @@ explicit `inv:` overrides the inference.
 | `examples/bad-subtype.lb` | **rejected statically**: `@B` field assigned an unrelated type `S` |
 | `examples/bad-subtype-cycle.lb` | **rejected statically**: cyclic `extends` chain |
 | `examples/bad-dead-state.lb` | **rejected statically**: a state (`at(orphan)`) never targeted by any goto/fn/`@label` — dead rule (typo check) |
-| `examples/priority-catchall.lb` | **priorities (§9.5)**: `priority work: specific > fallback` lets overlapping guards coexist — highest priority fires; acc = 10 not 99 |
+| `examples/priority-catchall.lb` | **priorities (§9.5)**: `priority (specific > fallback)` inside `state 'work` lets overlapping guards coexist — highest priority fires; acc = 10 not 99 |
 | `examples/bad-priority-overlap.lb` | **rejected statically**: overlapping guards at the *same* priority level (no directive separates them) |
 | `examples/bad-priority-unknown.lb` | **rejected statically**: priority names a nonexistent rule |
 | `examples/bad-priority-wrong-label.lb` | **rejected statically**: priority lists a rule under the wrong label |
-| `examples/state-relations.lb` | **state relationships (§9.6)**: `state fin { after: mid; not: err }` — fin is only reachable via mid and never via err; acc = 7 |
-| `examples/bad-state-after.lb` | **rejected statically**: `after: mid` violated — fin reachable from start without passing through mid (no dominance) |
-| `examples/bad-state-not.lb` | **rejected statically**: `not: err` violated — err gotos fin |
+| `examples/state-relations.lb` | **state relationships (§9.6)**: `state 'fin ['mid => ]` — mid is fin's only direct predecessor; acc = 7 |
+| `examples/bad-state-after.lb` | **rejected statically**: `'mid => 'fin` violated — fin has another direct predecessor |
+| `examples/bad-state-not.lb` | **rejected statically**: `'err -> 'fin` violated — err never reaches fin |
 | `examples/array-basics.lb` | **fixed-size arrays**: `alloc(a, [int; 4])`, literal/variable `int` indices, `len(a)`, and a `[@Box; 2]` pointer array |
 | `examples/adt-shapes.lb` | **ADTs (sum types)**: `type Shape = Circle {…} | Square {…} | Point`, `alloc(x, Circle)`, `x is Circle` guards, statically-exhaustive `match`, `@Shape` width subtyping, acc = 21 |
 | `examples/bad-adt-ptr.lb` | **rejected statically**: `@Shape` field assigned an object of unrelated type `Other` (width subtyping is by ADT, not by name) |
@@ -322,9 +335,9 @@ so examples actually compute — see `examples/compute.lb` (`acc` ends at 6).
 ## Known v1 limitations
 
 - `inv:` inference is per-rule, not a real loop-invariant fixpoint (v2 item).
-- State relationships (§9.6) are reachability/dominance over *all* paths, not
-  simple paths (simple-path reachability is NP-hard) — with a cycle through
-  `b`, `after: b` holds trivially.
+- State relationships (§9.6) are reachability and direct-predecessor checks
+  over the goto CFG; indirect jumps count as edges to every state, so a
+  relation can be unprovable but is never falsely accepted.
 - Custom types support nominal **subtyping** via `extends` (checked
   statically and at runtime); there is no structural typing yet. Pointer
   fields support single edges; fixed-size `int`-indexed arrays `[T; n]` are

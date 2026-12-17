@@ -1,16 +1,20 @@
-// NEGATIVE (compile-time): `state fin { not: err }` but err gotos fin, so
-// fin is reachable from err — the relation is violated.
+// NEGATIVE (compile-time): `state 'fin ['err -> ]` asserts err reaches fin,
+// but err only loops on itself — the reachability assertion is violated.
 
-state fin { not: err }
-
-rule start {
-  when at(start) => goto(err)
+state 'fin ['err -> ] {
+  rule fin {
+    acc = 1; goto(end)
+  }
 }
 
-rule err {
-  when => goto(fin)
+state 'start {
+  rule start {
+    goto(fin)
+  }
 }
 
-rule fin {
-  when => acc = 1; goto(end)
+state 'err {
+  rule err {
+    goto(err)
+  }
 }

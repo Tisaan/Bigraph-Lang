@@ -1,7 +1,10 @@
 // NEGATIVE: call *cb where cb holds an int, not a fn — rejected statically.
 
-rule start {
-  when
-  => cb = 3; call *cb
-  // implicit goto(end)
+state 'start {
+  rule start {
+    cb = 3; call *cb
+    // implicit goto(end)
+  }
+
 }
+

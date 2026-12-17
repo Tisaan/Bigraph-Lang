@@ -5,16 +5,17 @@ pub struct Program {
     pub rules: Vec<Rule>,
     pub fns: Vec<FnDecl>,
     pub types: Vec<TypeDecl>,
-    /// Explicit rule priorities per state (§9.5): `priority lbl: r1 > r2 > …`.
-    /// Among rules whose guard is true at `lbl`, the one earliest in the list
-    /// fires. Rules not listed go last (source order). Overlapping guards
-    /// are only rejected between rules at the SAME priority level.
+    /// Explicit rule priorities per state (§9.5): `priority (r1 > r2 > …)`
+    /// declared inside a `state` body. Among rules whose guard is true at
+    /// that state, the one earliest in the list fires. Rules not listed go
+    /// last (source order). Overlapping guards are only rejected between
+    /// rules at the SAME priority level.
     pub priorities: Vec<(String, Vec<String>)>,
     /// `match` sites after desugaring: dispatch label + scrutinee, used by the
     /// checker for static exhaustiveness.
     pub matches: Vec<MatchSite>,
-    /// Declared state relationships (`state a { after: b; not: c }`), checked
-    /// over the goto CFG. Not touched by desugaring.
+    /// Declared state relationships (`state 'a ['b -> 'c => ]`), checked
+    /// statically over the goto CFG. Not touched by desugaring.
     pub state_rels: Vec<StateRel>,
 }
 
@@ -26,19 +27,21 @@ pub struct MatchSite {
     pub scrutinee: String,
 }
 
-/// A declared relationship between states (§9.6): `state a { after: b; not: c }`.
+/// One edge in a declared state path (§9.6), written inside the `[]` header
+/// of a state: `'a -> 'b` (reachability, intermediates allowed) or
+/// `'a => 'b` (direct successor). The final edge of a chain targets the
+/// state being declared and may omit that target: `['b -> 'a => ]`.
 ///
-/// - `after: b` — every path from the entry to `a` passes through `b`
-///   ("to be in `a` you must have passed by `b`") — i.e. `b` dominates `a`.
-/// - `not: c` — no path from the entry to `a` visits `c` at all.
-///
-/// Checked statically by reachability over the goto CFG; indirect control
-/// flow (`goto *x`) conservatively links to every declared label.
+/// Both are **static assertions**: the checker verifies them over the goto
+/// CFG. For a direct edge the target must have the source as its *only*
+/// predecessor; for a reachability edge a path must exist. Indirect control
+/// flow (`goto *x`) conservatively links to every declared state.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StateRel {
-    pub label: String,
-    pub after: Vec<String>,
-    pub not: Vec<String>,
+    pub from: String,
+    pub to: String,
+    /// true for `=>` (direct/exclusive successor), false for `->` (path).
+    pub direct: bool,
 }
 
 /// A function signature. Return type is explicit: `None` means unit, otherwise

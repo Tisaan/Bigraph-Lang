@@ -11,21 +11,27 @@
 
 type List = { next: @List, val: int }
 
-rule init {
-  when at(init)
-  => acc = 0;
-     alloc(h, List); h.val = 3;
-     alloc(t, List); t.val = 2; h.next = t;
-     alloc(u, List); u.val = 1; t.next = u; u.next = null;
-     goto(sum)
+state 'init {
+  rule init {
+    acc = 0;
+    alloc(h, List); h.val = 3;
+    alloc(t, List); t.val = 2; h.next = t;
+    alloc(u, List); u.val = 1; t.next = u; u.next = null;
+    goto(sum)
+  }
+
 }
 
-rule sum {
-  when h.next != null
-  => acc += h.val; h = move h.next; goto(sum)
+state 'sum {
+  rule sum {
+    when (h.next != null) =>
+    acc += h.val; h = move h.next; goto(sum)
+  }
+
+  rule tail {
+    when (h.next == null) =>
+    acc += h.val; drop(h)   // implicit goto(end)
+  }
+
 }
 
-rule tail {
-  when at(sum) && h.next == null
-  => acc += h.val; drop(h)   // implicit goto(end)
-}

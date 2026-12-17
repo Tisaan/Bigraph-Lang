@@ -5,10 +5,13 @@ type B = { v: int }
 type S = { w: int }
 type Holder = { next: @B }
 
-rule init {
-  when
-  => alloc(h, Holder);
-     alloc(s, S);
-     h.next = s           // rejected: field 'next' expects @B (or subtype), s : S
-     // implicit goto(end)
+state 'init {
+  rule init {
+    alloc(h, Holder);
+    alloc(s, S);
+    h.next = s           // rejected: field 'next' expects @B (or subtype), s : S
+    // implicit goto(end)
+  }
+
 }
+

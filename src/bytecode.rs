@@ -455,11 +455,28 @@ mod tests {
     #[test]
     fn lowers_every_rule_to_a_block_with_interned_operands() {
         let (program, bc) = lower_src(
-            r#"
-            rule start { when at(start) => alloc(h, next, val); h.val = 3; goto(loop) }
-            rule loop  { when at(loop) && h.next != null => acc += h.next.val; goto(loop) }
-            rule done  { when at(done) => goto(end) }
-            "#,
+            r#"state 'start {
+  rule start {
+    alloc(h, next, val); h.val = 3; goto(loop)
+  }
+
+}
+
+state 'loop {
+  rule loop {
+    when (h.next != null) =>
+    acc += h.next.val; goto(loop)
+  }
+
+}
+
+state 'done {
+  rule done {
+    goto(end)
+  }
+
+}
+"#,
         );
         // one block per rule, in source order
         assert_eq!(bc.blocks.len(), program.rules.len());
@@ -494,10 +511,20 @@ mod tests {
     #[test]
     fn goto_operands_are_label_ids_and_round_trip_through_op_to_ast() {
         let (_program, bc) = lower_src(
-            r#"
-            rule start { when at(start) => tgt = @after; goto *tgt }
-            rule after { when at(after) => goto(end) }
-            "#,
+            r#"state 'start {
+  rule start {
+    tgt = @after; goto *tgt
+  }
+
+}
+
+state 'after {
+  rule after {
+    goto(end)
+  }
+
+}
+"#,
         );
         // find the start block's goto *tgt and goto(end)
         let start_bi = bc.block_index["start"];
@@ -528,13 +555,22 @@ mod tests {
     #[test]
     fn guard_pool_is_postfix_and_at_comes_first() {
         let (_program, bc) = lower_src(
-            r#"
-            rule a { when at(work) && x > 0 && y != 5 => acc = 1; goto(end) }
-            rule b { when at(work) && x <= 0 => acc = 2; goto(end) }
-            "#,
+            r#"state 'work {
+  rule a {
+    when (x > 0) && (y != 5) =>
+    acc = 1; goto(end)
+  }
+
+  rule b {
+    when (x <= 0) =>
+    acc = 2; goto(end)
+  }
+
+}
+"#,
         );
         let a = &bc.blocks[bc.block_index["a"]];
-        // postfix: At, Cmp, And, Ne, And  (root = last; && left-assoc)
+        // postfix: At, Cmp, Ne, And, And (At first; And root last)
         let kinds: Vec<&str> = a
             .guard
             .iter()
@@ -548,7 +584,7 @@ mod tests {
                 _ => "other",
             })
             .collect();
-        assert_eq!(kinds, vec!["At", "Cmp", "And", "Ne", "And"]);
+        assert_eq!(kinds, vec!["At", "Cmp", "Ne", "And", "And"]);
         // At refers to the block's own label id
         assert!(matches!(a.guard[0], Atom::At(l) if l == sym::intern("work")));
         // And indices point at earlier pool slots
@@ -562,10 +598,15 @@ mod tests {
     #[test]
     fn fn_bodies_lower_under_reserved_labels() {
         let (_program, bc) = lower_src(
-            r#"
-            fn helper(n: int) -> int { n += 1; ret n }
-            rule start { when at(start) => acc = call(helper, 41); goto(end) }
-            "#,
+            r#"fn helper(n: int) -> int { n += 1; ret n }
+
+state 'start {
+  rule start {
+    acc = call(helper, 41); goto(end)
+  }
+
+}
+"#,
         );
         let entry = sym::intern(&fn_label("helper"));
         assert_eq!(bc.blocks[bc.by_label[&entry][0]].label, entry);
@@ -586,10 +627,14 @@ mod tests {
     #[test]
     fn desugared_sugar_becomes_plain_blocks_with_goto_label_ids() {
         let (_program, bc) = lower_src(
-            r#"
-            rule main { when at(main) => acc = 0; n = 2;
-              while (n > 0) { acc += 1; n += -1 }; goto(end) }
-            "#,
+            r#"state 'main {
+  rule main {
+    acc = 0; n = 2;
+    while (n > 0) { acc += 1; n += -1 }; goto(end)
+  }
+
+}
+"#,
         );
         // the while head block's dispatch rules guard at(__while_1) and end in
         // Goto(body) / Goto(end-of-while) with label ids
@@ -622,20 +667,29 @@ mod tests {
 
     #[test]
     fn op_to_ast_round_trips_all_op_kinds() {
-        let src = r#"
-            type T = { a: int, next: @T }
-            fn f(x: int) -> int { ret x }
-            rule start { when at(start) =>
-              alloc(h, T); h.a = 1; h.next = null;
-              arr = 0; alloc(a, [int; 2]); a[0] = 1; v = a[0]; n = len(a); a[1] = null;
-              b = h; r2 = h.a;
-              h2 = move h; y = move h.next;
-              drop(h2);
-              z = call(f, 1); cb = fn f; w = call *cb (2);
-              lbl = @after; goto *lbl
-            }
-            rule after { when at(after) => acc = 0; acc += 1; acc += z; acc += h.a; goto(end) }
-        "#;
+        let src = r#"type T = { a: int, next: @T }
+fn f(x: int) -> int { ret x }
+
+state 'start {
+  rule start {
+    alloc(h, T); h.a = 1; h.next = null;
+    arr = 0; alloc(a, [int; 2]); a[0] = 1; v = a[0]; n = len(a); a[1] = null;
+    b = h; r2 = h.a;
+    h2 = move h; y = move h.next;
+    drop(h2);
+    z = call(f, 1); cb = fn f; w = call *cb (2);
+    lbl = @after; goto *lbl
+  }
+
+}
+
+state 'after {
+  rule after {
+    acc = 0; acc += 1; acc += z; acc += h.a; goto(end)
+  }
+
+}
+"#;
         let (program, bc) = lower_src(src);
         for r in &program.rules {
             let bi = bc.block_index[&r.name];

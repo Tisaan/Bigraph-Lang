@@ -4,10 +4,10 @@
 // alloc(x, Circle) tags the object; `match` dispatches on the tag and is
 // checked exhaustive at compile time. `@Shape` accepts any variant (width
 // subtyping).
-
-type Shape = Circle { r: int } | Square { side: int } | Point
-
 // area: Circle → 3·r² (as additions), Square → side² (9 additions), Point → 0
+
+type Shape = Circle { r: int }
+| Square { side: int } | Point
 fn area(s: own) -> int {
   acc = 0;
   match s {
@@ -17,19 +17,21 @@ fn area(s: own) -> int {
   }
   ret acc
 }
-
 type holder = { s: @Shape }
 
-rule start {
-  when
-  => alloc(c, Circle); c.r = 2;
-     alloc(q, Square); q.side = 3;
-     alloc(p, Point);
-     a1 = call(area, c);        // 12
-     a2 = call(area, q);        // 9
-     total = a1; total += a2;   // 21
-     // @Shape field accepts any variant; a non-Shape object is rejected
-     alloc(box, holder); box.s = p;
-     acc = 21;                  // marker: acc ends at 21
-     // implicit goto(end)
+state 'start {
+  rule start {
+    alloc(c, Circle); c.r = 2;
+    alloc(q, Square); q.side = 3;
+    alloc(p, Point);
+    a1 = call(area, c);        // 12
+    a2 = call(area, q);        // 9
+    total = a1; total += a2;   // 21
+    // @Shape field accepts any variant; a non-Shape object is rejected
+    alloc(box, holder); box.s = p;
+    acc = 21;                  // marker: acc ends at 21
+    // implicit goto(end)
+  }
+
 }
+

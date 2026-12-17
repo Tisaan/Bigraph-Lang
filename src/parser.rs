@@ -331,6 +331,13 @@ pub struct Parser {
 
 type PResult<T> = Result<T, String>;
 
+/// Result of parsing one `state` declaration.
+struct StateDecl {
+    rules: Vec<Rule>,
+    priority: Option<(String, Vec<String>)>,
+    rels: Vec<StateRel>,
+}
+
 impl Parser {
     pub fn new(src: &str) -> PResult<Self> {
         let (toks, offs) = lex(src)?;
@@ -362,10 +369,6 @@ impl Parser {
 
     fn peek(&self) -> &Tok {
         &self.toks[self.pos]
-    }
-    /// Token at `pos + k` (Eof past the end).
-    fn peek_at(&self, k: usize) -> &Tok {
-        self.toks.get(self.pos + k).unwrap_or(&Tok::Eof)
     }
     fn next(&mut self) -> Tok {
         let t = self.toks[self.pos].clone();
@@ -415,6 +418,8 @@ impl Parser {
         }
     }
 
+    /// New syntax (v0.2.2): a program is a list of `fn`, `type` and `state`
+    /// declarations. Rules and priorities live inside state bodies.
     pub fn parse_program(&mut self) -> PResult<Program> {
         let mut rules = Vec::new();
         let mut fns = Vec::new();
@@ -426,15 +431,18 @@ impl Parser {
                 fns.push(self.parse_fn_decl()?);
             } else if matches!(self.peek(), Tok::Kw("type")) {
                 types.push(self.parse_type_decl()?);
-            } else if matches!(self.peek(), Tok::Kw("priority")) {
-                priorities.push(self.parse_priority()?);
             } else if matches!(self.peek(), Tok::Ident(s) if s == "state") {
-                // `state a { after: b; not: c }` — parsed contextually (not a
-                // keyword) so `after`/`not`/`state` stay usable as rule
-                // names, labels and variables everywhere else.
-                state_rels.push(self.parse_state_rel()?);
+                let state = self.parse_state_decl()?;
+                rules.extend(state.rules);
+                if let Some(prio) = state.priority {
+                    priorities.push(prio);
+                }
+                state_rels.extend(state.rels);
             } else {
-                rules.push(self.parse_rule()?);
+                return Err(self.err(format!(
+                    "expected 'fn', 'type' or 'state' declaration, got {}",
+                    tok_desc(self.peek())
+                )));
             }
         }
         Ok(Program {
@@ -442,65 +450,119 @@ impl Parser {
             fns,
             types,
             priorities,
-            matches: Vec::new(), // filled in by desugar()
+            matches: Vec::new(),
             state_rels,
         })
     }
 
-    /// `state a { after: b, c; not: d }` — declared relationships between
-    /// states (§9.6), checked statically over the goto CFG. `state`/`after`/
-    /// `not` are plain identifiers here, not keywords.
-    fn parse_state_rel(&mut self) -> PResult<StateRel> {
+    fn parse_state_decl(&mut self) -> PResult<StateDecl> {
         self.next(); // Ident("state")
-        let label = self.ident()?;
+        let label = self.state_name()?;
+        let mut rels = Vec::new();
+        if matches!(self.peek(), Tok::Punct('[')) {
+            self.next();
+            rels = self.parse_state_rel_chain(&label)?;
+            self.eat_punct(']')?;
+        }
         self.eat_punct('{')?;
-        let mut after = Vec::new();
-        let mut not = Vec::new();
+        let mut rules = Vec::new();
+        let mut priority = None;
         loop {
             match self.peek().clone() {
-                Tok::Ident(s) if s == "after" && matches!(self.peek_at(1), Tok::Punct(':')) => {
-                    self.next();
-                    self.next(); // ':'
-                    self.parse_label_list(&mut after)?;
-                }
-                Tok::Ident(s) if s == "not" && matches!(self.peek_at(1), Tok::Punct(':')) => {
-                    self.next();
-                    self.next(); // ':'
-                    self.parse_label_list(&mut not)?;
-                }
                 Tok::Punct('}') => {
                     self.next();
                     break;
                 }
+                Tok::Kw("priority") => {
+                    let order = self.parse_priority_in_state()?;
+                    if priority.replace((label.clone(), order)).is_some() {
+                        return Err(self.err(format!("duplicate priority in state '{label}'")));
+                    }
+                }
+                Tok::Kw("rule") => rules.push(self.parse_rule(&label)?),
                 t => {
-                    return Err(self.err_at(
-                        &self.loc(),
-                        format!(
-                            "expected 'after:', 'not:' or '}}' in state block, got {}",
-                            tok_desc(&t)
-                        ),
-                    ));
+                    return Err(self.err(format!(
+                        "expected 'rule', 'priority' or '}}' in state '{label}', got {}",
+                        tok_desc(&t)
+                    )));
                 }
             }
-            // optional separator between clauses
-            if matches!(self.peek(), Tok::Punct(';')) {
-                self.next();
-            }
         }
-        Ok(StateRel { label, after, not })
+        Ok(StateDecl {
+            rules,
+            priority,
+            rels,
+        })
     }
 
-    /// Comma-separated identifier list (`b, c, d`) into `out`.
-    fn parse_label_list(&mut self, out: &mut Vec<String>) -> PResult<()> {
+    fn state_name(&mut self) -> PResult<String> {
+        let loc = self.loc();
+        match self.next() {
+            Tok::Sym(s) => Ok(s),
+            Tok::Ident(s) => Err(self.err_at(
+                &loc,
+                format!("state names start with \"'\": write '{s}', not '{s}' alone"),
+            )),
+            t => Err(self.err_at(
+                &loc,
+                format!("expected state name like 'name, got {}", tok_desc(&t)),
+            )),
+        }
+    }
+
+    fn label_name(&mut self) -> PResult<String> {
+        match self.next() {
+            Tok::Sym(s) | Tok::Ident(s) => Ok(s),
+            t => Err(self.err(format!("expected label name, got {}", tok_desc(&t)))),
+        }
+    }
+
+    fn parse_state_rel_chain(&mut self, current: &str) -> PResult<Vec<StateRel>> {
+        let mut rels = Vec::new();
+        let mut from = self.state_name()?;
         loop {
-            out.push(self.ident()?);
-            if matches!(self.peek(), Tok::Punct(',')) {
+            let direct = if matches!(self.peek(), Tok::Punct('>')) {
+                self.next();
+                true // => lexed as one '>'
+            } else if matches!(self.peek(), Tok::Punct('-')) {
+                self.next();
+                self.eat_punct('>')?;
+                false // ->
+            } else {
+                break;
+            };
+            let to = if matches!(self.peek(), Tok::Sym(_)) {
+                self.state_name()?
+            } else {
+                current.to_string()
+            };
+            rels.push(StateRel {
+                from: from.clone(),
+                to: to.clone(),
+                direct,
+            });
+            from = to;
+        }
+        if rels.is_empty() {
+            return Err(self.err("expected a relation like 'b -> 'a inside [ ... ]"));
+        }
+        Ok(rels)
+    }
+
+    fn parse_priority_in_state(&mut self) -> PResult<Vec<String>> {
+        self.eat_kw("priority")?;
+        self.eat_punct('(')?;
+        let mut order = Vec::new();
+        loop {
+            order.push(self.ident()?);
+            if matches!(self.peek(), Tok::Punct('>')) {
                 self.next();
             } else {
                 break;
             }
         }
-        Ok(())
+        self.eat_punct(')')?;
+        Ok(order)
     }
 
     /// `match x { Circle { … } | Point { … } | _ { … } }` — arms separated by
@@ -688,25 +750,6 @@ impl Parser {
         Ok((indirect, name, args))
     }
 
-    /// `priority lbl : r1 > r2 > …` — explicit rule priority for one state
-    /// (§9.5). Rules earlier in the list fire first when several guards are
-    /// true at `lbl`; unlisted rules sort last in source order.
-    fn parse_priority(&mut self) -> PResult<(String, Vec<String>)> {
-        self.eat_kw("priority")?;
-        let label = self.ident()?;
-        self.eat_punct(':')?;
-        let mut order = Vec::new();
-        loop {
-            order.push(self.ident()?);
-            if matches!(self.peek(), Tok::Punct('>')) {
-                self.next();
-            } else {
-                break;
-            }
-        }
-        Ok((label, order))
-    }
-
     /// Field/element sort: `int | float | string | bool | sym | @T | [T; n]`.
     fn parse_field_sort(&mut self) -> PResult<FieldSort> {
         let loc = self.loc();
@@ -814,7 +857,9 @@ impl Parser {
         Ok(fields)
     }
 
-    fn parse_rule(&mut self) -> PResult<Rule> {
+    /// A rule inside a state body: `rule name [inv: …] { [when (cond) =>] ops }`.
+    /// Its state label is the enclosing state; there is no `at()` in the guard.
+    fn parse_rule(&mut self, state: &str) -> PResult<Rule> {
         self.eat_kw("rule")?;
         let name = self.ident()?;
         let inv = if matches!(self.peek(), Tok::Punct('[')) {
@@ -828,20 +873,14 @@ impl Parser {
             None
         };
         self.eat_punct('{')?;
-        self.eat_kw("when")?;
-        // `at(name)` may be omitted when it equals the rule name (§2 sugar):
-        // `rule work { when n == 1 => … }` ≡ `when at(work) && n == 1`.
-        let guard = if matches!(self.peek(), Tok::Kw("at")) {
-            self.parse_guard()?
+        let guard = if matches!(self.peek(), Tok::Kw("when")) {
+            self.next();
+            let cond = self.parse_cond()?;
+            self.eat_punct('>')?; // => is lexed as one Punct('>')
+            Guard::And(Box::new(Guard::At(state.to_string())), Box::new(cond))
         } else {
-            let extra = self.parse_cond()?;
-            match extra {
-                // bare `when =>`: just at(name)
-                Guard::At(s) if s.is_empty() => Guard::At(name.clone()),
-                other => Guard::And(Box::new(Guard::At(name.clone())), Box::new(other)),
-            }
+            Guard::At(state.to_string())
         };
-        self.eat_punct('>')?; // =>
         let effect = self.parse_ops()?;
         self.eat_punct('}')?;
         Ok(Rule {
@@ -908,123 +947,6 @@ impl Parser {
             p.push(self.ident()?);
         }
         Ok(p)
-    }
-
-    fn parse_guard(&mut self) -> PResult<Guard> {
-        self.eat_kw("at")?;
-        self.eat_punct('(')?;
-        let l = self.ident()?;
-        self.eat_punct(')')?;
-        let mut g = Guard::At(l);
-        while matches!(self.peek(), Tok::Punct('&')) {
-            self.next();
-            let path = self.parse_path()?;
-            let head = path[0].clone();
-            if path.len() == 1 {
-                let loc = self.loc();
-                match self.next() {
-                    Tok::Kw("null") => g = Guard::And(Box::new(g), Box::new(Guard::IsNull(head))),
-                    Tok::Kw("notnull") => {
-                        g = Guard::And(Box::new(g), Box::new(Guard::NotNull(head)))
-                    }
-                    Tok::Kw("is") => {
-                        let ctor = self.ident()?;
-                        g = Guard::And(
-                            Box::new(g),
-                            Box::new(Guard::IsCtor(head, ctor)),
-                        );
-                    }
-                    Tok::Punct('Q') => {
-                        match self.peek().clone() {
-                            Tok::Kw("null") => {
-                                self.next();
-                                g = Guard::And(Box::new(g), Box::new(Guard::IsNull(head)));
-                            }
-                            _ => {
-                                let v = self.parse_value()?;
-                                g = Guard::And(Box::new(g), Box::new(Guard::Eq(head, v)));
-                            }
-                        }
-                    }
-                    Tok::Punct('=') => {
-                        return Err(self.err_at(
-                            &loc,
-                            "equality in a guard is '==', not '=' ('=' is assignment in effects). \
-                             e.g. `when at(l) && x == 1`"
-                                .to_string(),
-                        ));
-                    }
-                    Tok::Punct('N') => match self.peek().clone() {
-                        Tok::Kw("null") => {
-                            self.next();
-                            g = Guard::And(Box::new(g), Box::new(Guard::NotNull(head)));
-                        }
-                        _ => {
-                            let v = self.parse_value()?;
-                            g = Guard::And(Box::new(g), Box::new(Guard::Ne(head, v)));
-                        }
-                    },
-                    Tok::Punct(op @ ('<' | '>' | 'L' | 'G')) => {
-                        let rhs = self.parse_value()?;
-                        if rhs.as_num().is_none() {
-                            return Err(self.err_at(
-                                &loc,
-                                format!(
-                                    "comparison rhs must be a number, got {rhs:?} in guard on '{head}'"
-                                ),
-                            ));
-                        }
-                        let cmp = match op {
-                            '<' => CmpOp::Lt,
-                            'L' => CmpOp::Le,
-                            '>' => CmpOp::Gt,
-                            'G' => CmpOp::Ge,
-                            _ => unreachable!(),
-                        };
-                        g = Guard::And(Box::new(g), Box::new(Guard::Cmp(head, cmp, rhs)));
-                    }
-                    t => {
-                        return Err(self.err_at(
-                            &loc,
-                            format!(
-                                "bad guard on '{head}': expected ==, !=, <, <=, >, >=, null, notnull or 'is Ctor', got {}",
-                                tok_desc(&t)
-                            ),
-                        ))
-                    }
-                }
-            } else {
-                // path like h.next — null check on the full dotted path
-                let path_str = path.join(".");
-                let loc = self.loc();
-                match self.next() {
-                    Tok::Punct('N') => {
-                        self.eat_kw("null")?;
-                        g = Guard::And(Box::new(g), Box::new(Guard::NotNull(path_str.clone())));
-                    }
-                    Tok::Punct('Q') => {
-                        self.eat_kw("null")?;
-                        g = Guard::And(Box::new(g), Box::new(Guard::IsNull(path_str.clone())));
-                    }
-                    Tok::Punct('=') => {
-                        return Err(self.err_at(
-                            &loc,
-                            format!("equality in a guard is '==', not '=' — write '{path_str} == null'"),
-                        ));
-                    }
-                    t => {
-                        return Err(self.err_at(
-                            &loc,
-                            format!(
-                                "bad guard on field path '{path_str}': expected '== null' or '!= null', got {}",
-                                tok_desc(&t)
-                            ),
-                        ))
-                    }
-                }
-            }
-        }
-        Ok(g)
     }
 
     fn parse_value(&mut self) -> PResult<Value> {
@@ -1260,11 +1182,11 @@ impl Parser {
                 }
                 let l = if matches!(self.peek(), Tok::Punct('(')) {
                     self.next();
-                    let l = self.ident()?;
+                    let l = self.label_name()?;
                     self.eat_punct(')')?;
                     l
                 } else {
-                    self.ident()?
+                    self.label_name()?
                 };
                 Ok(Op::Goto(l))
             }
@@ -1562,8 +1484,17 @@ mod tests {
 
     #[test]
     fn equality_requires_double_equals() {
-        let p = parse(r#"rule start { when at(start) && x == 1 && s == "hi" => goto(end) }"#)
-            .expect("== guards must parse");
+        let p = parse(
+            r#"state 'start {
+  rule start {
+    when (x == 1) && (s == "hi") =>
+    goto(end)
+  }
+
+}
+"#,
+        )
+        .expect("== guards must parse");
         fn eq_atoms<'a>(g: &'a Guard, out: &mut Vec<(&'a str, &'a Value)>) {
             match g {
                 Guard::And(a, b) => {
@@ -1585,14 +1516,16 @@ mod tests {
                 .any(|(v, val)| *v == "s" && **val == Value::Str("hi".into()))
         );
 
-        let err = parse("rule start { when at(start) && x = 1 => goto(end) }").unwrap_err();
-        assert!(err.contains("equality in a guard is '=='"), "{err}");
+        let err =
+            parse("state 'start {\n  rule start {\n    when (x = 1) =>\n    goto(end)\n  }\n\n}\n")
+                .unwrap_err();
+        assert!(err.contains("equality in a condition is '=='"), "{err}");
     }
 
     #[test]
     fn field_paths_and_conditions_require_double_equals() {
         let p = parse(
-            "rule start { when at(start) && h.next == null => r = &h; if (r != null) { goto(end) } }",
+            "state 'start {\n  rule start {\n    when (h.next == null) =>\n    r = &h; if (r != null) { goto(end) }\n  }\n\n}\n",
         )
         .expect("== null and borrow sugar must parse");
         assert!(format!("{:?}", p.rules[0].guard).contains("IsNull(\"h.next\")"));
@@ -1604,8 +1537,8 @@ mod tests {
         );
 
         for src in [
-            "rule start { when at(start) && h.next = null => goto(end) }",
-            "rule start { when at(start) => if (x = 1) { goto(end) } }",
+            "state 'start {\n  rule start {\n    when (h.next = null) =>\n    goto(end)\n  }\n\n}\n",
+            "state 'start {\n  rule start {\n    if (x = 1) { goto(end) }\n  }\n\n}\n",
         ] {
             let err = parse(src).unwrap_err();
             assert!(
@@ -1618,7 +1551,7 @@ mod tests {
     #[test]
     fn adt_decls_and_match_parse() {
         let p = parse(
-            "type Shape = Circle { r: int } | Point\nrule start { when at(start) => alloc(c, Circle); match c { Circle { c.r = 1 } | Point { } } goto(end) }",
+            "type Shape = Circle { r: int }\n| Point\n\nstate 'start {\n  rule start {\n    alloc(c, Circle); match c { Circle { c.r = 1 } | Point { } } goto(end)\n  }\n\n}\n",
         )
         .unwrap();
         let td = &p.types[0];
@@ -1638,7 +1571,7 @@ mod tests {
     #[test]
     fn product_type_with_extends_still_parses() {
         let p = parse(
-            "type B = { v: int }\ntype D = B { extra: string }\nrule s { when at(s) => goto(end) }",
+            "type B = { v: int }\ntype D = B { extra: string }\n\nstate 's {\n  rule s {\n    goto(end)\n  }\n\n}\n",
         )
         .unwrap();
         assert!(p.types[1].extends.as_deref() == Some("B"));
@@ -1648,7 +1581,7 @@ mod tests {
     #[test]
     fn arrays_parse_with_int_indices() {
         let p = parse(
-            "rule start { when at(start) => alloc(a, [int; 4]); a[0] = 1; i = 2; v = a[i]; n = len(a); goto(end) }",
+            "state 'start {\n  rule start {\n    alloc(a, [int; 4]); a[0] = 1; i = 2; v = a[i]; n = len(a); goto(end)\n  }\n\n}\n",
         )
         .unwrap();
         assert!(matches!(
@@ -1679,7 +1612,7 @@ mod tests {
     #[test]
     fn functions_parse_signature_arguments_and_returns() {
         let p = parse(
-            "fn add(n: int) -> int { n += 1; ret n }\nrule start { when at(start) => acc = call(add, 41); cb = fn add; r = call *cb (acc); goto(end) }",
+            "fn add(n: int) -> int { n += 1; ret n }\n\nstate 'start {\n  rule start {\n    acc = call(add, 41); cb = fn add; r = call *cb (acc); goto(end)\n  }\n\n}\n",
         )
         .unwrap();
         assert_eq!(p.fns[0].sig.params.len(), 1);
@@ -1706,17 +1639,21 @@ mod tests {
 
     #[test]
     fn error_locations_are_line_and_column_accurate() {
-        let err = parse("rule start {\n  when at(start) && x = 1 => goto(end)\n}").unwrap_err();
-        assert!(err.starts_with("line 2, col 23:"), "{err}");
+        let err =
+            parse("state 'start {\n  rule start {\n    when (x = 1) =>\n    goto(end)\n  }\n\n}\n")
+                .unwrap_err();
+        assert!(err.starts_with("line 3, col 13:"), "{err}");
     }
 
     #[test]
     fn rule_sugar_omits_at_when_it_matches_the_rule_name() {
         // bare `when =>` = at(name)
-        let p = parse("rule start { when => acc = 1 }").unwrap();
+        let p = parse("state 'start {\n  rule start {\n    acc = 1\n  }\n\n}\n").unwrap();
         assert_eq!(p.rules[0].guard, Guard::At("start".into()));
         // `when n == 1 =>` = at(name) && n == 1 (parens optional)
-        let p = parse("rule work { when n == 1 => acc = 2 }").unwrap();
+        let p =
+            parse("state 'work {\n  rule work {\n    when (n == 1) =>\n    acc = 2\n  }\n\n}\n")
+                .unwrap();
         assert_eq!(
             p.rules[0].guard,
             Guard::And(
@@ -1725,10 +1662,12 @@ mod tests {
             )
         );
         // explicit at() still works and wins when different
-        let p = parse("rule a { when at(b) => goto(end) }").unwrap();
+        let p = parse("state 'b {\n  rule a {\n    goto(end)\n  }\n\n}\n").unwrap();
         assert_eq!(p.rules[0].guard, Guard::At("b".into()));
         // field-path atom without parens
-        let p = parse("rule w { when h.next == null => acc = 1 }").unwrap();
+        let p =
+            parse("state 'w {\n  rule w {\n    when (h.next == null) =>\n    acc = 1\n  }\n\n}\n")
+                .unwrap();
         assert_eq!(
             p.rules[0].guard,
             Guard::And(
@@ -1740,11 +1679,13 @@ mod tests {
 
     #[test]
     fn implicit_trailing_goto_end_is_added_by_desugar() {
-        let p = crate::sugar::desugar(&parse("rule start { when at(start) => acc = 1 }").unwrap());
+        let p = crate::sugar::desugar(
+            &parse("state 'start {\n  rule start {\n    acc = 1\n  }\n\n}\n").unwrap(),
+        );
         assert!(matches!(p.rules[0].effect.last(), Some(Op::Goto(l)) if l == "end"));
         // explicit goto is not doubled
         let p = crate::sugar::desugar(
-            &parse("rule start { when at(start) => acc = 1; goto(done) }").unwrap(),
+            &parse("state 'start {\n  rule start {\n    acc = 1; goto(done)\n  }\n\n}\n").unwrap(),
         );
         assert_eq!(p.rules[0].effect.len(), 2);
         assert!(matches!(p.rules[0].effect.last(), Some(Op::Goto(l)) if l == "done"));

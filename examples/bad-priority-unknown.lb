@@ -1,12 +1,22 @@
 // NEGATIVE (compile-time): the priority directive names rule 'ghost' which
 // does not exist — rejected.
 
-priority work: a > ghost
-
-rule start {
-  when at(start) => n = 1; goto(work)
+state 'work {
+  priority (a > ghost)
 }
 
-rule a {
-  when n == 1 => acc = 1; goto(end)
+state 'start {
+  rule start {
+    n = 1; goto(work)
+  }
+
 }
+
+state 'a {
+  rule a {
+    when (n == 1) =>
+    acc = 1; goto(end)
+  }
+
+}
+

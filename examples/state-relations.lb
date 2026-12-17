@@ -3,26 +3,37 @@
 // the only route to fin (mid dominates fin), and err is a self-loop dead end
 // that never reaches fin. acc ends at 7.
 
-priority mid: tofin > toerr
+state 'mid {
+  priority (tofin > toerr)
+  rule tofin {
+    when (c == 0) =>
+    goto(fin)
+  }
 
-state fin { after: mid; not: err }
+  rule toerr {
+    goto(err)
+  }
 
-rule start {
-  when at(start) => c = 0; goto(mid)
 }
 
-rule tofin {
-  when at(mid) && c == 0 => goto(fin)
+state 'fin ['mid -> ] {
+  rule fin {
+    acc = 7; goto(end)
+  }
+
 }
 
-rule toerr {
-  when at(mid) => goto(err)
+state 'start {
+  rule start {
+    c = 0; goto(mid)
+  }
+
 }
 
-rule err {
-  when at(err) => goto(err)
+state 'err {
+  rule err {
+    goto(err)
+  }
+
 }
 
-rule fin {
-  when at(fin) => acc = 7; goto(end)
-}

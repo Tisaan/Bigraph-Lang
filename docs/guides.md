@@ -12,11 +12,26 @@ Use a symbol variable + equality guards; the checker proves the guards
 exclusive with z3:
 
 ```text
-rule start {
-  when => mode = 'fast; goto(work)
+
+state 'start {
+  rule start {
+    mode = 'fast; goto(work)
+  }
+
 }
-rule fast_path { when at(work) && mode == 'fast => acc = 1 }
-rule slow_path { when at(work) && mode != 'fast => acc = 2 }
+
+state 'work {
+  rule fast_path {
+    when (mode == 'fast) =>
+    acc = 1
+  }
+
+  rule slow_path {
+    when (mode != 'fast) =>
+    acc = 2
+  }
+
+}
 ```
 
 See `examples/dispatch.lb` (all value sorts in guards).
@@ -27,10 +42,21 @@ When a fallback overlaps the specific cases and z3 can't prove disjointness,
 use a `priority` directive (§9.5):
 
 ```text
-priority work: specific > fallback
 
-rule specific { when at(work) && n == 1 => acc = 10 }
-rule fallback { when at(work)            => acc = 99 }   // implicit goto(end)
+// implicit goto(end)
+
+state 'work {
+  priority (specific > fallback)
+  rule specific {
+    when (n == 1) =>
+    acc = 10
+  }
+
+  rule fallback {
+    acc = 99
+  }
+
+}
 ```
 
 `specific` fires when its guard holds; otherwise `fallback`. See
@@ -42,10 +68,31 @@ still rejected: `examples/bad-priority-overlap.lb`.
 States = labels; transitions = rules with guards on state variables:
 
 ```text
-rule start  { when => state = 'idle;  goto(loop) }
-rule run    { when at(loop) && state == 'idle  => state = 'busy;  goto(loop) }
-rule stop   { when at(loop) && state == 'busy  => state = 'done;  goto(end) }
-rule idle   { when at(loop) && state == 'done  => acc = 0 }
+
+state 'start {
+  rule start {
+    state = 'idle;  goto(loop)
+  }
+
+}
+
+state 'loop {
+  rule run {
+    when (state == 'idle) =>
+    state = 'busy;  goto(loop)
+  }
+
+  rule stop {
+    when (state == 'busy) =>
+    state = 'done;  goto(end)
+  }
+
+  rule idle {
+    when (state == 'done) =>
+    acc = 0
+  }
+
+}
 ```
 
 Rules sharing `at(loop)` must have exclusive guards (or priorities) — here
@@ -53,26 +100,36 @@ the `state == …` equalities are provably disjoint by z3.
 
 ### 3b. Declaring state relationships (§9.6)
 
-If a state must only be reachable *through* another, declare it — the checker
-verifies it over the goto CFG and rejects violations at compile time:
+If a state must only be reachable through another, declare it in the state
+header — the checker verifies it over the goto CFG and rejects violations:
 
-```text
-state fin { after: mid; not: err }   // every path to fin passes mid; none visits err
+```
+state 'fin ['mid => ] { ... }   // mid is fin's only direct predecessor
+state 'fin ['mid -> ] { ... }   // mid reaches fin (intermediates allowed)
 ```
 
 See `examples/state-relations.lb` (accepted) and `examples/bad-state-after.lb` /
-`bad-state-not.lb` (rejected). Indirect jumps (`goto *x`) make the check
-conservative: they count as edges to every declared state.
+`bad-state-not.lb` (rejected). Indirect jumps (`goto *x`) count as edges to
+every declared state, so the check is conservative.
 
 ## 4. Error handling without exceptions
 
 Model errors as a value + a guarded handler (with priority if needed):
 
 ```text
-priority handle: on_error > ok
 
-rule ok       { when at(handle) && err == 0    => acc = 42 }
-rule on_error { when at(handle)               => acc = -1 }
+state 'handle {
+  priority (on_error > ok)
+  rule ok {
+    when (err == 0) =>
+    acc = 42
+  }
+
+  rule on_error {
+    acc = -1
+  }
+
+}
 ```
 
 ## 5. Linked list / tree traversal (ownership walk)
@@ -80,15 +137,20 @@ rule on_error { when at(handle)               => acc = -1 }
 Pointer fields are real link edges; move along them and drop the tail:
 
 ```text
+
 type List = { next: @List, val: int }
 
-rule sum {
-  when at(sum) && h.next != null
-  => acc += h.val; h = move h.next; goto(sum)
-}
-rule tail {
-  when at(sum) && h.next == null
-  => acc += h.val; drop(h); goto(end)
+state 'sum {
+  rule sum {
+    when (h.next != null) =>
+    acc += h.val; h = move h.next; goto(sum)
+  }
+
+  rule tail {
+    when (h.next == null) =>
+    acc += h.val; drop(h); goto(end)
+  }
+
 }
 ```
 
@@ -103,8 +165,12 @@ any `obj.f` pointer field) is on the link, `drop(x)` is refused — statically
 and at runtime:
 
 ```text
-rule bad {
-  when => alloc(h, v); borrow(r, h); drop(h)   // rejected
+
+state 'bad {
+  rule bad {
+    alloc(h, v); borrow(r, h); drop(h)   // rejected
+  }
+
 }
 ```
 
@@ -131,13 +197,23 @@ type Holder = { next: @B }
 ## 8. Functions and first-class labels/fns
 
 ```text
+
 fn helper(n: int) -> int { n += 1; ret n }
-rule init {
-  when
-  => cb = fn helper; cont = @after;
-     acc = call(helper, 41); acc = call *cb (acc); goto *cont
+
+state 'init {
+  rule init {
+    cb = fn helper; cont = @after;
+    acc = call(helper, 41); acc = call *cb (acc); goto *cont
+  }
+
 }
-rule after { when => goto(end) }
+
+state 'after {
+  rule after {
+    goto(end)
+  }
+
+}
 ```
 
 Functions are independent of rules (no `at()` precondition). Calls pass
@@ -177,4 +253,4 @@ a `while` is optional (inferred). See `examples/sugar-if-while.lb`.
 4. Every typed-field write has a provable sort (not ⊤) and a matching pointee
    type for `@T` fields.
 5. `call`/`goto *x` targets exist and hold the right kind (fn / label).
-6. `state a { after: b; not: c }` relations hold over the goto CFG (§9.6).
+6. `state 'a ['b -> / => ]` relations hold over the goto CFG (§9.6).

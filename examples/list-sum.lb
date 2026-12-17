@@ -3,19 +3,30 @@
 // h is own + never borrowed → inferred grade 1, which licenses drop(h).
 // Sugar shown: `at(name)` omitted when it equals the rule name.
 
-rule init {
-  when at(init) => acc = 0; alloc(h, next, val); goto(loop)
+state 'init {
+  rule init {
+    acc = 0; alloc(h, next, val); goto(loop)
+  }
+
 }
 
-rule loop {
-  when h.next != null
-  => acc += h.next.val; goto(loop)
+state 'loop {
+  rule loop {
+    when (h.next != null) =>
+    acc += h.next.val; goto(loop)
+  }
+
+  rule exit {
+    when (h.next == null) =>
+    goto(free)
+  }
+
 }
 
-rule exit {
-  when at(loop) && h.next == null => goto(free)
+state 'free {
+  rule free {
+    drop(h)   // implicit goto(end)
+  }
+
 }
 
-rule free {
-  when => drop(h)   // implicit goto(end)
-}

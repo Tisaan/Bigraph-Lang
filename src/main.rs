@@ -14,59 +14,169 @@ use std::process::ExitCode;
 const SUITE: &[(&str, &str)] = &[
     (
         "sum-then-drop (ok)",
-        r#"
-rule start { when at(start) => acc = 0; alloc(h, next, val); goto(loop) }
-rule loop  [ inv: h:own, acc:const, h:1 ] {
-  when at(loop) && h.next != null => acc += h.next.val; goto(loop)
+        r#"state 'start {
+  rule start {
+    acc = 0; alloc(h, next, val); goto(loop)
+  }
+
 }
-rule exit  [ inv: h:own, acc:const, h:1 ] { when at(loop) && h.next == null => goto(free) }
-rule free  [ inv: h:own, h:1 ] { when at(free) => drop(h); goto(done) }
-rule done  { when at(done) => goto(end) }
+
+state 'loop {
+  rule loop [ inv: h:own, acc:const, h:1 ] {
+    when (h.next != null) =>
+    acc += h.next.val; goto(loop)
+  }
+
+  rule exit [ inv: h:own, acc:const, h:1 ] {
+    when (h.next == null) =>
+    goto(free)
+  }
+
+}
+
+state 'free {
+  rule free [ inv: h:own, h:1 ] {
+    drop(h); goto(done)
+  }
+
+}
+
+state 'done {
+  rule done {
+    goto(end)
+  }
+
+}
 "#,
     ),
     (
         "drop-with-live-borrow (must fail statically)",
-        r#"
-rule start { when at(start) => alloc(h, next); borrow(r, h); drop(h); goto(done) }
-rule done  { when at(done) => goto(end) }
+        r#"state 'start {
+  rule start {
+    alloc(h, next); borrow(r, h); drop(h); goto(done)
+  }
+
+}
+
+state 'done {
+  rule done {
+    goto(end)
+  }
+
+}
 "#,
     ),
     (
         "double-drop (must fail)",
-        r#"
-rule start { when at(start) => alloc(h, next); drop(h); drop(h); goto(done) }
-rule done  { when at(done) => goto(end) }
+        r#"state 'start {
+  rule start {
+    alloc(h, next); drop(h); drop(h); goto(done)
+  }
+
+}
+
+state 'done {
+  rule done {
+    goto(end)
+  }
+
+}
 "#,
     ),
     (
         "typed-values dispatch (ok)",
-        r#"
-rule start { when at(start) => mode = 'fast; x = 3; y = 2.5; s = "hi"; b = true; goto(work) }
-rule work  [ inv: mode:const, x:const, y:const, s:const, b:const ] {
-  when at(work) && mode == 'fast && b == true && x > 0 => acc = 0; acc += 1; goto(fin)
+        r#"state 'start {
+  rule start {
+    mode = 'fast; x = 3; y = 2.5; s = "hi"; b = true; goto(work)
+  }
+
 }
-rule slow  { when at(work) && mode != 'fast => acc = 0; goto(fin) }
-rule fin   { when at(fin) && y >= 2.5 && s == "hi" => goto(done) }
-rule done  { when at(done) => goto(end) }
+
+state 'work {
+  rule work [ inv: mode:const, x:const, y:const, s:const, b:const ] {
+    when (mode == 'fast) && (b == true) && (x > 0) =>
+    acc = 0; acc += 1; goto(fin)
+  }
+
+  rule slow {
+    when (mode != 'fast) =>
+    acc = 0; goto(fin)
+  }
+
+}
+
+state 'fin {
+  rule fin {
+    when (y >= 2.5) && (s == "hi") =>
+    goto(done)
+  }
+
+}
+
+state 'done {
+  rule done {
+    goto(end)
+  }
+
+}
 "#,
     ),
     (
         "fn args/ret + dynamic call + first-class label (ok)",
-        r#"
-fn helper(n: int) -> int { n += 1; ret n }
+        r#"fn helper(n: int) -> int { n += 1; ret n }
 fn other(n: int) -> int { n += 10; ret n }
-rule start { when at(start) => cont = @after; acc = call(helper, 41); cb = fn other; acc = call *cb (acc); goto *cont }
-rule after { when at(after) => goto(done) }
-rule done  { when at(done) => goto(end) }
+
+state 'start {
+  rule start {
+    cont = @after; acc = call(helper, 41); cb = fn other; acc = call *cb (acc); goto *cont
+  }
+
+}
+
+state 'after {
+  rule after {
+    goto(done)
+  }
+
+}
+
+state 'done {
+  rule done {
+    goto(end)
+  }
+
+}
 "#,
     ),
     (
         "indirect goto via label var (ok)",
-        r#"
-rule start { when at(start) => tgt = @b; goto *tgt }
-rule a     { when at(a) => goto(done) }
-rule b     { when at(b) => goto(done) }
-rule done  { when at(done) => goto(end) }
+        r#"state 'start {
+  rule start {
+    tgt = @b; goto *tgt
+  }
+
+}
+
+state 'a {
+  rule a {
+    goto(done)
+  }
+
+}
+
+state 'b {
+  rule b {
+    goto(done)
+  }
+
+}
+
+state 'done {
+  rule done {
+    goto(end)
+  }
+
+}
 "#,
     ),
 ];

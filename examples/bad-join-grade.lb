@@ -2,18 +2,33 @@
 // at the join the grade must be ω (max), so drop(h) after the join is
 // rejected even though the other branch never borrowed.
 
-rule init {
-  when at(init) => alloc(h, next); c = 1; goto(split)
+state 'init {
+  rule init {
+    alloc(h, next); c = 1; goto(split)
+  }
+
 }
 
-rule b1 {
-  when c == 1 => borrow(r, h); goto(join)
+state 'b1 {
+  rule b1 {
+    when (c == 1) =>
+    borrow(r, h); goto(join)
+  }
+
 }
 
-rule b2 {
-  when c != 1 => goto(join)
+state 'b2 {
+  rule b2 {
+    when (c != 1) =>
+    goto(join)
+  }
+
 }
 
-rule j {
-  when at(join) => drop(h); goto(end)   // must be rejected: join grade = ω
+state 'join {
+  rule j {
+    drop(h); goto(end)   // must be rejected: join grade = ω
+  }
+
 }
+

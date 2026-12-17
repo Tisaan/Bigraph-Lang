@@ -2,14 +2,25 @@
 // at the SAME priority level (both unlisted) — without a priority directive
 // separating them, the checker must reject the overlap.
 
-rule start {
-  when at(start) => n = 1; goto(work)
+state 'start {
+  rule start {
+    n = 1; goto(work)
+  }
+
 }
 
-rule a {
-  when n == 1 => acc = 1; goto(end)
+state 'a {
+  rule a {
+    when (n == 1) =>
+    acc = 1; goto(end)
+  }
+
 }
 
-rule b {
-  when => acc = 2; goto(end)
+state 'b {
+  rule b {
+    acc = 2; goto(end)
+  }
+
 }
+

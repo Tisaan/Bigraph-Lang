@@ -1,7 +1,10 @@
 // NEGATIVE: double free. Statically rejected (drop twice on one own handle);
 // runtime: the drop rule simply does not match the second time.
 
-rule start {
-  when
-  => alloc(h, next); drop(h); drop(h); goto(done)
+state 'start {
+  rule start {
+    alloc(h, next); drop(h); drop(h); goto(done)
+  }
+
 }
+

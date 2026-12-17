@@ -2,16 +2,19 @@
 
 type Box = { v: int }
 
-rule init {
-  when
-  => alloc(a, [int; 4]);
-     a[0] = 10; a[1] = 7; a[2] = 3;
-     v = a[2];                 // literal index
-     i = 1; w = a[i];          // int variable index
-     n = len(a);               // n == 4
-     alloc(p, [@Box; 2]);
-     alloc(b, Box); b.v = 42;
-     p[0] = b;                 // pointer element: a real link edge
-     acc = 0; acc += 1
-     // implicit goto(end)
+state 'init {
+  rule init {
+    alloc(a, [int; 4]);
+    a[0] = 10; a[1] = 7; a[2] = 3;
+    v = a[2];                 // literal index
+    i = 1; w = a[i];          // int variable index
+    n = len(a);               // n == 4
+    alloc(p, [@Box; 2]);
+    alloc(b, Box); b.v = 42;
+    p[0] = b;                 // pointer element: a real link edge
+    acc = 0; acc += 1
+    // implicit goto(end)
+  }
+
 }
+

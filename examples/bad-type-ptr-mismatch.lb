@@ -4,7 +4,10 @@
 type List = { next: @List, val: int }
 type Other = { y: int }
 
-rule start {
-  when
-  => alloc(h, List); alloc(o, Other); h.next = o   // @Other ≠ @List; implicit goto(end)
+state 'start {
+  rule start {
+    alloc(h, List); alloc(o, Other); h.next = o   // @Other ≠ @List; implicit goto(end)
+  }
+
 }
+

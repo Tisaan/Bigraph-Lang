@@ -1,12 +1,22 @@
 // NEGATIVE (compile-time): priority lists rule 'b' under label 'other', but
 // 'b' guards at(work), not at(other) — rejected.
 
-priority other: b
-
-rule start {
-  when at(start) => n = 1; goto(work)
+state 'other {
+  priority (b)
 }
 
-rule b {
-  when n == 1 => acc = 1; goto(end)
+state 'start {
+  rule start {
+    n = 1; goto(work)
+  }
+
 }
+
+state 'b {
+  rule b {
+    when (n == 1) =>
+    acc = 1; goto(end)
+  }
+
+}
+

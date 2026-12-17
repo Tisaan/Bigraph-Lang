@@ -1,27 +1,41 @@
-// NEGATIVE (compile-time): `state fin { after: mid }` claims every path to
-// fin passes through mid — but start has a direct edge to fin via work's
-// c == 0 arm, so mid does not dominate fin and the relation is violated.
+// NEGATIVE (compile-time): `state 'fin ['mid => ]` claims mid is fin's only
+// direct predecessor — but work also gotos fin directly, so the relation
+// is violated.
 
-state fin { after: mid }
+state 'fin ['mid -> ] {
+  rule fin {
+    acc = 1; goto(end)
+  }
 
-rule start {
-  when at(start) => c = 0; goto(work)
 }
 
-rule work {
-  when c == 0 => goto(fin)   // bypass: fin reachable without mid
+state 'start {
+  rule start {
+    c = 0; goto(work)
+  }
+
 }
 
-rule other {
-  when => goto(mid)
+state 'work {
+  priority (work > other)
+  rule work {
+    when (c == 0) =>
+    goto(fin)   // bypass: fin reachable without mid
+  }
+
 }
 
-rule mid {
-  when at(mid) => goto(fin)
+state 'other {
+  rule other {
+    goto(mid)
+  }
+
 }
 
-rule fin {
-  when => acc = 1; goto(end)
+state 'mid {
+  rule mid {
+    goto(fin)
+  }
+
 }
 
-priority work: work > other

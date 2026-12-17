@@ -485,11 +485,26 @@ mod tests {
     #[test]
     fn folds_literal_guards_into_direct_dispatch() {
         let (program, p) = compile(
-            r#"
-            rule start { when at(start) => c = 1; goto(work) }
-            rule a { when at(work) && c == 1 => acc = 10; goto(end) }
-            rule b { when at(work) && c != 1 => acc = 99; goto(end) }
-            "#,
+            r#"state 'start {
+  rule start {
+    c = 1; goto(work)
+  }
+
+}
+
+state 'work {
+  rule a {
+    when (c == 1) =>
+    acc = 10; goto(end)
+  }
+
+  rule b {
+    when (c != 1) =>
+    acc = 99; goto(end)
+  }
+
+}
+"#,
         );
         let fixed = p.fixed_rule("work").expect("c == 1 is known at work");
         assert_eq!(program.rules[fixed].name, "a");
@@ -499,13 +514,39 @@ mod tests {
     #[test]
     fn does_not_fold_at_a_join_with_conflicting_facts() {
         let (_program, p) = compile(
-            r#"
-            rule start { when at(start) => c = 1; goto(split) }
-            rule a { when at(split) && sel == 1 => c = 2; goto(join) }
-            rule b { when at(split) && sel != 1 => c = 3; goto(join) }
-            rule j { when at(join) && c == 1 => acc = 1; goto(end) }
-            rule k { when at(join) && c != 1 => acc = 2; goto(end) }
-            "#,
+            r#"state 'start {
+  rule start {
+    c = 1; goto(split)
+  }
+
+}
+
+state 'split {
+  rule a {
+    when (sel == 1) =>
+    c = 2; goto(join)
+  }
+
+  rule b {
+    when (sel != 1) =>
+    c = 3; goto(join)
+  }
+
+}
+
+state 'join {
+  rule j {
+    when (c == 1) =>
+    acc = 1; goto(end)
+  }
+
+  rule k {
+    when (c != 1) =>
+    acc = 2; goto(end)
+  }
+
+}
+"#,
         );
         assert!(p.fixed_rule("join").is_none(), "c is unknown at the join");
     }
@@ -513,11 +554,22 @@ mod tests {
     #[test]
     fn resolves_indirect_goto_and_call() {
         let (_program, p) = compile(
-            r#"
-            fn helper() -> unit { ret }
-            rule start { when at(start) => tgt = @after; cb = fn helper; call *cb; goto *tgt }
-            rule after { when at(after) => goto(end) }
-            "#,
+            r#"fn helper() -> unit { ret }
+
+state 'start {
+  rule start {
+    tgt = @after; cb = fn helper; call *cb; goto *tgt
+  }
+
+}
+
+state 'after {
+  rule after {
+    goto(end)
+  }
+
+}
+"#,
         );
         assert_eq!(
             p.replacement_op("start", "start", 3),
@@ -536,10 +588,22 @@ mod tests {
     #[test]
     fn pins_only_rules_that_do_not_write_guard_inputs() {
         let (_program, p) = compile(
-            r#"
-            rule start { when at(start) && flag == 1 => acc = 0; acc += 2; goto(end) }
-            rule other { when at(other) && c == 1 => c = 2; goto(end) }
-            "#,
+            r#"state 'start {
+  rule start {
+    when (flag == 1) =>
+    acc = 0; acc += 2; goto(end)
+  }
+
+}
+
+state 'other {
+  rule other {
+    when (c == 1) =>
+    c = 2; goto(end)
+  }
+
+}
+"#,
         );
         assert!(p.is_pinned("start", "start"));
         assert!(!p.is_pinned("other", "other"), "c is written by the rule");
@@ -548,10 +612,21 @@ mod tests {
     #[test]
     fn z3_prunes_contradictory_guards() {
         let (_program, p) = compile(
-            r#"
-            rule start { when at(start) => goto(work) }
-            rule dead { when at(work) && x == 1 && x == 2 => acc = 1; goto(end) }
-            "#,
+            r#"state 'start {
+  rule start {
+    goto(work)
+  }
+
+}
+
+state 'work {
+  rule dead {
+    when (x == 1) && (x == 2) =>
+    acc = 1; goto(end)
+  }
+
+}
+"#,
         );
         assert!(p.live_rules("work").is_none(), "x cannot be both 1 and 2");
     }

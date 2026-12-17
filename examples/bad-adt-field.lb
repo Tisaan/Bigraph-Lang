@@ -1,8 +1,8 @@
 // NEGATIVE (compile-time): Circle has no field 'side' — writing it is a
 // static error (the tag is known: c is Circle).
 
-type Shape = Circle { r: int } | Square { side: int } | Point
-
+type Shape = Circle { r: int }
+| Square { side: int } | Point
 fn get(c: own) -> int {
   n = 0;
   match c {
@@ -12,9 +12,12 @@ fn get(c: own) -> int {
   ret 0
 }
 
-rule start {
-  when
-  => alloc(c, Circle); c.r = 1;
-     n = call(get, c)
-     // implicit goto(end)
+state 'start {
+  rule start {
+    alloc(c, Circle); c.r = 1;
+    n = call(get, c)
+    // implicit goto(end)
+  }
+
 }
+

@@ -4,16 +4,23 @@
 // checker rejects the overlap; with it, only same-level pairs must be
 // exclusive. acc ends at 10 (specific path), not 99 (fallback path).
 
-priority work: specific > fallback
+state 'work {
+  priority (specific > fallback)
+  rule specific {
+    when (n == 1) =>
+    acc = 10; goto(end)
+  }
 
-rule start {
-  when at(start) => n = 1; goto(work)
+  rule fallback {
+    acc = 99; goto(end)
+  }
+
 }
 
-rule specific {
-  when at(work) && n == 1 => acc = 10; goto(end)
+state 'start {
+  rule start {
+    n = 1; goto(work)
+  }
+
 }
 
-rule fallback {
-  when at(work) => acc = 99; goto(end)
-}

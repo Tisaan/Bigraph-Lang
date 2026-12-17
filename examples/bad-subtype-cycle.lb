@@ -4,6 +4,10 @@
 type A = B { x: int }
 type B = A { y: int }
 
-rule init {
-  when at(init) => goto(end)
+state 'init {
+  rule init {
+    goto(end)
+  }
+
 }
+

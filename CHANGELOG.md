@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.2 — 2026-12-17
+
+**Breaking syntax change** (see `ideas/0.2.2-new-syntax.md`): states now own
+their rules, priorities and relations.
+
+- A state is `state 'name ['b -> 'a => ] { … }`; state names start with `'`.
+  Rules and `priority (a > b)` directives live **inside** the state body —
+  top-level `rule`/`priority` declarations and the old `state a { after: …;
+  not: … }` form are gone.
+- A rule is `rule n { [when (cond) =>] ops }`: no `at()` in its guard (the
+  enclosing state is the label), and `when … =>` is optional for unconditional
+  rules.
+- State relations (§9.6) are now **static assertions** written in the state
+  header: `'a -> 'b` (a path exists), `'a => 'b` (b's *only* direct predecessor
+  is a). `not` is removed. The final relation's target defaults to the state
+  being declared. Indirect control flow is handled conservatively.
+- Function bodies may omit a trailing `ret`: an implicit unit `ret` is added
+  in desugar.
+- All 32 examples, the built-in suite and every test fixture were migrated;
+  every doc snippet re-verified. 65 unit tests.
+- Gates: fmt, clippy -D warnings, 65 tests, 6-case suite, 32 examples, links OK.
+
 ## 0.2.1 — 2026-12-16
 
 Breaking change: functions are independent of rules.
