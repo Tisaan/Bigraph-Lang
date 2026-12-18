@@ -1,7 +1,9 @@
-// POSITIVE: state relationships (§9.6). 'fin' may only be entered after
-// passing through 'mid', and never after 'err'. Here start -> mid -> fin is
-// the only route to fin (mid dominates fin), and err is a self-loop dead end
-// that never reaches fin. acc ends at 7.
+// POSITIVE: named paths (§9.6). 'fin' may only be entered from 'mid
+// (mid is fin's only direct predecessor) and every path to fin passes
+// through mid (mid dominates fin); 'err' is a self-loop dead end that
+// never lies on a path to fin. acc ends at 7.
+
+path 'to_fin = 'start -> 'mid => 'fin !'err
 
 state 'mid {
   priority (tofin > toerr)
@@ -16,7 +18,7 @@ state 'mid {
 
 }
 
-state 'fin ['mid -> ] {
+state 'fin [on 'to_fin] {
   rule fin {
     acc = 7; goto(end)
   }
@@ -36,4 +38,3 @@ state 'err {
   }
 
 }
-

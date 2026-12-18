@@ -1,26 +1,30 @@
 # Changelog
 
-## 0.2.2 — 2026-12-17
+## 0.2.2 — 2026-12-18
 
 **Breaking syntax change** (see `ideas/0.2.2-new-syntax.md`): states now own
-their rules, priorities and relations.
+their rules and priorities; state relations become **named paths**.
 
-- A state is `state 'name ['b -> 'a => ] { … }`; state names start with `'`.
+- A state is `state 'name [on 'path, …] { … }`; state names start with `'`.
   Rules and `priority (a > b)` directives live **inside** the state body —
   top-level `rule`/`priority` declarations and the old `state a { after: …;
   not: … }` form are gone.
 - A rule is `rule n { [when (cond) =>] ops }`: no `at()` in its guard (the
   enclosing state is the label), and `when … =>` is optional for unconditional
   rules.
-- State relations (§9.6) are now **static assertions** written in the state
-  header: `'a -> 'b` (a path exists), `'a => 'b` (b's *only* direct predecessor
-  is a). `not` is removed. The final relation's target defaults to the state
-  being declared. Indirect control flow is handled conservatively.
+- State relations (§9.6) are now **named paths**: `path 'gate = 'start -> 'mid => 'fin`
+  attached with `state 'fin [on 'gate]`. Links are static assertions over the
+  goto CFG: `'a -> 'b` is **dominance** (every entry→'b path passes through
+  'a), `'a => 'b` is a direct predecessor — several `=>` sources on one state
+  union into its allowed-predecessor set — and `!'c` excludes `'c` from all
+  entry→endpoint paths. A trailing arrow with no target opens the path (the
+  attaching state becomes its endpoint); `use 'base` extends an earlier path.
+  If any rule uses `goto *x`/`call *x`, path checks are skipped (conservative).
 - Function bodies may omit a trailing `ret`: an implicit unit `ret` is added
   in desugar.
 - All 32 examples, the built-in suite and every test fixture were migrated;
-  every doc snippet re-verified. 65 unit tests.
-- Gates: fmt, clippy -D warnings, 65 tests, 6-case suite, 32 examples, links OK.
+  every doc snippet re-verified. 72 unit tests.
+- Gates: fmt, clippy -D warnings, 72 tests, 6-case suite, 32 examples, links OK.
 
 ## 0.2.1 — 2026-12-16
 

@@ -28,7 +28,7 @@ headers + dylib automatically. Rust via `rustup`.
 
 ## The language (v1 surface syntax, v0.2.2 state syntax)
 
-A program is a list of **type declarations**, **fn declarations**, and **states**:
+A program is a list of **type declarations**, **fn declarations**, **named paths**, and **states**:
 
 ```
 type List = { next: @List, val: int }   // custom type: fields with sorts; @T = pointer field
@@ -37,8 +37,10 @@ fn helper(n: int) -> int {              // independent of states; ret optional a
   n += 1; ret n
 }
 
-state 'name [inv: x:own, h:1, ...] {    // inv: optional (inferred if omitted)
-  rule r1 {                             // rules live inside their state
+path 'gate = 'start -> 'mid => 'fin !'err   // named path: dominance, direct pred, exclusion (§9.6)
+
+state 'name [on 'gate] {                // attach named paths in the header
+  rule r1 [inv: x:own, h:1, ...] {      // inv: optional (inferred if omitted)
     when (x > 0) && (h != null) =>      // conditions: parenthesized atoms, && joined
     op; op
   }
@@ -141,26 +143,38 @@ Among rules whose guard is true at `work`, the one earliest in the list fires
 required between rules at the *same* priority level — so a catch-all
 (`when (n == 1)` and unconditional rules) can coexist with specific handlers via priority.
 
-### State relationships (§9.6)
+### Named paths (§9.6)
 
-A relation is declared in a state's `[...]` header and checked **statically**
-over the goto CFG (a violation is a compile error, like the dead-state check):
+States relate to each other through **named paths** — reusable patterns
+declared at top level and attached to states with `[...] [on 'p]`. All links
+are checked **statically** over the goto CFG (a violation is a compile error,
+like the dead-state check):
 
 ```
+path 'gate  = 'start -> 'mid => 'fin      // chain: dominance then direct predecessor
+path 'clean = use 'gate !'err             // extend an earlier path, exclude 'err
 
-state 'fin ['mid -> ] {
-}
+state 'fin [on 'clean] { … }              // attach (comma-separated for several)
 ```
 
-- `'a -> 'b` — a path from `'a` to `'b` exists (intermediate states allowed).
-- `'a => 'b` — `'b` has `'a` as its **only** direct predecessor ("directly followed by").
-- The last relation's target is the state being declared and may be omitted:
-  `['mid => ]` in `state 'fin` means `'mid => 'fin`.
+- `'a -> 'b` — **dominance**: every path from the entry to `'b` passes through
+  `'a` (removing `'a` disconnects `'b` from the entry). `'b` must be
+  entry-reachable, so a dead branch can never satisfy it vacuously.
+- `'a => 'b` — `'a` is a **direct predecessor** of `'b`. When several paths
+  attached to the same state declare `=>` links, their sources form the
+  state's *allowed-predecessor set*: the actual predecessors must equal that
+  set exactly (a multi-entry gate, e.g. `done` reachable only from `ok` and
+  `error`).
+- `!'c` — **exclusion**: no path from the entry to the endpoint visits `'c`.
+- A trailing arrow with no target leaves the path **open**
+  (`path 'p = 'a -> 'b =>`); the state attaching it with `on` becomes the
+  endpoint. A closed path's endpoint must equal the attaching state.
+- `use 'base` extends a path declared **earlier** (no cycles, no forward refs).
 
-Indirect control flow (`goto *x` / `call *x`) has no static target, so any
-state containing one is conservatively linked to *every* declared state: the
-analysis stays sound (never a false rejection) but proves less. Function bodies
-(live under reserved `__fn_*` labels) are not user states and are excluded.
+Indirect control flow (`goto *x` / `call *x`) has no static target, so when
+any rule contains one, all path checks are **skipped** — conservative: never
+a false rejection. Function bodies (live under reserved `__fn_*` labels) are
+not user states and are excluded.
 
 ### Effects (ops)
 
@@ -264,9 +278,9 @@ explicit `inv:` overrides the inference.
 | `examples/bad-priority-overlap.lb` | **rejected statically**: overlapping guards at the *same* priority level (no directive separates them) |
 | `examples/bad-priority-unknown.lb` | **rejected statically**: priority names a nonexistent rule |
 | `examples/bad-priority-wrong-label.lb` | **rejected statically**: priority lists a rule under the wrong label |
-| `examples/state-relations.lb` | **state relationships (§9.6)**: `state 'fin ['mid => ]` — mid is fin's only direct predecessor; acc = 7 |
-| `examples/bad-state-after.lb` | **rejected statically**: `'mid => 'fin` violated — fin has another direct predecessor |
-| `examples/bad-state-not.lb` | **rejected statically**: `'err -> 'fin` violated — err never reaches fin |
+| `examples/state-relations.lb` | **named paths (§9.6)**: `path 'to_fin = 'start -> 'mid => 'fin !'err` — mid dominates fin, is its only predecessor, err excluded; acc = 7 |
+| `examples/bad-state-after.lb` | **rejected statically**: `path 'gate = 'mid => 'fin` violated — allowed predecessors [mid], found [mid, work] |
+| `examples/bad-state-not.lb` | **rejected statically**: `path 'clean = 'start -> 'fin !'err` — exclusion 'err violated, err lies on a path to fin |
 | `examples/array-basics.lb` | **fixed-size arrays**: `alloc(a, [int; 4])`, literal/variable `int` indices, `len(a)`, and a `[@Box; 2]` pointer array |
 | `examples/adt-shapes.lb` | **ADTs (sum types)**: `type Shape = Circle {…} | Square {…} | Point`, `alloc(x, Circle)`, `x is Circle` guards, statically-exhaustive `match`, `@Shape` width subtyping, acc = 21 |
 | `examples/bad-adt-ptr.lb` | **rejected statically**: `@Shape` field assigned an object of unrelated type `Other` (width subtyping is by ADT, not by name) |
@@ -276,11 +290,11 @@ explicit `inv:` overrides the inference.
 ## Architecture
 
 ```
-src/ast.rs       AST: Program { rules, fns, types, priorities, state_rels, matches }
+src/ast.rs       AST: Program { rules, fns, types, priorities, paths, path_uses, matches }
 src/parser.rs    hand-rolled lexer + parser (rule sugar: optional at(name), parens)
 src/sugar.rs     desugaring: if/while/match → rules, implicit start/end + goto(end)
 src/heap.rs      the bigraph: frames stack, objs, dense link partition; drop = exact-link match
-src/checker.rs   static checker: kinds + grades, z3 guard exclusivity, state relations
+src/checker.rs   static checker: kinds + grades, z3 guard exclusivity, named paths
 src/bytecode.rs  flat instruction arena (Ins) over interned u32 operands
 src/sym.rs       process-global interner: every name → one u32 id
 src/runner.rs    dynamic runner: pc = (label_id, opidx), matcher-enforced safety
@@ -335,9 +349,9 @@ so examples actually compute — see `examples/compute.lb` (`acc` ends at 6).
 ## Known v1 limitations
 
 - `inv:` inference is per-rule, not a real loop-invariant fixpoint (v2 item).
-- State relationships (§9.6) are reachability and direct-predecessor checks
-  over the goto CFG; indirect jumps count as edges to every state, so a
-  relation can be unprovable but is never falsely accepted.
+- Named paths (§9.6) are dominance / predecessor-set / avoidance checks over
+  the goto CFG; when any `goto *x` exists the checks are skipped entirely,
+  so a path assertion is never falsely accepted.
 - Custom types support nominal **subtyping** via `extends` (checked
   statically and at runtime); there is no structural typing yet. Pointer
   fields support single edges; fixed-size `int`-indexed arrays `[T; n]` are

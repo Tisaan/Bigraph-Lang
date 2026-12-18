@@ -14,9 +14,11 @@ pub struct Program {
     /// `match` sites after desugaring: dispatch label + scrutinee, used by the
     /// checker for static exhaustiveness.
     pub matches: Vec<MatchSite>,
-    /// Declared state relationships (`state 'a ['b -> 'c => ]`), checked
+    /// Named path declarations (`path 'p = 'a -> 'b => 'fin`), checked
     /// statically over the goto CFG. Not touched by desugaring.
-    pub state_rels: Vec<StateRel>,
+    pub paths: Vec<PathDecl>,
+    /// State attachments (`state 'fin [on 'p, …]`) referencing path names.
+    pub path_uses: Vec<PathUse>,
 }
 
 /// A desugared `match x { … }`: the checker verifies that the arms at
@@ -27,21 +29,53 @@ pub struct MatchSite {
     pub scrutinee: String,
 }
 
-/// One edge in a declared state path (§9.6), written inside the `[]` header
-/// of a state: `'a -> 'b` (reachability, intermediates allowed) or
-/// `'a => 'b` (direct successor). The final edge of a chain targets the
-/// state being declared and may omit that target: `['b -> 'a => ]`.
-///
-/// Both are **static assertions**: the checker verifies them over the goto
-/// CFG. For a direct edge the target must have the source as its *only*
-/// predecessor; for a reachability edge a path must exist. Indirect control
-/// flow (`goto *x`) conservatively links to every declared state.
+/// Kind of one link in a named path (§9.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathLinkKind {
+    /// `'a -> 'b` — **dominance**: every path from the entry to `'b` passes
+    /// through `'a` (removing `'a` disconnects `'b` from the entry).
+    Dominates,
+    /// `'a => 'b` — `'a` is a **direct predecessor** of `'b`. When several
+    /// paths attached to the same state declare `=>` links, their sources
+    /// form the state's allowed-predecessor set (see checker).
+    Direct,
+}
+
+/// One link in a named path: `'a -> 'b` or `'a => 'b`. An empty `to` means
+/// the path is **open**: it ends at whatever state attaches it with `on`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct StateRel {
+pub struct PathLink {
     pub from: String,
     pub to: String,
-    /// true for `=>` (direct/exclusive successor), false for `->` (path).
-    pub direct: bool,
+    pub kind: PathLinkKind,
+}
+
+/// A named, reusable path pattern (§9.6):
+/// `path 'gate = 'start -> 'mid => 'fin` or, extending an earlier path,
+/// `path 'clean = use 'gate !'err`. Paths may only reference paths declared
+/// **before** them (no cycles, no forward references).
+///
+/// All links are **static assertions** verified over the goto CFG by the
+/// checker. Indirect control flow (`goto *x`) has no static target, so when
+/// any rule contains one the path checks are skipped (conservative: never a
+/// false rejection).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PathDecl {
+    pub name: String,
+    /// `use 'base` — inherit another path's links and exclusions first.
+    pub base: Option<String>,
+    pub links: Vec<PathLink>,
+    /// `!'c` — no path from the entry to the endpoint visits `'c`.
+    pub excludes: Vec<String>,
+}
+
+/// `state 'fin [on 'clean, …]` — attach named paths to a state. A closed
+/// path's endpoint must equal the state; an open path takes the state as
+/// its endpoint.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PathUse {
+    pub state: String,
+    pub path: String,
 }
 
 /// A function signature. Return type is explicit: `None` means unit, otherwise

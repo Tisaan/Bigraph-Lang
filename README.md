@@ -50,9 +50,10 @@ state 'free {
 Values: `int · float · string · bool · symbol ('name) · @label` (first-class labels,
 `goto *x`) · `fn name` (first-class functions). Functions are independent of rules:
 `fn f(p: int) -> int { …; ret v }` with `dst = call(f, args)` or `dst = call *cb (args)`.
-States may also declare **relationships** — `state 'fin ['mid => 'err => ]`
-(mid is fin's only direct predecessor, which directly precedes err), checked
-statically over the goto CFG (§9.6). A successful run prints every
+States may also be gated by **named paths** — `path 'gate = 'start -> 'mid => 'fin !'err`
+then `state 'fin [on 'gate]` (mid dominates fin and is its only direct
+predecessor; no path to fin visits err), checked statically over the goto CFG
+(§9.6). A successful run prints every
 top-level variable (`name = value`; handles as `own(obj N)` / `ref(obj N)` / `null`).
 Full reference in
 [language reference](docs/language-reference.md).
@@ -63,12 +64,12 @@ Prototype v1: static + dynamic checking agree on the test suite (safe programs r
 drop-with-borrow and double-drop are rejected on both layers). Custom types with
 nominal subtyping (`type D = B { … }`), first-class functions/labels, explicit
 state priorities (`priority (a > b)` in a state), compile-time sort checks at joins, a
-dead-state check, state relationships (`state 'a ['b -> ]`), and comptime dispatch
+dead-state check, named paths (`path 'gate = 'start -> 'mid => 'fin !'err` + `on 'gate`, §9.6), and comptime dispatch
 specialization are implemented — see the
 AS-BUILT log in the idea doc and `src/compile.rs`. The runner executes a flat
 bytecode IR over an interned (`u32`-id) dense heap (`src/bytecode.rs`,
 `src/sym.rs`): no per-step string/clone allocation, O(1) exact-link `drop`
-check, semantics and error output unchanged. 65 unit tests + 6-case suite +
+check, semantics and error output unchanged. 72 unit tests + 6-case suite +
 32 examples.
 Not yet done: machine-checked (Rocq) proof of the core calculus, SMT-inferred loop
 invariants, I/O, concurrency, resizable arrays (fixed-size `[T; n]` with `int`
@@ -77,7 +78,7 @@ indices and matcher-enforced bounds exist), cycle GC. See §10 of the idea doc a
 
 ## Releases
 
-- **v0.2.2** (2026-12-17) — **breaking syntax change**: states own their rules, priorities and relations (`state 'name { rule … }`); top-level `rule`/`priority` and `at()` in guards are gone; relations are `->`/`=>` static assertions; fn bodies may omit `ret`. 65 tests, 32 examples.
+- **v0.2.2** (2026-12-18) — **breaking syntax change**: states own their rules and priorities (`state 'name { rule … }`); top-level `rule`/`priority` and `at()` in guards are gone; state relations become **named paths** (`path 'p = 'a -> 'b => 'fin !'err`, attached with `state 'fin [on 'p]`): `->` is dominance, `=>` an allowed-predecessor set (union across paths), `!` an exclusion; fn bodies may omit `ret`. 72 tests, 32 examples.
 - **v0.2.1** (2026-12-16) — **breaking**: `fn f = label` is an error; functions
   are independent declarations with typed parameters, returns and `dst = call(...)`
   / `call *cb(...)`. Also adds fixed-size `int`-indexed arrays `[T; n]` with
@@ -86,8 +87,7 @@ indices and matcher-enforced bounds exist), cycle GC. See §10 of the idea doc a
   and `@Shape` width subtyping (any variant of the ADT). Representation pass:
   flat bytecode IR over a dense interned heap (`src/bytecode.rs`, `src/sym.rs`)
   — no per-step string/clone allocation, O(1) exact-link `drop`, semantics and
-  diagnostics unchanged. Plus: state relationships (`state 'a ['b -> ]`,
-  §9.6, static CFG check), `run` prints all top-level variables (not just `acc`),
+  diagnostics unchanged. Plus: `run` prints all top-level variables (not just `acc`),
   and rule sugar (`at(name)` optional when it equals the rule name, implicit
   trailing `goto(end)`). 65 unit tests, 32 examples.
 - **v0.2.0** (2026-12-15) — comptime path specialization: literal-fact dispatch

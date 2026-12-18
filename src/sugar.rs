@@ -441,7 +441,8 @@ pub fn desugar(program: &Program) -> Program {
         types: program.types.clone(),
         priorities: program.priorities.clone(),
         matches: match_sites,
-        state_rels: program.state_rels.clone(),
+        paths: program.paths.clone(),
+        path_uses: program.path_uses.clone(),
     };
     infer_inv(p)
 }

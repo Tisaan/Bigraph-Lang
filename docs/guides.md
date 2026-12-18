@@ -98,19 +98,29 @@ state 'loop {
 Rules sharing `at(loop)` must have exclusive guards (or priorities) — here
 the `state == …` equalities are provably disjoint by z3.
 
-### 3b. Declaring state relationships (§9.6)
+### 3b. Declaring named paths (§9.6)
 
-If a state must only be reachable through another, declare it in the state
-header — the checker verifies it over the goto CFG and rejects violations:
+If a state must only be reachable through another — or never via some
+error state — declare a **named path** at top level and attach it with
+`on` in the state header. The checker verifies every link over the goto
+CFG and rejects violations:
 
 ```
-state 'fin ['mid => ] { ... }   // mid is fin's only direct predecessor
-state 'fin ['mid -> ] { ... }   // mid reaches fin (intermediates allowed)
+path 'gate  = 'start -> 'mid => 'fin   // mid dominates fin; mid is fin's only predecessor
+path 'clean = use 'gate !'err          // ...and no path to fin visits 'err
+
+state 'fin [on 'clean] { ... }
 ```
+
+- `'a -> 'b` dominance, `'a => 'b` direct predecessor, `!'c` exclusion.
+- Several `on` paths on one state union their `=>` sources into an
+  allowed-predecessor set (multi-entry gate).
+- A trailing `=>` with no target is an open path; the attaching state
+  is its endpoint.
 
 See `examples/state-relations.lb` (accepted) and `examples/bad-state-after.lb` /
-`bad-state-not.lb` (rejected). Indirect jumps (`goto *x`) count as edges to
-every declared state, so the check is conservative.
+`bad-state-not.lb` (rejected). If any rule uses `goto *x`, path checks are
+skipped (conservative — never a false rejection).
 
 ## 4. Error handling without exceptions
 
@@ -253,4 +263,4 @@ a `while` is optional (inferred). See `examples/sugar-if-while.lb`.
 4. Every typed-field write has a provable sort (not ⊤) and a matching pointee
    type for `@T` fields.
 5. `call`/`goto *x` targets exist and hold the right kind (fn / label).
-6. `state 'a ['b -> / => ]` relations hold over the goto CFG (§9.6).
+6. Every `path`/`on` assertion holds over the goto CFG (§9.6).

@@ -82,23 +82,32 @@ int on the other is rejected at compile time (`bad-type-join.lb`) — the checke
 must *prove* the sort, it never assumes it. Runtime checks remain as a
 backstop when the static sort is ⊤.
 
-## 5. State relationships (§9.6)
+## 5. Named paths (§9.6)
 
-On top of per-state guards, a state may declare **how it relates to other
-states on the goto CFG** — checked statically, like the dead-state check:
+On top of per-state guards, states may declare **how they relate to other
+states on the goto CFG** through named, reusable **paths** — checked
+statically, like the dead-state check:
 
 ```
-state 'fin ['mid -> 'err => ] { ... }
+path 'gate  = 'start -> 'mid => 'fin
+path 'clean = use 'gate !'err
+
+state 'fin [on 'clean] { ... }
 ```
 
-- `'a -> 'b` — a path from `'a` to `'b` exists (intermediates allowed).
-- `'a => 'b` — `'b`'s only direct predecessor is `'a`.
-- The final relation's target defaults to the state being declared
-  (`['mid => ]` inside `state 'fin` means `'mid => 'fin`).
+- `'a -> 'b` — **dominance**: every path from the entry to `'b` passes through
+  `'a` (the target must be entry-reachable, so dead branches can't satisfy it
+  vacuously).
+- `'a => 'b` — `'a` is a direct predecessor of `'b`. Several paths attached to
+  one state union their `=>` sources into that state's allowed-predecessor
+  set, which the actual predecessors must equal exactly.
+- `!'c` — no entry→endpoint path visits `'c` (the avoidance "not").
+- A trailing arrow with no target opens the path (`'a -> 'b =>`); the state
+  attaching it with `on` becomes the endpoint.
 
-Violations are compile errors. Indirect jumps (`goto *x`) count as edges to
-every declared state, so the check stays sound (never a false rejection) but
-proves less. Fn bodies live under reserved `__fn_*` labels and are not user
+Violations are compile errors. Indirect jumps (`goto *x`) have no static
+target, so when one exists all path checks are skipped — sound (never a false
+rejection). Fn bodies live under reserved `__fn_*` labels and are not user
 states.
 
 ## 6. Priorities and exclusivity (§9.5)

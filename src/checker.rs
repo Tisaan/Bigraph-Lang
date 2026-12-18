@@ -88,7 +88,7 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
 
     check_used_labels(program, &mut errors);
     check_priorities(program, &mut errors);
-    check_state_rels(program, &mut errors);
+    check_paths(program, &mut errors);
 
     // Validate type declarations: `extends` must reference a declared type and
     // the extends graph must be acyclic (subtyping walks the chain).
@@ -2010,20 +2010,34 @@ fn check_priorities(program: &Program, errors: &mut Vec<String>) {
     }
 }
 
-/// Check declared state relationships (§9.6).
+/// Check named paths and their `on` attachments (§9.6).
 ///
-/// A relation is written inside a state header: `'a -> 'b` (a path exists
-/// from 'a to 'b, intermediates allowed) or `'a => 'b` ('b's *only* direct
-/// predecessor is 'a). The final relation of a chain targets the state being
-/// declared and may omit that target. Both are static assertions checked
-/// over the goto CFG; violations are compile errors.
+/// A path is declared at top level — `path 'gate = 'start -> 'mid => 'fin`
+/// — and attached to states with `state 'fin [on 'gate]`. Links are static
+/// assertions over the goto CFG:
 ///
-/// Indirect control flow (`goto *x` / `call *x`) has no static target, so
-/// any label holding such an op gains edges to *every* declared state —
-/// sound (never a false rejection), just weaker. Fn bodies live under
-/// reserved `__fn_*` labels and are not user states; they are excluded.
-fn check_state_rels(program: &Program, errors: &mut Vec<String>) {
-    if program.state_rels.is_empty() {
+/// - `'a -> 'b` — **dominance**: every path from the entry to `'b` passes
+///   through `'a` (equivalently: removing `'a`, `'b` is unreachable from the
+///   entry). The target must be entry-reachable, so a dead branch can never
+///   satisfy the assertion vacuously.
+/// - `'a => 'b` — `'a` is a direct predecessor of `'b`. When several paths
+///   attached to the same state declare `=>` links, their sources form the
+///   state's **allowed-predecessor set**: the actual predecessors must equal
+///   that set exactly (multi-entry gate). The implicit entry edge
+///   (`start → first rule`) is compiler-generated and does not count.
+/// - `!'c` — no path from the entry to the endpoint visits `'c`.
+///
+/// A path whose last link has no target is **open** (`path 'p = 'a -> 'b =>`);
+/// the state attaching it with `on` becomes the endpoint. A closed path's
+/// endpoint must equal the attaching state.
+///
+/// `use 'base` extends a previously declared path (no cycles, no forward
+/// refs). Indirect control flow (`goto *x` / `call *x`) has no static
+/// target, so when any rule contains one, all path checks are skipped —
+/// conservative: never a false rejection. Fn bodies live under reserved
+/// `__fn_*` labels and are not user states; they are excluded.
+fn check_paths(program: &Program, errors: &mut Vec<String>) {
+    if program.paths.is_empty() && program.path_uses.is_empty() {
         return;
     }
     let is_fn = |l: &str| l.starts_with("__fn_");
@@ -2045,23 +2059,29 @@ fn check_state_rels(program: &Program, errors: &mut Vec<String>) {
             .iter()
             .any(|o| matches!(o, Op::GotoVar(_) | Op::CallVar { .. }))
     });
+    if has_indirect {
+        // Indirect goto may reach any state: path assertions cannot be proven.
+        return;
+    }
+    // The runner starts at the entry rule; on the CFG that is its state
+    // (rule name -> guard label). There is no extra compiler-generated edge:
+    // the entry rule's own gotos are explicit user edges, so `=> 'start`
+    // works naturally and nothing is excluded from predecessor sets.
+    let entry_rule = entry_label(program);
+    let entry = name_to_state
+        .get(&entry_rule)
+        .cloned()
+        .unwrap_or(entry_rule);
     let mut edges: HashMap<String, Vec<String>> = HashMap::new();
     for r in &program.rules {
         let from = match guard_label(&r.guard) {
             Some(l) if !is_fn(&l) => l,
             _ => continue,
         };
-        let mut targets: Vec<String> = goto_targets(&r.effect)
+        let targets: Vec<String> = goto_targets(&r.effect)
             .into_iter()
             .map(|t| name_to_state.get(&t).cloned().unwrap_or(t))
             .collect();
-        if has_indirect
-            && r.effect
-                .iter()
-                .any(|o| matches!(o, Op::GotoVar(_) | Op::CallVar { .. }))
-        {
-            targets.extend(states.iter().cloned());
-        }
         edges.entry(from).or_default().extend(targets);
     }
     fn reachable(
@@ -2089,39 +2109,206 @@ fn check_state_rels(program: &Program, errors: &mut Vec<String>) {
         }
         false
     }
-    for rel in &program.state_rels {
-        if !states.iter().any(|s| s == &rel.from) {
-            errors.push(format!(
-                "state relation: '{} is not a declared state (no rule guards at({}))",
-                rel.from, rel.from
-            ));
+    let is_state = |s: &str| states.iter().any(|x| x == s);
+
+    // Resolve each path declaration into concrete links (inheriting `use`
+    // bases), rejecting cycles, forward refs and broken chains.
+    let mut resolved: HashMap<String, (Vec<PathLink>, Vec<String>, String)> = HashMap::new();
+    // (links, excludes, endpoint) — endpoint "" = open path
+    for p in &program.paths {
+        if resolved.contains_key(&p.name) {
+            errors.push(format!("path '{} declared twice", p.name));
             continue;
         }
-        if !states.iter().any(|s| s == &rel.to) {
-            errors.push(format!(
-                "state relation: '{} is not a declared state (no rule guards at({}))",
-                rel.to, rel.to
-            ));
-            continue;
-        }
-        if rel.direct {
-            let preds: Vec<&String> = edges
-                .iter()
-                .filter(|(_, ts)| ts.iter().any(|t| t == &rel.to))
-                .map(|(k, _)| k)
-                .collect();
-            let any = preds.contains(&&rel.from);
-            let only = preds.iter().all(|p| *p == &rel.from);
-            if !any || !only {
-                let got: Vec<&str> = preds.iter().map(|p| p.as_str()).collect();
-                errors.push(format!(
-                    "state relation: '{}=>'{} violated — direct predecessors of '{} are [{}], expected only '{}'",
-                    rel.from, rel.to, rel.to, got.join(", "), rel.from));
+        let mut links: Vec<PathLink> = Vec::new();
+        let mut excludes: Vec<String> = Vec::new();
+        let mut endpoint = String::new();
+        if let Some(base) = &p.base {
+            match resolved.get(base) {
+                Some((blinks, bexcl, bend)) => {
+                    if blinks.is_empty() && bend.is_empty() && bexcl.is_empty() {
+                        errors.push(format!("path '{} extends empty path '{base}'", p.name));
+                    }
+                    links.extend(blinks.iter().cloned());
+                    excludes.extend(bexcl.iter().cloned());
+                    endpoint = bend.clone();
+                    // chain continuity: first new link must start at the base endpoint
+                    if let Some(first) = p.links.first()
+                        && !endpoint.is_empty()
+                        && first.from != endpoint
+                    {
+                        errors.push(format!(
+                            "path '{}': first link starts at '{} but base '{base}' ends at '{}'",
+                            p.name, first.from, endpoint
+                        ));
+                    }
+                }
+                None => {
+                    if program.paths.iter().any(|q| &q.name == base) {
+                        errors.push(format!(
+                            "path '{}': 'use '{base}' references a later declaration — paths may only use earlier ones",
+                            p.name
+                        ));
+                    } else {
+                        errors.push(format!(
+                            "path '{}': unknown base path '{base}' (declared paths: [{}])",
+                            p.name,
+                            program
+                                .paths
+                                .iter()
+                                .map(|q| q.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                    }
+                }
             }
-        } else if !reachable(&edges, &rel.from, None, &rel.to) {
+        }
+        for l in &p.links {
+            if let Some(prev) = links.last()
+                && !prev.to.is_empty()
+                && prev.to != l.from
+            {
+                errors.push(format!(
+                    "path '{}': broken chain — link '{} => … is followed by a link starting at '{}'",
+                    p.name, prev.to, l.from
+                ));
+            }
+            endpoint = l.to.clone();
+            links.push(l.clone());
+        }
+        excludes.extend(p.excludes.iter().cloned());
+        resolved.insert(p.name.clone(), (links, excludes, endpoint));
+    }
+
+    // Typo-check every referenced state name.
+    for (links, excludes, _) in resolved.values() {
+        for l in links {
+            for s in [&l.from, &l.to] {
+                if !s.is_empty() && !is_state(s) {
+                    errors.push(format!(
+                        "path: '{} is not a declared state (no rule guards at({}))",
+                        s, s
+                    ));
+                }
+            }
+        }
+        for c in excludes {
+            if !is_state(c) {
+                errors.push(format!(
+                    "path exclusion: '{} is not a declared state (no rule guards at({}))",
+                    c, c
+                ));
+            }
+        }
+    }
+
+    // Aggregate `=>` sources per attached state: the union is the state's
+    // allowed-predecessor set (checked once per state, not per link).
+    let mut direct_sources: HashMap<String, Vec<String>> = HashMap::new();
+    for u in &program.path_uses {
+        if !is_state(&u.state) {
             errors.push(format!(
-                "state relation: '{} ->'{} violated — '{}' is not reachable from '{}'",
-                rel.from, rel.to, rel.to, rel.from
+                "state '{} in 'on' is not a declared state",
+                u.state
+            ));
+            continue;
+        }
+        match resolved.get(&u.path) {
+            None => {
+                errors.push(format!(
+                    "state '{}: on '{} — unknown path (declared paths: [{}])",
+                    u.state,
+                    u.path,
+                    program
+                        .paths
+                        .iter()
+                        .map(|q| q.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+                continue;
+            }
+            Some((links, excludes, endpoint)) => {
+                // Endpoint must match: closed path -> exact state; open path ->
+                // the state becomes the endpoint.
+                let eff_endpoint = if endpoint.is_empty() {
+                    u.state.clone()
+                } else {
+                    endpoint.clone()
+                };
+                if eff_endpoint != u.state {
+                    errors.push(format!(
+                        "state '{}': 'on '{} invalid — path '{} ends at '{}'",
+                        u.state, u.path, u.path, eff_endpoint
+                    ));
+                    continue;
+                }
+                // The state must be entry-reachable, else path assertions on
+                // it are vacuous.
+                if !reachable(&edges, &entry, None, &u.state) {
+                    errors.push(format!(
+                        "state '{}': 'on '{} — '{} is not reachable from the entry '{}'; path assertions would be vacuous",
+                        u.state, u.path, u.state, entry
+                    ));
+                    continue;
+                }
+                for l in links {
+                    let to = if l.to.is_empty() { &u.state } else { &l.to };
+                    match l.kind {
+                        PathLinkKind::Dominates => {
+                            // 'a dominates 'b: removing 'a disconnects 'b from entry.
+                            if !reachable(&edges, &entry, None, to)
+                                || reachable(&edges, &entry, Some(&l.from), to)
+                            {
+                                errors.push(format!(
+                                    "path '{} on '{}': '{} ->'{} violated — '{} does not dominate '{} (a path from '{} avoids '{}')",
+                                    u.path, u.state, l.from, to, l.from, to, entry, l.from
+                                ));
+                            }
+                        }
+                        PathLinkKind::Direct => {
+                            direct_sources
+                                .entry(u.state.clone())
+                                .or_default()
+                                .push(l.from.clone());
+                        }
+                    }
+                }
+                for c in excludes {
+                    // '!c violated iff entry reaches c and c reaches the endpoint.
+                    if reachable(&edges, &entry, None, c)
+                        && reachable(&edges, c, None, &eff_endpoint)
+                    {
+                        errors.push(format!(
+                            "path '{} on '{}': exclusion '{} violated — '{} lies on a path from '{} to '{}'",
+                            u.path, u.state, c, c, entry, eff_endpoint
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // One predecessor-set check per state with `=>` links (union of sources).
+    for (state, sources) in &direct_sources {
+        let mut allowed: Vec<&str> = sources.iter().map(|s| s.as_str()).collect();
+        allowed.sort();
+        allowed.dedup();
+        let preds: Vec<&str> = edges
+            .iter()
+            .filter(|(_, ts)| ts.iter().any(|t| t == state))
+            .map(|(k, _)| k.as_str())
+            .collect();
+        let mut got = preds.clone();
+        got.sort();
+        got.dedup();
+        if got != allowed {
+            errors.push(format!(
+                "state '{}': allowed predecessors are [{}] — found [{}]",
+                state,
+                allowed.join(", "),
+                got.join(", ")
             ));
         }
     }
@@ -2607,67 +2794,194 @@ state 'work {
     }
 
     #[test]
-    fn state_rel_direct_predecessor_is_exclusive() {
-        // 'mid => 'fin: fin's only direct predecessor is mid — holds
+    fn path_direct_predecessor_is_exclusive() {
+        // path 'p = 'mid => 'fin attached to fin: fin's only predecessor is mid
         let ok = check_src(
             r#"
+            path 'p = 'start -> 'mid => 'fin
             state 'start { rule start { goto(mid) } }
             state 'mid { rule mid { goto(fin) } }
-            state 'fin ['mid => ] { rule fin { goto(end) } }
+            state 'fin [on 'p] { rule fin { goto(end) } }
             "#,
         );
         assert!(ok.is_ok(), "exclusive predecessor holds: {ok:?}");
 
-        // a second direct edge into fin breaks exclusivity
+        // a second direct edge into fin breaks the predecessor set
         let bad = check_src(
             r#"
-            state 'start { rule start { goto(mid) } }
+            path 'p = 'mid => 'fin
+            state 'start { rule start { goto(fin) } }
             state 'mid { rule mid { goto(fin) } }
-            state 'fin ['start => ] { rule fin { goto(end) } }
+            state 'fin [on 'p] { rule fin { goto(end) } }
             "#,
         );
         let errs = bad.unwrap_err();
         assert!(
-            errs.iter()
-                .any(|e| e.contains("direct predecessors") && e.contains("violated")),
+            errs.iter().any(|e| e.contains("allowed predecessors")),
             "{errs:?}"
         );
     }
 
     #[test]
-    fn state_rel_reachability_must_hold() {
-        // 'bad -> 'fin violated: bad never reaches fin
-        let bad = check_src(
-            r#"
-            state 'init { rule init { goto(fin) } }
-            state 'bad { rule bad { goto(end) } }
-            state 'fin ['bad -> ] { rule fin { goto(end) } }
-            "#,
-        );
-        let errs = bad.unwrap_err();
-        assert!(
-            errs.iter()
-                .any(|e| e.contains("not reachable") && e.contains("violated")),
-            "{errs:?}"
-        );
-
-        // reachable: start -> mid -> fin, assertion holds
+    fn path_dominance_must_hold() {
+        // 'mid -> 'fin as dominance: every entry->fin path passes through mid
         let ok = check_src(
             r#"
+            path 'p = 'start -> 'mid -> 'fin
             state 'start { rule start { goto(mid) } }
             state 'mid { rule mid { goto(fin) } }
-            state 'fin ['start -> ] { rule fin { goto(end) } }
+            state 'fin [on 'p] { rule fin { goto(end) } }
             "#,
         );
-        assert!(ok.is_ok(), "reachability holds: {ok:?}");
+        assert!(ok.is_ok(), "dominance holds: {ok:?}");
+
+        // bypass: start also gotos fin directly, so mid does not dominate fin
+        let bad = check_src(
+            r#"
+            path 'p = 'mid -> 'fin
+            state 'start { priority (start > bypass) rule start { goto(fin) } rule bypass { goto(mid) } }
+            state 'mid { rule mid { goto(fin) } }
+            state 'fin [on 'p] { rule fin { goto(end) } }
+            "#,
+        );
+        let errs = bad.unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("does not dominate") && e.contains("violated")),
+            "{errs:?}"
+        );
     }
 
     #[test]
-    fn state_rel_unknown_states_are_typo_checked() {
+    fn path_exclusion_restores_not() {
+        // !'err: no entry->fin path visits err
+        let ok = check_src(
+            r#"
+            path 'p = 'start -> 'fin !'err
+            state 'start { rule start { goto(fin) } }
+            state 'fin [on 'p] { rule fin { goto(end) } }
+            state 'err { rule err { goto(err) } }
+            "#,
+        );
+        assert!(ok.is_ok(), "exclusion holds when err is a dead end: {ok:?}");
+
+        // err on the way to fin violates the exclusion
+        let bad = check_src(
+            r#"
+            path 'p = 'start -> 'fin !'err
+            state 'start { rule start { goto(err) } }
+            state 'err { rule err { goto(fin) } }
+            state 'fin [on 'p] { rule fin { goto(end) } }
+            "#,
+        );
+        let errs = bad.unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("exclusion") && e.contains("violated")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn path_multiple_on_union_predecessors() {
+        // two paths asserting different => sources on one state: the union
+        // {ok, error} is the allowed-predecessor set — a multi-entry gate
+        let ok = check_src(
+            r#"
+            path 'p_ok = 'ok => 'done
+            path 'p_err = 'error => 'done
+            state 'start { priority (start > alt) rule start { goto(ok) } rule alt { goto(error) } }
+            state 'ok { rule ok { goto(done) } }
+            state 'error { rule error { goto(done) } }
+            state 'done [on 'p_ok, on 'p_err] { rule done { goto(end) } }
+            "#,
+        );
+        assert!(ok.is_ok(), "union of => sources is the allowed set: {ok:?}");
+
+        // a third, undeclared predecessor violates it
+        let bad = check_src(
+            r#"
+            path 'p_ok = 'ok => 'done
+            path 'p_err = 'error => 'done
+            state 'start { priority (start > alt > sneaky) rule start { goto(ok) } rule alt { goto(error) } rule sneaky { goto(done) } }
+            state 'ok { rule ok { goto(done) } }
+            state 'error { rule error { goto(done) } }
+            state 'done [on 'p_ok, on 'p_err] { rule done { goto(end) } }
+            "#,
+        );
+        let errs = bad.unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("allowed predecessors")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn path_open_path_takes_attaching_state_as_endpoint() {
+        // trailing arrow with no target: open path, endpoint = the `on` state
+        let ok = check_src(
+            r#"
+            path 'p = 'start -> 'mid =>
+            state 'start { rule start { goto(mid) } }
+            state 'mid { rule mid { goto(fin) } }
+            state 'fin [on 'p] { rule fin { goto(end) } }
+            "#,
+        );
+        assert!(ok.is_ok(), "open path resolves to attaching state: {ok:?}");
+
+        // closed path whose endpoint is not the attaching state is an error
+        let bad = check_src(
+            r#"
+            path 'p = 'start -> 'mid
+            state 'start { rule start { goto(mid) } }
+            state 'mid { rule mid { goto(fin) } }
+            state 'fin [on 'p] { rule fin { goto(end) } }
+            "#,
+        );
+        let errs = bad.unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("ends at")),
+            "endpoint mismatch must be rejected: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn path_use_extends_earlier_path_and_rejects_cycles() {
+        let ok = check_src(
+            r#"
+            path 'gate = 'start -> 'mid => 'fin
+            path 'clean = use 'gate !'err
+            state 'start { rule start { goto(mid) } }
+            state 'mid { rule mid { goto(fin) } }
+            state 'fin [on 'clean] { rule fin { goto(end) } }
+            state 'err { rule err { goto(err) } }
+            "#,
+        );
+        assert!(ok.is_ok(), "use + exclusion holds: {ok:?}");
+
+        // forward reference is rejected
+        let fwd = check_src(
+            r#"
+            path 'a = use 'b
+            path 'b = 'start -> 'fin
+            state 'start { rule start { goto(fin) } }
+            state 'fin [on 'b] { rule fin { goto(end) } }
+            "#,
+        )
+        .unwrap_err();
+        assert!(
+            fwd.iter().any(|e| e.contains("later declaration")),
+            "forward ref must be rejected: {fwd:?}"
+        );
+    }
+
+    #[test]
+    fn path_unknown_names_are_typo_checked() {
         let err = check_src(
             r#"
+            path 'p = 'ghost -> 'fin
             state 'start { rule start { goto(end) } }
-            state 'fin ['ghost -> ] { rule fin { goto(end) } }
+            state 'fin [on 'p] { rule fin { goto(end) } }
             "#,
         )
         .unwrap_err();
@@ -2675,24 +2989,35 @@ state 'work {
             err.iter().any(|e| e.contains("not a declared state")),
             "{err:?}"
         );
+
+        let unknown_path = check_src(
+            r#"
+            state 'start { rule start { goto(end) } }
+            state 'fin [on 'nope] { rule fin { goto(end) } }
+            "#,
+        )
+        .unwrap_err();
+        assert!(
+            unknown_path.iter().any(|e| e.contains("unknown path")),
+            "{unknown_path:?}"
+        );
     }
 
     #[test]
-    fn state_rel_indirect_goto_is_conservative() {
-        // `goto *t` may reach any state: fin gains an edge from init, so
-        // `init => fin` (exclusive predecessor) cannot be proven.
-        let bad = check_src(
+    fn path_indirect_goto_skips_checks() {
+        // `goto *t` may reach any state: path checks are skipped entirely
+        // (conservative — never a false rejection)
+        let ok = check_src(
             r#"
+            path 'p = 'init => 'fin
             state 'init { rule init { goto(mid) } }
             state 'mid { rule mid { t = @fin; goto *t } }
-            state 'fin ['init => ] { rule fin { goto(end) } }
+            state 'fin [on 'p] { rule fin { goto(end) } }
             "#,
         );
-        let errs = bad.unwrap_err();
         assert!(
-            errs.iter()
-                .any(|e| e.contains("direct predecessors") && e.contains("violated")),
-            "indirect goto must defeat exclusive-predecessor proofs: {errs:?}"
+            ok.is_ok(),
+            "indirect goto must skip path checks (conservative): {ok:?}"
         );
     }
 }

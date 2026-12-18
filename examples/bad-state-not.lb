@@ -1,7 +1,10 @@
-// NEGATIVE (compile-time): `state 'fin ['err -> ]` asserts err reaches fin,
-// but err only loops on itself — the reachability assertion is violated.
+// NEGATIVE (compile-time): path 'clean = 'start -> 'fin !'err excludes
+// 'err — but err gotos fin, so err lies on a path from the entry to fin
+// and the exclusion is violated.
 
-state 'fin ['err -> ] {
+path 'clean = 'start -> 'fin !'err
+
+state 'fin [on 'clean] {
   rule fin {
     acc = 1; goto(end)
   }
@@ -9,12 +12,12 @@ state 'fin ['err -> ] {
 
 state 'start {
   rule start {
-    goto(fin)
+    goto(err)
   }
 }
 
 state 'err {
   rule err {
-    goto(err)
+    goto(fin)
   }
 }

@@ -122,6 +122,9 @@ fn lex(src: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
                     "len" => Some("len"),
                     "is" => Some("is"),
                     "match" => Some("match"),
+                    "path" => Some("path"),
+                    "on" => Some("on"),
+                    "use" => Some("use"),
                     _ => None,
                 };
                 match s.as_str() {
@@ -335,7 +338,7 @@ type PResult<T> = Result<T, String>;
 struct StateDecl {
     rules: Vec<Rule>,
     priority: Option<(String, Vec<String>)>,
-    rels: Vec<StateRel>,
+    uses: Vec<PathUse>,
 }
 
 impl Parser {
@@ -418,29 +421,33 @@ impl Parser {
         }
     }
 
-    /// New syntax (v0.2.2): a program is a list of `fn`, `type` and `state`
-    /// declarations. Rules and priorities live inside state bodies.
+    /// New syntax (v0.2.2): a program is a list of `fn`, `type`, `path` and
+    /// `state` declarations. Rules and priorities live inside state bodies;
+    /// named paths are attached to states with `[on 'p, …]`.
     pub fn parse_program(&mut self) -> PResult<Program> {
         let mut rules = Vec::new();
         let mut fns = Vec::new();
         let mut types = Vec::new();
         let mut priorities = Vec::new();
-        let mut state_rels = Vec::new();
+        let mut paths = Vec::new();
+        let mut path_uses = Vec::new();
         while !matches!(self.peek(), Tok::Eof) {
             if matches!(self.peek(), Tok::Kw("fn")) {
                 fns.push(self.parse_fn_decl()?);
             } else if matches!(self.peek(), Tok::Kw("type")) {
                 types.push(self.parse_type_decl()?);
+            } else if matches!(self.peek(), Tok::Kw("path")) {
+                paths.push(self.parse_path_decl()?);
             } else if matches!(self.peek(), Tok::Ident(s) if s == "state") {
                 let state = self.parse_state_decl()?;
                 rules.extend(state.rules);
                 if let Some(prio) = state.priority {
                     priorities.push(prio);
                 }
-                state_rels.extend(state.rels);
+                path_uses.extend(state.uses);
             } else {
                 return Err(self.err(format!(
-                    "expected 'fn', 'type' or 'state' declaration, got {}",
+                    "expected 'fn', 'type', 'path' or 'state' declaration, got {}",
                     tok_desc(self.peek())
                 )));
             }
@@ -451,17 +458,30 @@ impl Parser {
             types,
             priorities,
             matches: Vec::new(),
-            state_rels,
+            paths,
+            path_uses,
         })
     }
 
     fn parse_state_decl(&mut self) -> PResult<StateDecl> {
         self.next(); // Ident("state")
         let label = self.state_name()?;
-        let mut rels = Vec::new();
+        let mut uses = Vec::new();
         if matches!(self.peek(), Tok::Punct('[')) {
             self.next();
-            rels = self.parse_state_rel_chain(&label)?;
+            loop {
+                self.eat_kw("on")?;
+                let path = self.state_name()?;
+                uses.push(PathUse {
+                    state: label.clone(),
+                    path,
+                });
+                if matches!(self.peek(), Tok::Punct(',')) {
+                    self.next();
+                } else {
+                    break;
+                }
+            }
             self.eat_punct(']')?;
         }
         self.eat_punct('{')?;
@@ -491,7 +511,82 @@ impl Parser {
         Ok(StateDecl {
             rules,
             priority,
-            rels,
+            uses,
+        })
+    }
+
+    /// `path 'name = [use 'base] link… [!'excl…]` — a named path pattern
+    /// (§9.6). A link is `'a -> 'b` (dominance) or `'a => 'b` (direct
+    /// predecessor); a trailing arrow with no target (`'a ->`) leaves the
+    /// path open, ending at the state that attaches it with `on`.
+    /// The declaration ends naturally at the next top-level keyword.
+    fn parse_path_decl(&mut self) -> PResult<PathDecl> {
+        self.eat_kw("path")?;
+        let name = self.state_name()?;
+        self.eat_punct('=')?;
+        let mut base = None;
+        let mut links = Vec::new();
+        let mut excludes = Vec::new();
+        if matches!(self.peek(), Tok::Kw("use")) {
+            self.next();
+            base = Some(self.state_name()?);
+        }
+        // Chain of links: `'a -> 'b => 'c` — consecutive arrows share the
+        // intermediate node, so only the first link reads a source name.
+        // Separators between links (commas, `;` or new keywords) end the
+        // chain; an arrow followed by anything but a name is an open end.
+        let mut from = match self.peek().clone() {
+            Tok::Sym(_) => self.state_name()?,
+            _ => String::new(),
+        };
+        while !from.is_empty() {
+            let kind = if matches!(self.peek(), Tok::Punct('>')) {
+                self.next();
+                PathLinkKind::Direct // => lexed as one '>'
+            } else if matches!(self.peek(), Tok::Punct('-')) {
+                self.next();
+                if matches!(self.peek(), Tok::Punct('>')) {
+                    self.next();
+                    PathLinkKind::Dominates // ->
+                } else {
+                    return Err(self.err(format!(
+                        "expected '>' after '-' in path '{name}' (write '->', not a lone '-')"
+                    )));
+                }
+            } else {
+                break;
+            };
+            // A trailing arrow with no target leaves the path open.
+            let to = if matches!(self.peek(), Tok::Sym(_)) {
+                self.state_name()?
+            } else {
+                String::new()
+            };
+            let open = to.is_empty();
+            links.push(PathLink {
+                from: from.clone(),
+                to: to.clone(),
+                kind,
+            });
+            if open {
+                break; // an open endpoint ends the chain
+            }
+            from = to; // next arrow chains from this link's target
+        }
+        while matches!(self.peek(), Tok::Punct('!')) {
+            self.next();
+            excludes.push(self.state_name()?);
+        }
+        if base.is_none() && links.is_empty() && excludes.is_empty() {
+            return Err(self.err(format!(
+                "path '{name}' is empty — expected 'use 'base', links like 'a -> 'b => or exclusions like !'c"
+            )));
+        }
+        Ok(PathDecl {
+            name,
+            base,
+            links,
+            excludes,
         })
     }
 
@@ -515,38 +610,6 @@ impl Parser {
             Tok::Sym(s) | Tok::Ident(s) => Ok(s),
             t => Err(self.err(format!("expected label name, got {}", tok_desc(&t)))),
         }
-    }
-
-    fn parse_state_rel_chain(&mut self, current: &str) -> PResult<Vec<StateRel>> {
-        let mut rels = Vec::new();
-        let mut from = self.state_name()?;
-        loop {
-            let direct = if matches!(self.peek(), Tok::Punct('>')) {
-                self.next();
-                true // => lexed as one '>'
-            } else if matches!(self.peek(), Tok::Punct('-')) {
-                self.next();
-                self.eat_punct('>')?;
-                false // ->
-            } else {
-                break;
-            };
-            let to = if matches!(self.peek(), Tok::Sym(_)) {
-                self.state_name()?
-            } else {
-                current.to_string()
-            };
-            rels.push(StateRel {
-                from: from.clone(),
-                to: to.clone(),
-                direct,
-            });
-            from = to;
-        }
-        if rels.is_empty() {
-            return Err(self.err("expected a relation like 'b -> 'a inside [ ... ]"));
-        }
-        Ok(rels)
     }
 
     fn parse_priority_in_state(&mut self) -> PResult<Vec<String>> {
@@ -1689,5 +1752,45 @@ mod tests {
         );
         assert_eq!(p.rules[0].effect.len(), 2);
         assert!(matches!(p.rules[0].effect.last(), Some(Op::Goto(l)) if l == "done"));
+    }
+
+    #[test]
+    fn path_decl_parses_chain_use_and_exclusions() {
+        let p = parse(
+            "path 'gate = 'start -> 'mid => 'fin\n\
+             path 'clean = use 'gate !'err\n\
+             state 'fin [on 'clean, on 'gate] { rule fin { goto(end) } }\n",
+        )
+        .unwrap();
+        assert_eq!(p.paths.len(), 2);
+        assert_eq!(p.paths[0].name, "gate");
+        assert_eq!(p.paths[0].links.len(), 2);
+        assert_eq!(p.paths[0].links[0].kind, PathLinkKind::Dominates);
+        assert_eq!(p.paths[0].links[1].kind, PathLinkKind::Direct);
+        assert_eq!(p.paths[0].links[1].to, "fin");
+        assert_eq!(p.paths[1].base.as_deref(), Some("gate"));
+        assert_eq!(p.paths[1].excludes, vec!["err".to_string()]);
+        assert_eq!(p.path_uses.len(), 2);
+        assert_eq!(p.path_uses[0].state, "fin");
+        assert_eq!(p.path_uses[0].path, "clean");
+    }
+
+    #[test]
+    fn path_open_endpoint_parses_empty_target() {
+        let p = parse("path 'p = 'a -> 'b =>\nstate 'fin [on 'p] { rule fin { goto(end) } }\n")
+            .unwrap();
+        let last = p.paths[0].links.last().unwrap();
+        assert_eq!(last.kind, PathLinkKind::Direct);
+        assert_eq!(last.to, "");
+    }
+
+    #[test]
+    fn path_rejects_garbage() {
+        // no links, no use, no exclusions
+        assert!(parse("path 'p =\nstate 'a { rule a { goto(end) } }\n").is_err());
+        // link without arrow
+        assert!(parse("path 'p = 'a 'b\nstate 'a { rule a { goto(end) } }\n").is_err());
+        // unquoted names are rejected
+        assert!(parse("path p = 'a -> 'b\nstate 'a { rule a { goto(end) } }\n").is_err());
     }
 }

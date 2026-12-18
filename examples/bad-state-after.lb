@@ -1,8 +1,10 @@
-// NEGATIVE (compile-time): `state 'fin ['mid => ]` claims mid is fin's only
-// direct predecessor — but work also gotos fin directly, so the relation
-// is violated.
+// NEGATIVE (compile-time): path 'gate = 'mid => 'fin claims mid is fin's
+// only direct predecessor — but work also gotos fin directly, so the
+// allowed-predecessor set is violated.
 
-state 'fin ['mid -> ] {
+path 'gate = 'mid => 'fin
+
+state 'fin [on 'gate] {
   rule fin {
     acc = 1; goto(end)
   }
@@ -23,9 +25,6 @@ state 'work {
     goto(fin)   // bypass: fin reachable without mid
   }
 
-}
-
-state 'other {
   rule other {
     goto(mid)
   }
@@ -38,4 +37,3 @@ state 'mid {
   }
 
 }
-
