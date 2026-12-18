@@ -35,10 +35,16 @@ pip install z3-solver        # provides libz3 + headers
 A program is a set of **states** (`state 'name { … }`); each state owns the rules that fire when the program counter is at that label:
 
 ```
+state 'start {
+  rule start {
+    acc = 0; alloc(h, next, val); goto(loop, acc, h)
+  }
+}
+
 state 'loop {
   rule loop [inv: h:own, acc:const, h:1] {
     when (h.next != null) =>
-    acc += h.next.val; goto(loop)
+    acc += h.next.val; goto(loop, acc, h)
   }
 }
 
@@ -47,14 +53,21 @@ state 'free {
 }
 ```
 
+**Variables are state-scoped (§9.7)**: `goto(loop)` carries nothing into
+`'loop`; `goto(loop, acc, h)` lists the variables that cross — the target
+state's *entry interface*. Everything else from the source state does not
+exist there.
+
 Values: `int · float · string · bool · symbol ('name) · @label` (first-class labels,
 `goto *x`) · `fn name` (first-class functions). Functions are independent of rules:
 `fn f(p: int) -> int { …; ret v }` with `dst = call(f, args)` or `dst = call *cb (args)`.
 States may also be gated by **named paths** — `path 'gate = 'start -> 'mid => 'fin !'err`
 then `state 'fin [on 'gate]` (mid dominates fin and is its only direct
 predecessor; no path to fin visits err), checked statically over the goto CFG
-(§9.6). A successful run prints every
-top-level variable (`name = value`; handles as `own(obj N)` / `ref(obj N)` / `null`).
+(§9.6). **Variables are state-scoped (§9.7)**: `goto('work, n, h)` carries only
+`n` and `h` into `'work` — `goto('work)` alone passes nothing. A successful run
+prints every variable grouped by state (`state.name = value`; handles as
+`own(obj N)` / `ref(obj N)` / `null`).
 Full reference in
 [language reference](docs/language-reference.md).
 
@@ -66,11 +79,14 @@ nominal subtyping (`type D = B { … }`), first-class functions/labels, explicit
 state priorities (`priority (a > b)` in a state), compile-time sort checks at joins, a
 dead-state check, named paths (`path 'gate = 'start -> 'mid => 'fin !'err` + `on 'gate`, §9.6), and comptime dispatch
 specialization are implemented — see the
-AS-BUILT log in the idea doc and `src/compile.rs`. The runner executes a flat
+AS-BUILT log in the idea doc and `src/compile.rs`. **State-scoped variables
+(§9.7)**: `goto('state, x, y)` carries only the listed vars into the target
+state (own handles move, values copy); `goto('state)` passes nothing; literal
+goto args are parse errors. The runner executes a flat
 bytecode IR over an interned (`u32`-id) dense heap (`src/bytecode.rs`,
 `src/sym.rs`): no per-step string/clone allocation, O(1) exact-link `drop`
-check, semantics and error output unchanged. 73 unit tests + 6-case suite +
-32 examples.
+check, semantics and error output unchanged. 74 unit tests + 6-case suite +
+35 examples.
 Not yet done: machine-checked (Rocq) proof of the core calculus, SMT-inferred loop
 invariants, I/O, concurrency, resizable arrays (fixed-size `[T; n]` with `int`
 indices and matcher-enforced bounds exist), cycle GC. See §10 of the idea doc and
@@ -78,7 +94,7 @@ indices and matcher-enforced bounds exist), cycle GC. See §10 of the idea doc a
 
 ## Releases
 
-- **v0.2.2** (2026-12-18) — **breaking syntax change**: states own their rules and priorities (`state 'name { rule … }`); top-level `rule`/`priority` and `at()` in guards are gone; state relations become **named paths** (`path 'p = 'a -> 'b => 'fin !'err`, attached with `state 'fin [on 'p]`): `->` is dominance, `=>` an allowed-predecessor set (union across paths), `!` an exclusion; the entry rule `state 'start { rule start { … } }` is required (no more implicit start); fn bodies may omit `ret`. 73 tests, 32 examples.
+- **v0.2.2** (2026-12-18) — **breaking syntax change**: states own their rules and priorities (`state 'name { rule … }`); top-level `rule`/`priority` and `at()` in guards are gone; state relations become **named paths** (`path 'p = 'a -> 'b => 'fin !'err`, attached with `state 'fin [on 'p]`): `->` is dominance, `=>` an allowed-predecessor set (union across paths), `!` an exclusion; the entry rule `state 'start { rule start { … } }` is required (no more implicit start); fn bodies may omit `ret`. **State-scoped variables (§9.7)**: `goto('state, x, y)` carries only the listed vars into the target state's entry interface — `goto('state)` passes nothing; own handles move (link rewire), values copy; literal goto args are parse errors; passing an undefined var or reading a var not carried is an error. Final vars print as `state.name = value`. 74 tests, 35 examples.
 - **v0.2.1** (2026-12-16) — **breaking**: `fn f = label` is an error; functions
   are independent declarations with typed parameters, returns and `dst = call(...)`
   / `call *cb(...)`. Also adds fixed-size `int`-indexed arrays `[T; n]` with

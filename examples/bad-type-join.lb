@@ -6,7 +6,20 @@ type P = { x: int }
 
 state 'start {
   rule start {
-    c = 1; alloc(p, P); goto(split)
+    c = 1; alloc(p, P); goto(split, c, p)
+  }
+
+}
+
+state 'split {
+  rule to1 {
+    when (c == 1) =>
+    goto(b1, c, p)
+  }
+
+  rule to2 {
+    when (c != 1) =>
+    goto(b2, c, p)
   }
 
 }
@@ -14,7 +27,7 @@ state 'start {
 state 'b1 {
   rule b1 {
     when (c == 1) =>
-    s = "text"; goto(join)
+    s = "text"; goto(join, c, p, s)
   }
 
 }
@@ -22,7 +35,7 @@ state 'b1 {
 state 'b2 {
   rule b2 {
     when (c != 1) =>
-    s = 42; goto(join)
+    s = 42; goto(join, c, p, s)
   }
 
 }

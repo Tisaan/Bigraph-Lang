@@ -16,7 +16,7 @@ const SUITE: &[(&str, &str)] = &[
         "sum-then-drop (ok)",
         r#"state 'start {
   rule start {
-    acc = 0; alloc(h, next, val); goto(loop)
+    acc = 0; alloc(h, next, val); goto(loop, acc, h)
   }
 
 }
@@ -24,19 +24,19 @@ const SUITE: &[(&str, &str)] = &[
 state 'loop {
   rule loop [ inv: h:own, acc:const, h:1 ] {
     when (h.next != null) =>
-    acc += h.next.val; goto(loop)
+    acc += h.next.val; goto(loop, acc, h)
   }
 
   rule exit [ inv: h:own, acc:const, h:1 ] {
     when (h.next == null) =>
-    goto(free)
+    goto(free, h)
   }
 
 }
 
 state 'free {
   rule free [ inv: h:own, h:1 ] {
-    drop(h); goto(done)
+    drop(h); goto(done, h)
   }
 
 }
@@ -87,7 +87,7 @@ state 'done {
         "typed-values dispatch (ok)",
         r#"state 'start {
   rule start {
-    mode = 'fast; x = 3; y = 2.5; s = "hi"; b = true; goto(dispatch)
+    mode = 'fast; x = 3; y = 2.5; s = "hi"; b = true; goto(dispatch, mode, x, y, s, b)
   }
 
 }
@@ -95,12 +95,12 @@ state 'done {
 state 'dispatch {
   rule fast [inv: mode:const, x:const, y:const, s:const, b:const] {
     when (mode == 'fast) && (b == true) && (x > 0) =>
-    acc = 0; acc += 1; goto(fin)
+    acc = 0; acc += 1; goto(fin, mode, x, y, s, b)
   }
 
   rule slow [inv: mode:const, x:const, y:const, s:const, b:const] {
     when (mode != 'fast) =>
-    acc = 0; goto(fin)
+    acc = 0; goto(fin, mode, x, y, s, b)
   }
 
 }

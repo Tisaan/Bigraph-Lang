@@ -8,7 +8,7 @@ state 'start {
   rule start {
     acc = 0; n = 3; alloc(h, next, val);
     h.val = 3; tmp = 2; h.next = tmp;
-    goto(loop)
+    goto(loop, acc, n, h, tmp)
   }
 
 }
@@ -16,7 +16,7 @@ state 'start {
 state 'loop {
   rule loop {
     when (n > 0) =>
-    acc += h.val; n += -1; h.val = n; goto(loop)
+    acc += h.val; n += -1; h.val = n; goto(loop, acc, n, h)
   }
 
   rule exit {

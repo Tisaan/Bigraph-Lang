@@ -19,6 +19,25 @@ pub struct Program {
     pub paths: Vec<PathDecl>,
     /// State attachments (`state 'fin [on 'p, …]`) referencing path names.
     pub path_uses: Vec<PathUse>,
+    /// §9.7: rule label → owner state for variable scoping. Filled by
+    /// `sugar::desugar`: user rules map to their `at()` state, desugared
+    /// sugar labels (`__if_*`, `__while_*`, …) map to the state of the rule
+    /// they were generated from, and fn bodies (`__fn_*`) map to their
+    /// reserved fn label. Not touched by desugaring of ops.
+    pub label_owner: Vec<(String, String)>,
+}
+
+impl Program {
+    /// §9.7: the scope owner of a rule label. Unknown labels (halt labels
+    /// `end`/`done` have no rules, hand-built test programs may lack the
+    /// table) fall back to the label itself.
+    pub fn scope_owner(&self, label: &str) -> String {
+        self.label_owner
+            .iter()
+            .find(|(l, _)| l == label)
+            .map(|(_, o)| o.clone())
+            .unwrap_or_else(|| label.to_string())
+    }
 }
 
 /// A desugared `match x { … }`: the checker verifies that the arms at
@@ -468,7 +487,12 @@ pub enum Grade {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {
-    Goto(String),    // goto label (literal)
+    /// `goto('label)` or `goto('label, x, y, …)` — jump to a state. The
+    /// optional argument list is the target's **entry interface**: those
+    /// variables are moved/copied into the target state's scope (own handles
+    /// move, other values copy). Variables not listed do not exist in the
+    /// target state (§9.7 state-scoped variables).
+    Goto(String, Vec<Arg>),
     GotoVar(String), // goto *x — jump to label held in var x
     /// `call(f, args)` / `dst = call(f, args)` — arguments/result cross frames.
     Call {

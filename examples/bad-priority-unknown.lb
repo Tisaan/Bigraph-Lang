@@ -7,7 +7,14 @@ state 'work {
 
 state 'start {
   rule start {
-    n = 1; goto(work)
+    n = 1; goto(work, n)
+  }
+
+}
+
+state 'work {
+  rule go {
+    goto(a, n)
   }
 
 }

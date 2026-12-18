@@ -1,0 +1,19 @@
+// NEGATIVE (compile-time, §9.7): variables are state-scoped. 'n is assigned
+// in 'start but `goto(work)` carries NO variables into 'work, so 'n does not
+// exist in state 'work — passing it in the goto from 'work is rejected:
+// only vars defined in the current state's scope may be listed.
+// Fix: receive it first with `goto(work, n)` in 'start.
+
+state 'start {
+  rule start {
+    n = 1; goto(work)
+  }
+
+}
+
+state 'work {
+  rule work {
+    goto(end, n)
+  }
+
+}

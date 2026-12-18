@@ -17,7 +17,7 @@ state 'start {
     alloc(h, List); h.val = 3;
     alloc(t, List); t.val = 2; h.next = t;
     alloc(u, List); u.val = 1; t.next = u; u.next = null;
-    goto(sum)
+    goto(sum, acc, h)
   }
 
 }
@@ -25,7 +25,7 @@ state 'start {
 state 'sum {
   rule sum {
     when (h.next != null) =>
-    acc += h.val; h = move h.next; goto(sum)
+    acc += h.val; h = move h.next; goto(sum, acc, h)
   }
 
   rule tail {

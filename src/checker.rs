@@ -282,20 +282,40 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
             // (wrong) summary downstream. But when the rule is *rejected*, we
             // still propagate what we have so other rules get checked; the
             // error is already recorded.
-            for target in goto_targets(&r.effect) {
+            // §9.7: collect (target, entry-interface args) pairs — a goto
+            // carries only its listed vars into the target state.
+            let mut gotos: Vec<(String, &[Arg])> = Vec::new();
+            for op in &r.effect {
+                if let Op::Goto(l, args) = op {
+                    gotos.push((l.clone(), args));
+                }
+            }
+            // §9.7: a goto whose target belongs to the SAME scope owner
+            // (a sugar-internal label, or a self-loop back-edge) does not
+            // cross a state boundary — the full summary flows. Only a goto
+            // crossing into a different state projects down to the listed
+            // entry-interface vars.
+            let cur_owner = program.scope_owner(&label);
+            for (target, args) in gotos {
                 // never join into the seeded entry label — it keeps its seed
                 if target == real_entry {
                     continue;
                 }
+                let same_scope = program.scope_owner(&target) == cur_owner;
+                let projected = if same_scope {
+                    ctx.clone()
+                } else {
+                    project_goto(&ctx, args)
+                };
                 // First inflow into a label is the BOTTOM element: copy the
                 // incoming summary instead of joining with an empty (all-⊤)
                 // default — otherwise even agreeing sorts/kinds would be
                 // destroyed by the join. Only subsequent inflows join.
                 let first = !summaries.contains_key(&target);
                 let merged = if first {
-                    ctx.clone()
+                    projected
                 } else {
-                    join(summaries.get(&target).unwrap(), &ctx)
+                    join(summaries.get(&target).unwrap(), &projected)
                 };
                 if std::env::var("LB_TRACE").is_ok()
                     && (!merged.sorts.is_empty() || !ctx.sorts.is_empty())
@@ -568,7 +588,7 @@ fn guard_label(g: &Guard) -> Option<String> {
 fn goto_targets(ops: &[Op]) -> Vec<String> {
     let mut targets = Vec::new();
     for o in ops {
-        if let Op::Goto(l) = o {
+        if let Op::Goto(l, _) = o {
             targets.push(l.clone());
         }
     }
@@ -576,6 +596,72 @@ fn goto_targets(ops: &[Op]) -> Vec<String> {
     // current label's *next* op — but since each rule runs to completion in
     // the summary, fallthrough to a successor only happens via explicit goto.
     targets
+}
+
+/// §9.7: the summary a `goto(target, args)` carries into the target state —
+/// only the listed variables survive; everything else from the source state
+/// does not exist in the target scope. The abstract heap keeps only the vars
+/// that are passed (its per-var entries are filtered the same way).
+fn project_goto(ctx: &Summary, args: &[Arg]) -> Summary {
+    let keep: HashSet<&String> = args
+        .iter()
+        .filter_map(|a| match a {
+            Arg::Var(v) => Some(v),
+            Arg::Lit(_) => None, // rejected by check_op
+        })
+        .collect();
+    let mut out = Summary::default();
+    for (k, v) in &ctx.kinds {
+        if keep.contains(k) {
+            out.kinds.insert(k.clone(), *v);
+        }
+    }
+    for (k, v) in &ctx.vals {
+        if keep.contains(k) {
+            out.vals.insert(k.clone(), *v);
+        }
+    }
+    for (k, v) in &ctx.lit {
+        if keep.contains(k) {
+            out.lit.insert(k.clone(), v.clone());
+        }
+    }
+    for (k, v) in &ctx.grades {
+        if keep.contains(k) {
+            out.grades.insert(k.clone(), *v);
+        }
+    }
+    for v in &ctx.alive {
+        if keep.contains(v) {
+            out.alive.insert(v.clone());
+        }
+    }
+    for (k, v) in &ctx.sorts {
+        if keep.contains(k) {
+            out.sorts.insert(k.clone(), *v);
+        }
+    }
+    for (k, v) in &ctx.types {
+        if keep.contains(k) {
+            out.types.insert(k.clone(), v.clone());
+        }
+    }
+    for (k, v) in &ctx.arrays {
+        if keep.contains(k) {
+            out.arrays.insert(k.clone(), v.clone());
+        }
+    }
+    for (k, v) in &ctx.tags {
+        if keep.contains(k) {
+            out.tags.insert(k.clone(), v.clone());
+        }
+    }
+    // The abstract heap is not projected port-by-port (its var ids belong to
+    // the source scope); downstream checks that need heap structure re-derive
+    // it from kinds/grades/alive. Keep an empty heap — sound because every
+    // heap-derived fact also lives in the explicit maps above.
+    out.heap = Heap::new();
+    out
 }
 
 /// True lattice join of two summaries.
@@ -1070,7 +1156,24 @@ fn apply_call(
 fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Result<(), String> {
     let fns = &program.fns;
     match op {
-        Op::Goto(_) => Ok(()),
+        Op::Goto(_, args) => {
+            // §9.7: goto args must be vars defined in the current state scope
+            for a in args {
+                match a {
+                    Arg::Lit(_) => {
+                        return Err("goto args must be variables, not literals (§9.7)".into());
+                    }
+                    Arg::Var(v) => {
+                        if !ctx.kinds.contains_key(v) {
+                            return Err(format!(
+                                "goto passes '{v}' but '{v}' is not defined in state '{label}' — variables are state-scoped (§9.7): list only vars that exist here"
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
         Op::GotoVar(x) => match ctx.kinds.get(x) {
             Some(VarKind::Label) => Ok(()),
             Some(k) => Err(format!(
@@ -2605,10 +2708,11 @@ mod tests {
 
     #[test]
     fn drop_after_a_join_is_rejected_if_one_branch_dropped() {
+        // §9.7: h and c cross into split/join via the gotos' entry interfaces.
         let err = check_src(
             r#"state 'start {
   rule start {
-    alloc(h, next); c = 1; goto(split)
+    alloc(h, next); c = 1; goto(split, h, c)
   }
 
 }
@@ -2616,12 +2720,12 @@ mod tests {
 state 'split {
   rule a {
     when (c == 1) =>
-    drop(h); goto(join)
+    drop(h); goto(join, h, c)
   }
 
   rule b {
     when (c != 1) =>
-    goto(join)
+    goto(join, h, c)
   }
 
 }
@@ -2689,7 +2793,27 @@ fn f(c: own) -> int { n = 0; match c { Circle { n = c.side; ret n } | _ { ret 0 
 
 state 'start {
   rule start {
-    alloc(c, Circle); c.r = 1; n = call(f, c); goto(end)
+    alloc(c, Circle); c.r = 1; n = call(f, c); goto(end, n)
+  }
+
+}
+"#,
+        );
+        assert!(bad.is_err(), "Circle has no 'side'");
+    }
+
+    #[test]
+    fn match_arm_field_access_uses_refined_tag() {
+        // §9.7: inside the fn the match refines c's tag; the field access
+        // must still be variant-checked against the refined set.
+        let bad = check_src(
+            r#"type Shape = Circle { r: int }
+| Point
+fn f(c: own) -> int { n = 0; match c { Circle { n = c.side; ret n } | _ { ret 0 } } ret 0 }
+
+state 'start {
+  rule start {
+    alloc(c, Circle); c.r = 1; n = call(f, c); goto(end, n)
   }
 
 }
@@ -2727,7 +2851,7 @@ state 'start {
         let overlap = check_src(
             r#"state 'start {
   rule start {
-    x = 2.5; goto(work)
+    x = 2.5; goto(work, x)
   }
 
 }
@@ -2751,7 +2875,7 @@ state 'work {
         let disjoint = check_src(
             r#"state 'start {
   rule start {
-    x = 2.5; goto(work)
+    x = 2.5; goto(work, x)
   }
 
 }

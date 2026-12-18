@@ -48,7 +48,7 @@ Rules sharing one `at(label)` are selected by their guards. Guards must be
 
 state 'init {
   rule init {
-    n = 7; goto(work)
+    n = 7; goto(work, n)
   }
 
 }
@@ -66,6 +66,9 @@ state 'work {
 
 }
 ```
+
+§9.7: `goto(work, n)` carries `n` into `'work` — `goto(work)` alone would pass
+nothing and `n` would not exist in `'work` (a compile error if a rule reads it).
 
 (Here the rules are named `big`/`small`, so they keep `at(work)`. When the rule
 name *is* the label, `at(...)` can be dropped — and a trailing `goto(end)`
@@ -160,7 +163,7 @@ state 'init {
     alloc(t, List); t.val = 2; h.next = t;
     alloc(u, List); u.val = 1; t.next = u; u.next = null;
     acc = 0;
-    goto(sum)
+    goto(sum, acc, h)
   }
 
 }
@@ -168,7 +171,7 @@ state 'init {
 state 'sum {
   rule sum {
     when (h.next != null) =>
-    acc += h.val; h = move h.next; goto(sum)   // walk the list
+    acc += h.val; h = move h.next; goto(sum, acc, h)   // walk the list
   }
 
   rule tail {
@@ -217,7 +220,7 @@ state 'work {
 
 state 'init {
   rule init {
-    n = 1; goto(work)
+    n = 1; goto(work, n)
   }
 
 }

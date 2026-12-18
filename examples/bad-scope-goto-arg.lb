@@ -1,0 +1,17 @@
+// NEGATIVE (compile-time, §9.7): goto arguments must be variables, not
+// literals. `goto(work, 1)` passes a literal — rejected at parse time.
+// Fix: assign `n = 1` first, then `goto(work, n)`.
+
+state 'start {
+  rule start {
+    n = 1; goto(work, 1)
+  }
+
+}
+
+state 'work {
+  rule work {
+    acc = n; goto(end)
+  }
+
+}

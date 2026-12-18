@@ -28,7 +28,8 @@ use std::collections::HashMap;
 /// the target's interned label id (the runner keeps a logical pc).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ins {
-    Goto(u32),    // target label id
+    /// target label id + entry-interface args (§9.7)
+    Goto(u32, Vec<ArgI>),
     GotoVar(u32), // goto *x — label held in var (sym id)
     Call {
         fn_id: u32,
@@ -186,9 +187,18 @@ fn lower_guard(g: &Guard, pool: &mut Vec<Atom>, low: &mut Lower) -> usize {
     i
 }
 
+fn lower_args(args: &[Arg], low: &mut Lower) -> Vec<ArgI> {
+    args.iter()
+        .map(|a| match a {
+            Arg::Var(v) => ArgI::Var(low.var(v)),
+            Arg::Lit(v) => ArgI::Lit(v.clone()),
+        })
+        .collect()
+}
+
 fn lower_op(op: &Op, low: &mut Lower) -> Ins {
     match op {
-        Op::Goto(l) => Ins::Goto(low.lbl(l)),
+        Op::Goto(l, args) => Ins::Goto(low.lbl(l), lower_args(args, low)),
         Op::GotoVar(x) => Ins::GotoVar(low.var(x)),
         Op::Call { name, args, dst } => Ins::Call {
             fn_id: sym::intern(name),
@@ -348,7 +358,15 @@ pub fn lower_op_shim(op: &Op) -> Ins {
 /// error messages and `LB_TRACE` print exactly like the AST-level runner.
 pub fn op_to_ast(i: &Ins) -> Op {
     match i {
-        Ins::Goto(l) => Op::Goto(sym::name(*l)),
+        Ins::Goto(l, args) => Op::Goto(
+            sym::name(*l),
+            args.iter()
+                .map(|a| match a {
+                    ArgI::Var(v) => Arg::Var(sym::name(*v)),
+                    ArgI::Lit(v) => Arg::Lit(v.clone()),
+                })
+                .collect(),
+        ),
         Ins::GotoVar(x) => Op::GotoVar(sym::name(*x)),
         Ins::Call { fn_id, args, dst } => Op::Call {
             name: sym::name(*fn_id),
@@ -541,7 +559,7 @@ state 'after {
         // the after block ends in Goto(label-id-of-end)
         let after_bi = bc.block_index["after"];
         let last = &bc.ins[bc.blocks[after_bi].code.end - 1];
-        assert!(matches!(last, Ins::Goto(l) if *l == sym::intern("end")));
+        assert!(matches!(last, Ins::Goto(l, _) if *l == sym::intern("end")));
         // op_to_ast round-trips every instruction to the source op shape
         let after_bi = bc.block_index["after"];
         let ast_ops: Vec<Op> = bc.blocks[after_bi]
@@ -549,7 +567,7 @@ state 'after {
             .clone()
             .map(|i| op_to_ast(&bc.ins[i]))
             .collect();
-        assert_eq!(ast_ops, vec![Op::Goto("end".into())]);
+        assert_eq!(ast_ops, vec![Op::Goto("end".into(), vec![])]);
     }
 
     #[test]
@@ -659,14 +677,14 @@ state 'start {
         let t = &bc.blocks[bc.block_index[*tname]];
         let last = &bc.ins[t.code.end - 1];
         // goto target is the interned id of the body label
-        assert!(matches!(last, Ins::Goto(l) if sym::name(*l).starts_with("__wbody_")));
+        assert!(matches!(last, Ins::Goto(l, _) if sym::name(*l).starts_with("__wbody_")));
         // the original rule's last op jumps to the while head label id
         let main = &bc.blocks[bc.block_index["start"]];
         let g = bc.ins[main.code.clone()]
             .iter()
-            .find(|i| matches!(i, Ins::Goto(_)))
+            .find(|i| matches!(i, Ins::Goto(..)))
             .unwrap();
-        if let Ins::Goto(l) = g {
+        if let Ins::Goto(l, _) = g {
             assert!(sym::name(*l).starts_with("__while_"), "{}", sym::name(*l));
         } else {
             panic!("expected goto");

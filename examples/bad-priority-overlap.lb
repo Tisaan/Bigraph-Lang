@@ -4,20 +4,17 @@
 
 state 'start {
   rule start {
-    n = 1; goto(work)
+    n = 1; goto(work, n)
   }
 
 }
 
-state 'a {
+state 'work {
   rule a {
     when (n == 1) =>
     acc = 1; goto(end)
   }
 
-}
-
-state 'b {
   rule b {
     acc = 2; goto(end)
   }

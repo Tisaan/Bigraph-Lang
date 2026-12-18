@@ -469,6 +469,8 @@ impl Parser {
             matches: Vec::new(),
             paths,
             path_uses,
+            // filled by sugar::desugar (§9.7 scope owners)
+            label_owner: Vec::new(),
         })
     }
 
@@ -1265,15 +1267,41 @@ impl Parser {
                     self.next();
                     return Ok(Op::GotoVar(self.ident()?));
                 }
-                let l = if matches!(self.peek(), Tok::Punct('(')) {
+                if matches!(self.peek(), Tok::Punct('(')) {
                     self.next();
                     let l = self.label_name()?;
+                    // `goto('state, x, y)` — entry interface of the target state.
+                    // Args must be plain variables (literals rejected).
+                    let mut args = Vec::new();
+                    if matches!(self.peek(), Tok::Punct(',')) {
+                        self.next();
+                        loop {
+                            let loc = self.loc();
+                            match self.next() {
+                                Tok::Ident(s) => args.push(Arg::Var(s)),
+                                t => {
+                                    return Err(self.err_at(
+                                        &loc,
+                                        format!(
+                                            "goto arguments must be variables, got {} — write goto('state, x, y)",
+                                            tok_desc(&t)
+                                        ),
+                                    ))
+                                }
+                            }
+                            if matches!(self.peek(), Tok::Punct(',')) {
+                                self.next();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
                     self.eat_punct(')')?;
-                    l
+                    Ok(Op::Goto(l, args))
                 } else {
-                    self.label_name()?
-                };
-                Ok(Op::Goto(l))
+                    let l = self.label_name()?;
+                    Ok(Op::Goto(l, Vec::new()))
+                }
             }
             Tok::Kw("call") => {
                 self.next();
@@ -1765,13 +1793,13 @@ mod tests {
         let p = crate::sugar::desugar(
             &parse("state 'start {\n  rule start {\n    acc = 1\n  }\n\n}\n").unwrap(),
         );
-        assert!(matches!(p.rules[0].effect.last(), Some(Op::Goto(l)) if l == "end"));
+        assert!(matches!(p.rules[0].effect.last(), Some(Op::Goto(l, _)) if l == "end"));
         // explicit goto is not doubled
         let p = crate::sugar::desugar(
             &parse("state 'start {\n  rule start {\n    acc = 1; goto(done)\n  }\n\n}\n").unwrap(),
         );
         assert_eq!(p.rules[0].effect.len(), 2);
-        assert!(matches!(p.rules[0].effect.last(), Some(Op::Goto(l)) if l == "done"));
+        assert!(matches!(p.rules[0].effect.last(), Some(Op::Goto(l, _)) if l == "done"));
     }
 
     #[test]

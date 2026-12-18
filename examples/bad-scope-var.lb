@@ -1,0 +1,18 @@
+// NEGATIVE (compile-time, §9.7): variables are state-scoped. `ghost` is
+// never assigned in state 'start, so `goto(work, ghost)` passes a var that
+// does not exist here — rejected. Only vars defined in the source state
+// may be listed in the goto interface.
+
+state 'start {
+  rule start {
+    n = 1; goto(work, ghost)
+  }
+
+}
+
+state 'work {
+  rule work {
+    acc = n; goto(end)
+  }
+
+}

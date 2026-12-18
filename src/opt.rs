@@ -246,7 +246,7 @@ mod tests {
                         Box::new(Guard::At("work".into())),
                         Box::new(Guard::Eq("n".into(), Value::Int(1))),
                     ),
-                    effect: vec![Op::Goto("end".into())],
+                    effect: vec![Op::Goto("end".into(), vec![])],
                 },
                 crate::ast::Rule {
                     name: "fallback".into(),
@@ -281,6 +281,7 @@ mod tests {
             matches: vec![],
             paths: vec![],
             path_uses: vec![],
+            label_owner: vec![],
         }
     }
 

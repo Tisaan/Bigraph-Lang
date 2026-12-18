@@ -5,7 +5,7 @@
 
 state 'start {
   rule start {
-    acc = 0; alloc(h, next, val); goto(loop)
+    acc = 0; alloc(h, next, val); goto(loop, acc, h)
   }
 
 }
@@ -13,12 +13,12 @@ state 'start {
 state 'loop {
   rule loop {
     when (h.next != null) =>
-    acc += h.next.val; goto(loop)
+    acc += h.next.val; goto(loop, acc, h)
   }
 
   rule exit {
     when (h.next == null) =>
-    goto(free)
+    goto(free, acc, h)
   }
 
 }

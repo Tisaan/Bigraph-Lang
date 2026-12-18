@@ -7,16 +7,17 @@ state 'other {
 
 state 'start {
   rule start {
-    n = 1; goto(work)
+    n = 1; goto(work, n)
   }
 
 }
 
-state 'b {
+state 'work {
   rule b {
     when (n == 1) =>
     acc = 1; goto(end)
   }
 
 }
+
 

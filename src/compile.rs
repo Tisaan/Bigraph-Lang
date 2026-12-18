@@ -328,11 +328,22 @@ fn transfer(program: &Program, effects: &[Op], facts: &mut Facts) -> Transfer {
                     facts.lit.remove(dst);
                 }
             }
-            Op::Goto(l) => out.targets.push(l.clone()),
+            Op::Goto(l, args) => {
+                out.targets.push(l.clone());
+                // §9.7: entering a state clears literal facts except the passed vars
+                let keep: std::collections::HashSet<&String> = args
+                    .iter()
+                    .filter_map(|a| match a {
+                        Arg::Var(v) => Some(v),
+                        Arg::Lit(_) => None,
+                    })
+                    .collect();
+                facts.lit.retain(|k, _| keep.contains(k));
+            }
             Op::GotoVar(x) => {
                 if let Some(Value::Label(l)) = facts.lit.get(x) {
                     out.indirect_actions
-                        .push((opidx, Some(Op::Goto(l.clone()))));
+                        .push((opidx, Some(Op::Goto(l.clone(), vec![]))));
                     out.targets.push(l.clone());
                 } else {
                     out.indirect_actions.push((opidx, None));
@@ -489,7 +500,7 @@ mod tests {
         let (program, p) = compile(
             r#"state 'start {
   rule start {
-    c = 1; goto(work)
+    c = 1; goto(work, c)
   }
 
 }
@@ -518,7 +529,7 @@ state 'work {
         let (_program, p) = compile(
             r#"state 'start {
   rule start {
-    c = 1; goto(split)
+    c = 1; sel = 0; goto(split, c, sel)
   }
 
 }
@@ -526,12 +537,12 @@ state 'work {
 state 'split {
   rule a {
     when (sel == 1) =>
-    c = 2; goto(join)
+    c = 2; goto(join, c, sel)
   }
 
   rule b {
     when (sel != 1) =>
-    c = 3; goto(join)
+    c = 3; goto(join, c, sel)
   }
 
 }
@@ -573,10 +584,10 @@ state 'after {
 }
 "#,
         );
-        assert_eq!(
+        assert!(matches!(
             p.replacement_op("start", "start", 3),
-            Some(&Op::Goto("after".into()))
-        );
+            Some(Op::Goto(l, args)) if l == "after" && args.is_empty()
+        ));
         assert_eq!(
             p.replacement_op("start", "start", 2),
             Some(&Op::Call {

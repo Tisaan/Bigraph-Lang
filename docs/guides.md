@@ -15,7 +15,7 @@ exclusive with z3:
 
 state 'start {
   rule start {
-    mode = 'fast; goto(work)
+    mode = 'fast; goto(work, mode)
   }
 
 }
@@ -45,6 +45,13 @@ use a `priority` directive (§9.5):
 
 // implicit goto(end)
 
+state 'start {
+  rule start {
+    n = 1; goto(work, n)
+  }
+
+}
+
 state 'work {
   priority (specific > fallback)
   rule specific {
@@ -71,7 +78,7 @@ States = labels; transitions = rules with guards on state variables:
 
 state 'start {
   rule start {
-    state = 'idle;  goto(loop)
+    state = 'idle;  goto(loop, state)
   }
 
 }
@@ -79,7 +86,7 @@ state 'start {
 state 'loop {
   rule run {
     when (state == 'idle) =>
-    state = 'busy;  goto(loop)
+    state = 'busy;  goto(loop, state)
   }
 
   rule stop {
@@ -150,15 +157,22 @@ Pointer fields are real link edges; move along them and drop the tail:
 
 type List = { next: @List, val: int }
 
+state 'start {
+  rule start {
+    acc = 0; alloc(h, List); goto(sum, acc, h)
+  }
+
+}
+
 state 'sum {
   rule sum {
     when (h.next != null) =>
-    acc += h.val; h = move h.next; goto(sum)
+    acc += h.val; h = move h.next; goto(sum, acc, h)
   }
 
   rule tail {
     when (h.next == null) =>
-    acc += h.val; drop(h); goto(end)
+    acc += h.val; drop(h); goto(end, acc)
   }
 
 }
@@ -218,6 +232,9 @@ state 'init {
 
 }
 
+// note: `goto *cont` is indirect — it carries no variables (§9.7), so 'after
+// starts with an empty scope.
+
 state 'after {
   rule after {
     goto(end)
@@ -251,7 +268,7 @@ a `while` is optional (inferred). See `examples/sugar-if-while.lb`.
 | runtime error format | `at pc=(<label>,<opidx>) in rule '<name>' op <Op>: <reason>` |
 | parse error format | `line L, col C: <what was expected>, got <token>` |
 | dead states | any `at(l)` never targeted by goto/fn/`@label` is a compile error (`examples/bad-dead-state.lb`) |
-| final state of the program | after `dynamic: halted at …`, every top-level variable is printed (`name = value`; handles as `own(obj N)` / `ref(obj N)` / `null`) |
+| final state of the program | after `dynamic: halted at …`, every variable is printed grouped by state (`state.name = value`, bare `name = value` at `end`/`done`; handles as `own(obj N)` / `ref(obj N)` / `null`) (§9.7) |
 
 ## 11. Checklist before a program passes the checker
 
@@ -264,3 +281,5 @@ a `while` is optional (inferred). See `examples/sugar-if-while.lb`.
    type for `@T` fields.
 5. `call`/`goto *x` targets exist and hold the right kind (fn / label).
 6. Every `path`/`on` assertion holds over the goto CFG (§9.6).
+7. Every cross-state `goto('s, …)` lists only variables defined in the source
+   state, and the target state only reads variables it received (§9.7).

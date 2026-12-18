@@ -53,6 +53,8 @@ state 'name [on 'gate] {                // attach named paths in the header
 A rule's label is its enclosing state — there is no `at(...)` in its guard.
 If a rule's effects don't end in `goto`/`ret`, `goto(end)` is implicit; a fn
 body without `ret` gets an implicit unit `ret`. `end`/`done` are halt labels.
+**Variables are state-scoped (§9.7)**: `goto('work)` carries nothing into
+`'work`; `goto('work, n, h)` carries `n` and `h` — see §9.7 below.
 
 **Required `start`, implicit `end`:** every program must contain `rule start`
 inside `state 'start` (a parse error otherwise) — the runner begins there. If
@@ -176,11 +178,42 @@ any rule contains one, all path checks are **skipped** — conservative: never
 a false rejection. Function bodies (live under reserved `__fn_*` labels) are
 not user states and are excluded.
 
+### State-scoped variables (§9.7)
+
+**Variables are scoped per state.** A `goto` into another state carries only
+the variables it lists — its *entry interface*:
+
+```
+goto(work)            // empty interface: no variables cross into 'work
+goto(work, n, h)      // 'n and 'h cross; everything else from the source state does not exist in 'work
+```
+
+- `goto('label)` alone passes **nothing** — the target state starts with an
+  empty scope. `goto('label, x, y)` passes exactly `x` and `y`.
+- Arguments must be **variables**, not literals — `goto(work, 1)` is a parse
+  error (`goto arguments must be variables, got …`).
+- A passed variable must be **defined in the source state** — passing an
+  undefined var is a compile error (`goto passes 'ghost' but 'ghost' is not
+  defined in state 'start …`).
+- Reading a variable that was not passed is an error (static or runtime):
+  it simply does not exist in the target state.
+- **Own handles move** (the link is rewired into the target scope; the source
+  state loses the binding), **value variables copy**.
+- A `goto` to a label in the **same** state (a loop back-edge, or the
+  sugar-internal `__if_*`/`__while_*`/`__match_*` labels that `if`/`while`/
+  `match` desugar to) crosses no boundary: the full scope is shared, so
+  `if`/`while` bodies and loops keep seeing all the state's variables.
+- Function bodies (`__fn_*`) have their own scope; `call`/`ret` move arguments
+  and return values across the frame boundary the same way.
+
+Final variable values are printed grouped by state: `state.var = value`
+(bare `var = value` for the halt states `end`/`done`).
+
 ### Effects (ops)
 
 | op | meaning |
 |---|---|
-| `goto lbl` / `goto(lbl)` / `goto *x` | jump (direct, or indirect through a label var) |
+| `goto lbl` / `goto(lbl)` / `goto *x` | jump (direct, or indirect through a label var); `goto(lbl, x, y)` lists the vars that cross into the target state (§9.7) |
 | `call(f, args)` / `dst = call(f, args)` | call a declared fn with arguments; the result binds to `dst` |
 | `call *x(args)` / `dst = call *x(args)` | call a **first-class fn** held in var `x` (`cb = fn helper`); checked against the fn value's signature |
 | `ret` / `ret v` | return from the function, optionally binding `v` in the caller's `dst` |
@@ -286,6 +319,9 @@ explicit `inv:` overrides the inference.
 | `examples/bad-adt-ptr.lb` | **rejected statically**: `@Shape` field assigned an object of unrelated type `Other` (width subtyping is by ADT, not by name) |
 | `examples/bad-adt-nonexhaustive.lb` | **rejected statically**: `match` missing the `Point` arm and no `_` — non-exhaustive match |
 | `examples/bad-adt-field.lb` | **rejected statically**: reading `c.side` in the `Circle` arm — variant `Circle` declares no `side` |
+| `examples/bad-scope-var.lb` | **rejected statically (§9.7)**: `goto(work, ghost)` passes a var not defined in the source state |
+| `examples/bad-scope-goto-arg.lb` | **parse error (§9.7)**: `goto(work, 1)` — goto args must be variables, not literals |
+| `examples/bad-scope-read.lb` | **rejected (§9.7)**: reading/passing a var that the empty `goto(work)` interface did not carry into 'work |
 
 ## Architecture
 

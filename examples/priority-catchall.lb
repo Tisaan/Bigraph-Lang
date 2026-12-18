@@ -19,7 +19,7 @@ state 'work {
 
 state 'start {
   rule start {
-    n = 1; goto(work)
+    n = 1; goto(work, n)
   }
 
 }

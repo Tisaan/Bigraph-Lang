@@ -31,8 +31,14 @@ pub struct Runner {
     /// Logical program counter: (interned label id, op index within the
     /// selected rule's effect).
     pub pc: (u32, usize),
-    /// (frame_depth, interned var name) -> heap var id
-    pub vars: HashMap<(usize, u32), u32>,
+    /// §9.7: rule label id → owner state label id (from `Program::label_owner`,
+    /// re-keyed to interned ids once per run).
+    pub scope_owner: HashMap<u32, u32>,
+    /// §9.7: (frame_depth, scope-owner state label id, interned var name)
+    /// -> heap var id. Variables are scoped per (frame, state): a `goto`
+    /// only carries the vars listed in its entry interface into the target
+    /// state's scope.
+    pub vars: HashMap<(usize, u32, u32), u32>,
     pub steps: usize,
     /// (frame depth, label id, interned rule name) whose selection is pinned
     /// across its ops. Comptime analysis proved no guard input changes
@@ -45,32 +51,131 @@ impl Runner {
         Runner {
             heap: Heap::new(),
             pc: (sym::intern(entry), 0),
+            scope_owner: HashMap::new(),
             vars: HashMap::new(),
             steps: 0,
             active: None,
         }
     }
 
+    /// Current scope owner: the §9.7 state that owns the variables visible
+    /// at the current pc. `pc.0` is a rule label (user state label, sugar label,
+    /// or `__fn_*` label); `scope_of` maps it to the enclosing user state (or
+    /// the fn label for fn bodies). Halt labels have no scope.
+    fn scope_of(&self, label_id: u32) -> u32 {
+        let name = sym::name(label_id);
+        if name == "end" || name == "done" {
+            return label_id;
+        }
+        self.scope_owner
+            .get(&label_id)
+            .copied()
+            .unwrap_or_else(|| sym::intern(&name))
+    }
+
     fn var_num(&mut self, sid: u32) -> u32 {
+        self.var_num_at(self.pc.0, sid)
+    }
+
+    /// §9.7: resolve a var in the scope owned by `label_id` (defaults to the
+    /// current pc's scope). Used by guard evaluation, whose atoms fire while
+    /// the pc sits on the *dispatch* label — a sugar label sharing the
+    /// enclosing state's scope.
+    fn var_num_at(&mut self, label_id: u32, sid: u32) -> u32 {
         let depth = self.heap.frames.len() - 1;
-        if let Some(&n) = self.vars.get(&(depth, sid)) {
+        let scope = self.scope_of(label_id);
+        if let Some(&n) = self.vars.get(&(depth, scope, sid)) {
             return n;
         }
         let n = self.heap.fresh();
-        self.vars.insert((depth, sid), n);
+        self.vars.insert((depth, scope, sid), n);
         n
     }
 
-    /// Final top-level variable bindings as `name = value` lines, sorted by
-    /// name (deterministic). Value vars print their `Value`; handle vars print
-    /// `own(obj N)` / `ref(obj N)` / `null` via the link partition.
+    /// §9.7: move/copy the listed vars from the current scope into the
+    /// target state's scope and leave the target state. Own handles move
+    /// (link partition rewire); ref handles re-borrow; value vars copy.
+    /// Vars not listed simply do not exist in the target scope. Returns the
+    /// new pc (target label, op 0).
+    ///
+    /// If the target label belongs to the SAME scope owner as the current pc
+    /// (desugared sugar labels `__if_*`/`__while_*`/`__match*`, or a self-loop
+    /// back-edge), no state boundary is crossed: the args are ignored and
+    /// the full scope is shared — this is what keeps vars flowing through
+    /// `if`/`while`/`match` bodies and loops.
+    fn enter_state(&mut self, target: u32, args: &[ArgI]) -> Result<(u32, usize), String> {
+        let depth = self.heap.frames.len() - 1;
+        let src_scope = self.scope_of(self.pc.0);
+        let dst_scope = self.scope_of(target);
+        if src_scope == dst_scope {
+            return Ok((target, 0)); // same state scope: nothing to transfer
+        }
+        for a in args {
+            match a {
+                ArgI::Lit(_) => {
+                    return Err("goto args must be variables, not literals (§9.7)".into());
+                }
+                ArgI::Var(v) => {
+                    let vn = sym::name(*v);
+                    let Some(&from) = self.vars.get(&(depth, src_scope, *v)) else {
+                        return Err(format!(
+                            "goto passes '{vn}' but '{vn}' is not defined in the current state — variables are state-scoped (§9.7)"
+                        ));
+                    };
+                    // create/lookup the destination var in the target scope
+                    let to = match self.vars.get(&(depth, dst_scope, *v)) {
+                        Some(&n) => n,
+                        None => {
+                            let n = self.heap.fresh();
+                            self.vars.insert((depth, dst_scope, *v), n);
+                            n
+                        }
+                    };
+                    // classify by the live ports on `from`
+                    let own_link = self.heap.link_of(&Port::Own(from));
+                    let ref_link = self.heap.link_of(&Port::Ref(from));
+                    let value = self.heap.get_value(from).cloned();
+                    if own_link.is_some() {
+                        self.heap.rewire_own(from, to);
+                    } else if ref_link.is_some() {
+                        // re-borrow: join ref(to) into the same link
+                        self.heap
+                            .borrow(to, from)
+                            .map_err(|e| format!("goto passes ref '{vn}': {e}"))?;
+                        // remove the ref port from the source var (it moved)
+                        self.heap.detach_port(Port::Ref(from));
+                        self.heap
+                            .frames
+                            .last_mut()
+                            .expect("frame stack non-empty")
+                            .refs
+                            .remove(&from);
+                    }
+                    if let Some(val) = value {
+                        self.heap.set_value(to, val);
+                    }
+                    // the source scope loses the variable
+                    self.vars.remove(&(depth, src_scope, *v));
+                }
+            }
+        }
+        Ok((target, 0))
+    }
+
+    /// Final top-level variable bindings as `state.name = value` lines (§9.7:
+    /// variables are state-scoped, so the report is grouped by the state
+    /// that owns each binding), sorted by (state, name) — deterministic.
+    /// Value vars print their `Value`; handle vars print `own(obj N)` /
+    /// `ref(obj N)` / `null` via the link partition. Halt states `end`/`done`
+    /// print bare `name = value`.
     pub fn final_vars(&self) -> Vec<String> {
-        let mut out: Vec<(String, String)> = Vec::new();
-        for (&(depth, sid), &n) in &self.vars {
+        let mut out: Vec<(String, String, String)> = Vec::new();
+        for (&(depth, scope, sid), &n) in &self.vars {
             if depth != 0 {
                 continue; // only the top-level frame is reported
             }
             let name = sym::name(sid);
+            let state = sym::name(scope);
             let text = if let Some(v) = self.heap.get_value(n) {
                 format!("{v:?}")
             } else if let Some(obj) = self.heap.obj_of_var(n) {
@@ -83,10 +188,18 @@ impl Runner {
             } else {
                 "null".to_string()
             };
-            out.push((name, text));
+            out.push((state.to_string(), name.to_string(), text));
         }
         out.sort();
-        out.into_iter().map(|(k, v)| format!("{k} = {v}")).collect()
+        out.into_iter()
+            .map(|(state, k, v)| {
+                if state == "end" || state == "done" {
+                    format!("{k} = {v}")
+                } else {
+                    format!("{state}.{k} = {v}")
+                }
+            })
+            .collect()
     }
 
     /// Declared sort of field `f` of the object behind obj_id: ADT variant
@@ -131,6 +244,12 @@ impl Runner {
         let index = ProgramIndex::new(program);
         let plan = CompiledPlan::build(program);
         let bc = bytecode::lower(program);
+        // §9.7: re-key the label→owner-scope table to interned ids once.
+        self.scope_owner = program
+            .label_owner
+            .iter()
+            .map(|(l, o)| (sym::intern(l), sym::intern(o)))
+            .collect();
         self.run_bc(&bc, &index, &plan, max_steps)
     }
 
@@ -300,9 +419,9 @@ impl Runner {
             if opidx >= block.code.len() {
                 // rule exhausted: advance to the rule's final goto target, or halt
                 if !block.code.is_empty()
-                    && let Ins::Goto(t) = &bc.ins[block.code.end - 1]
+                    && let Ins::Goto(t, args) = &bc.ins[block.code.end - 1]
                 {
-                    self.pc = (*t, 0);
+                    self.pc = self.enter_state(*t, args)?;
                 } else {
                     return Ok(format!("halted at {label_str} (rule end)"));
                 }
@@ -349,10 +468,12 @@ impl Runner {
                     && self.eval_guard_pool(index, pool, *b, cache, label)
             }
             Atom::Not(x) => !self.eval_guard_pool(index, pool, *x, cache, label),
-            Atom::IsNull(p) => self.eval_isnull(index, *p),
-            Atom::NotNull(p) => !self.eval_isnull(index, *p),
+            // §9.7: null checks resolve in the dispatch label's scope (the
+            // sugar label sharing the enclosing state's scope).
+            Atom::IsNull(p) => self.eval_isnull_at(index, *p, label),
+            Atom::NotNull(p) => !self.eval_isnull_at(index, *p, label),
             Atom::Cmp(v, op, n) => {
-                let vn = self.var_num(*v);
+                let vn = self.var_num_at(label, *v);
                 let cur = self
                     .heap
                     .get_value(vn)
@@ -367,15 +488,15 @@ impl Runner {
                 }
             }
             Atom::Eq(v, val) => {
-                let n = self.var_num(*v);
+                let n = self.var_num_at(label, *v);
                 self.heap.get_value(n) == Some(val)
             }
             Atom::Ne(v, val) => {
-                let n = self.var_num(*v);
+                let n = self.var_num_at(label, *v);
                 self.heap.get_value(n) != Some(val)
             }
             Atom::IsCtor(v, c) => {
-                let n = self.var_num(*v);
+                let n = self.var_num_at(label, *v);
                 match self.heap.tag_of_var(n) {
                     Some((_, variant)) => &variant == c,
                     None => false, // not an ADT object (or null) → test fails
@@ -389,12 +510,13 @@ impl Runner {
         v
     }
 
-    /// IsNull on an interned var-or-path id (dotted paths contain '.').
-    fn eval_isnull(&mut self, index: &ProgramIndex, pid: u32) -> bool {
+    /// §9.7: IsNull resolved in the scope owned by `label` (guard atoms fire
+    /// while the pc is on the dispatch label, which may be a sugar label).
+    fn eval_isnull_at(&mut self, index: &ProgramIndex, pid: u32, label: u32) -> bool {
         let name = sym::name(pid);
         if name.contains('.') {
             let path_ids = heap::intern_path(&name);
-            let head = self.var_num(path_ids[0]);
+            let head = self.var_num_at(label, path_ids[0]);
             match self.heap.obj_of_var(head) {
                 None => true, // head var null → whole path null
                 Some(mut obj_id) => {
@@ -419,7 +541,7 @@ impl Runner {
                 }
             }
         } else {
-            let n = self.var_num(pid);
+            let n = self.var_num_at(label, pid);
             self.heap.link_of(&Port::Ref(n)).is_none()
                 && self.heap.link_of(&Port::Own(n)).is_none()
                 && self.heap.get_value(n).is_none()
@@ -457,10 +579,13 @@ impl Runner {
             ));
         }
         // Caller var ids must be resolved before the frame push changes depth.
+        // §9.7: keyed by (caller depth, caller's current scope, var name).
+        let caller_depth = self.heap.frames.len() - 1;
+        let caller_scope = self.scope_of(self.pc.0);
         let caller_ids: Vec<Option<u32>> = args
             .iter()
             .map(|a| match a {
-                ArgI::Var(v) => Some(self.var_num(*v)),
+                ArgI::Var(v) => self.vars.get(&(caller_depth, caller_scope, *v)).copied(),
                 ArgI::Lit(_) => None,
             })
             .collect();
@@ -474,8 +599,16 @@ impl Runner {
         // the call (the logical pc is keyed by rule name, as in the AST runner)
         self.heap
             .call(ret_label, next_pc.1, dst.map(sym::name), fname.to_string());
+        // Inside the new frame the scope owner is the fn's reserved label, so
+        // params bind under (new_depth, __fn_<name>, param).
+        let fn_scope = sym::intern(&fn_label(fname));
         for (i, (pname, kind)) in params.iter().enumerate() {
-            let to = self.var_num(sym::intern(pname));
+            let to = {
+                let n = self.heap.fresh();
+                let d = self.heap.frames.len() - 1;
+                self.vars.insert((d, fn_scope, sym::intern(pname)), n);
+                n
+            };
             match (&args[i], caller_ids[i]) {
                 (ArgI::Lit(v), _) => {
                     if matches!(kind, VarKind::Own | VarKind::Ref) {
@@ -486,7 +619,13 @@ impl Runner {
                     self.heap.set_value(to, v.clone());
                 }
                 (ArgI::Var(v), Some(from)) => match kind {
-                    VarKind::Own => self.heap.transfer_own(from, to)?,
+                    VarKind::Own => {
+                        // §9.7: the caller's var may live in the caller's scope
+                        // (resolved above); remove it there so the callee
+                        // owns the only binding.
+                        self.vars.remove(&(caller_depth, caller_scope, *v));
+                        self.heap.transfer_own(from, to)?
+                    }
                     VarKind::Ref => self
                         .heap
                         .borrow(to, from)
@@ -532,15 +671,24 @@ impl Runner {
         }
 
         let depth = self.heap.frames.len() - 1;
-        // Resolve/bind the caller's destination var at caller depth (before pop).
+        // Resolve/bind the caller's destination var at caller depth (before
+        // pop). §9.7: keyed by (caller depth, caller's current scope, name) —
+        // the caller's scope is recovered from the frame's return label.
+        let caller_scope = self
+            .heap
+            .frames
+            .get(depth)
+            .and_then(|f| f.ret.map(|(l, _)| l))
+            .map(|l| self.scope_of(l))
+            .unwrap_or_else(|| self.scope_of(sym::intern("start")));
         let dst_id = if depth >= 1 {
             ret_dst.as_ref().map(|d| {
                 let sid = sym::intern(d);
-                if let Some(&n) = self.vars.get(&(depth - 1, sid)) {
+                if let Some(&n) = self.vars.get(&(depth - 1, caller_scope, sid)) {
                     n
                 } else {
                     let n = self.heap.fresh();
-                    self.vars.insert((depth - 1, sid), n);
+                    self.vars.insert((depth - 1, caller_scope, sid), n);
                     n
                 }
             })
@@ -554,15 +702,18 @@ impl Runner {
                 RetValI::Lit(v) => value = Some(v.clone()),
                 RetValI::Var(v) => {
                     let vn = sym::name(*v);
+                    // §9.7: fn-body vars live under the fn's reserved scope.
+                    let fn_scope = sym::intern(&fn_label(fname.as_deref().unwrap_or("")));
                     let src = *self
                         .vars
-                        .get(&(depth, *v))
+                        .get(&(depth, fn_scope, *v))
                         .ok_or_else(|| format!("ret {vn}: no variable '{vn}' in this frame"))?;
                     match kind {
                         Some(VarKind::Own) => {
                             let d = dst_id.ok_or_else(|| {
                                 "returning an own handle requires `dst = call(...)`".to_string()
                             })?;
+                            self.vars.remove(&(depth, fn_scope, *v));
                             self.heap.transfer_own(src, d)?;
                         }
                         Some(VarKind::Ref) => {
@@ -574,7 +725,9 @@ impl Runner {
                     }
                 }
                 RetValI::Field(obj, path) => {
-                    let sn = self.var_num(*obj);
+                    // §9.7: fn-body scope for the object var.
+                    let fn_scope = sym::intern(&fn_label(fname.as_deref().unwrap_or("")));
+                    let sn = self.var_num_at(fn_scope, *obj);
                     let pname = sym::name(*path);
                     let oname = sym::name(*obj);
                     let v = self
@@ -625,7 +778,7 @@ impl Runner {
         next_pc: &mut (u32, usize),
     ) -> Result<(), String> {
         match op {
-            Ins::Goto(l) => *next_pc = (*l, 0),
+            Ins::Goto(l, args) => *next_pc = self.enter_state(*l, args)?,
             Ins::GotoVar(x) => {
                 let n = self.var_num(*x);
                 let xn = sym::name(*x);
@@ -1073,8 +1226,16 @@ mod tests {
         let msg = res.expect("test program must run");
         assert!(msg.starts_with("halted at"), "unexpected result: {msg}");
         let acc = sym::intern("acc");
+        // §9.7: acc lives in the scope of whatever state last held it;
+        // scan the top-level frame for the var named acc.
+        let acc_id = r
+            .vars
+            .iter()
+            .find(|((d, _, s), _)| *d == 0 && *s == acc)
+            .map(|(_, &n)| n)
+            .expect("test leaves acc set");
         r.heap
-            .get_value(*r.vars.get(&(0, acc)).unwrap())
+            .get_value(acc_id)
             .cloned()
             .expect("test leaves acc set")
     }
@@ -1104,7 +1265,7 @@ mod tests {
             r#"state 'start {
   rule start {
     acc = 0; n = 3; alloc(h, next, val);
-    h.val = 3; tmp = 2; h.next = tmp; goto(loop)
+    h.val = 3; tmp = 2; h.next = tmp; goto(loop, acc, n, h, tmp)
   }
 
 }
@@ -1112,7 +1273,7 @@ mod tests {
 state 'loop {
   rule loop {
     when (n > 0) =>
-    acc += h.val; n += -1; h.val = n; goto(loop)
+    acc += h.val; n += -1; h.val = n; goto(loop, acc, n, h)
   }
 
   rule exit {
@@ -1136,7 +1297,7 @@ state 'start {
   rule start {
     acc = 0; alloc(h, List); h.val = 3;
     alloc(t, List); t.val = 2; h.next = t;
-    alloc(u, List); u.val = 1; t.next = u; u.next = null; goto(sum)
+    alloc(u, List); u.val = 1; t.next = u; u.next = null; goto(sum, acc, h)
   }
 
 }
@@ -1144,7 +1305,7 @@ state 'start {
 state 'sum {
   rule sum {
     when (h.next != null) =>
-    acc += h.val; h = move h.next; goto(sum)
+    acc += h.val; h = move h.next; goto(sum, acc, h)
   }
 
   rule tail {
@@ -1218,7 +1379,7 @@ state 'start {
 
 state 'start {
   rule start {
-    n = 1; goto(work)
+    n = 1; goto(work, n)
   }
 
 }
@@ -1263,7 +1424,7 @@ fn area(s: own) -> int {
 
 state 'start {
   rule start {
-    alloc(c, Circle); c.r = 2; acc = call(area, c); goto(end)
+    alloc(c, Circle); c.r = 2; acc = call(area, c); goto(end, acc)
   }
 
 }
@@ -1434,7 +1595,7 @@ state 'start {
 
 state 'start {
   rule start {
-    alloc(b, Box); c = 1; goto(split)
+    alloc(b, Box); c = 1; goto(split, b, c)
   }
 
 }
@@ -1442,26 +1603,26 @@ state 'start {
 state 'split {
   rule a {
     when (c == 1) =>
-    s = "hi"; goto(join)
+    s = "hi"; goto(join, b, c, s)
   }
 
   rule b {
     when (c != 1) =>
-    s = "yo"; goto(join)
+    s = "yo"; goto(join, b, c, s)
   }
 
 }
 
 state 'start {
   rule start {
-    c = 1; alloc(b, B); goto(split)
+    c = 1; alloc(b, B); goto(split, b, c)
   }
 
 }
 
 state 'join {
   rule join {
-    b.v = s; goto(end)
+    b.v = s; goto(end, b, s)
   }
 
 }
@@ -1500,7 +1661,7 @@ state 'join {
         let (res, _r) = run_src(
             r#"state 'start {
   rule start {
-    x = 1; goto(work)
+    x = 1; goto(work, x)
   }
 
 }
@@ -1540,15 +1701,15 @@ state 'work {
         );
         assert!(res.is_ok());
         let lines = r.final_vars();
-        // sorted by name; values, handle kinds, and dropped/null handles
+        // §9.7: sorted by (state, name); all vars live in state 'start here
         assert_eq!(
             lines,
             vec![
-                "h = null".to_string(), // dropped
-                "lbl = Label(\"end\")".to_string(),
-                "n = Int(41)".to_string(),
-                "s = Str(\"hi\")".to_string(),
-                "z = Int(0)".to_string(),
+                "start.h = null".to_string(), // dropped
+                "start.lbl = Label(\"end\")".to_string(),
+                "start.n = Int(41)".to_string(),
+                "start.s = Str(\"hi\")".to_string(),
+                "start.z = Int(0)".to_string(),
             ]
         );
     }
@@ -1567,8 +1728,9 @@ state 'work {
         assert!(res.is_ok());
         let lines = r.final_vars();
         assert_eq!(lines.len(), 2);
-        assert!(lines[0].starts_with("b = ref(obj "), "{}", lines[0]);
-        assert!(lines[1].starts_with("h = own(obj "), "{}", lines[1]);
+        // §9.7: prefixed with the owning state's name
+        assert!(lines[0].starts_with("start.b = ref(obj "), "{}", lines[0]);
+        assert!(lines[1].starts_with("start.h = own(obj "), "{}", lines[1]);
         // same object behind both
         let obj = |l: &str| {
             l.rsplit(' ')

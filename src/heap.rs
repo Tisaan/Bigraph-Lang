@@ -346,6 +346,12 @@ impl Heap {
         }
     }
 
+    /// §9.7: detach port `p` from its link (used when a ref handle moves to
+    /// another state scope). Public wrapper for the runner's scope transfer.
+    pub fn detach_port(&mut self, p: Port) {
+        self.remove_from_link(&p);
+    }
+
     /// Number of referencing (own/ref) ports on the link of var's port.
     pub fn grade_of(&self, var: Name, kind: &str) -> Option<usize> {
         let p = match kind {

@@ -9,11 +9,11 @@ state 'mid {
   priority (tofin > toerr)
   rule tofin {
     when (c == 0) =>
-    goto(fin)
+    goto(fin, c)
   }
 
   rule toerr {
-    goto(err)
+    goto(err, c)
   }
 
 }
@@ -27,14 +27,14 @@ state 'fin [on 'to_fin] {
 
 state 'start {
   rule start {
-    c = 0; goto(mid)
+    c = 0; goto(mid, c)
   }
 
 }
 
 state 'err {
   rule err {
-    goto(err)
+    goto(err, c)
   }
 
 }

@@ -62,7 +62,7 @@ fn rename_sugar_labels(mut rules: Vec<Rule>, prefix: &str, entry: &str) -> Vec<R
     fn relabel_ops(ops: &mut [Op], map: &std::collections::HashMap<String, String>) {
         for op in ops.iter_mut() {
             match op {
-                Op::Goto(l) => {
+                Op::Goto(l, args) if args.is_empty() => {
                     if let Some(n) = map.get(l) {
                         *l = n.clone();
                     }
@@ -121,8 +121,11 @@ fn desugar_rule_ops_sites(
     ) {
         let mut effect = std::mem::take(acc);
         if let Some(g) = goto {
-            effect.push(Op::Goto(g));
+            effect.push(Op::Goto(g, vec![]));
         }
+        // §9.7: the emitted rule is keyed by `label` but its scope owner is
+        // the enclosing state — record it so the runner maps the (possibly
+        // sugar-generated) label to the right scope.
         emit(rules, label, effect, inv.clone(), guard.take());
     }
 
@@ -134,7 +137,7 @@ fn desugar_rule_ops_sites(
         inv: Option<Vec<InvConstraint>>,
     ) {
         if let Some(r) = rules.iter_mut().rev().find(|r| r.name == label) {
-            r.effect.push(Op::Goto(target));
+            r.effect.push(Op::Goto(target, vec![]));
             if r.inv.is_none() {
                 r.inv = inv;
             }
@@ -143,7 +146,7 @@ fn desugar_rule_ops_sites(
                 name: label.to_string(),
                 inv,
                 guard: Guard::At(label.to_string()),
-                effect: vec![Op::Goto(target)],
+                effect: vec![Op::Goto(target, vec![])],
             });
         }
     }
@@ -171,7 +174,7 @@ fn desugar_rule_ops_sites(
                     name: disp_t.clone(),
                     inv: None,
                     guard: Guard::And(Box::new(Guard::At(disp.clone())), cond.clone()),
-                    effect: vec![Op::Goto(then_lbl.clone())],
+                    effect: vec![Op::Goto(then_lbl.clone(), vec![])],
                 });
                 rules.push(Rule {
                     name: disp_e.clone(),
@@ -180,7 +183,7 @@ fn desugar_rule_ops_sites(
                         Box::new(Guard::At(disp.clone())),
                         Box::new(Guard::Not(cond.clone())),
                     ),
-                    effect: vec![Op::Goto(else_lbl.clone())],
+                    effect: vec![Op::Goto(else_lbl.clone(), vec![])],
                 });
                 // then branch, ending at `end`
                 let then_rules = desugar_rule_ops(&then_lbl, then, &None, ctr);
@@ -235,7 +238,7 @@ fn desugar_rule_ops_sites(
                         name: fresh(ctr, "marm"),
                         inv: None,
                         guard: g,
-                        effect: vec![Op::Goto(arm_lbl.clone())],
+                        effect: vec![Op::Goto(arm_lbl.clone(), vec![])],
                     });
                     let arm_rules = desugar_rule_ops(&arm_lbl, body, &None, ctr);
                     let arm_last = arm_rules.last().unwrap().name.clone();
@@ -268,7 +271,7 @@ fn desugar_rule_ops_sites(
                     name: head_t.clone(),
                     inv: loop_inv.clone(),
                     guard: Guard::And(Box::new(Guard::At(head.clone())), cond.clone()),
-                    effect: vec![Op::Goto(body_lbl.clone())],
+                    effect: vec![Op::Goto(body_lbl.clone(), vec![])],
                 });
                 // cond false → exit
                 rules.push(Rule {
@@ -278,7 +281,7 @@ fn desugar_rule_ops_sites(
                         Box::new(Guard::At(head.clone())),
                         Box::new(Guard::Not(cond.clone())),
                     ),
-                    effect: vec![Op::Goto(end.clone())],
+                    effect: vec![Op::Goto(end.clone(), vec![])],
                 });
                 // body, looping back to head
                 let body_rules = desugar_rule_ops(&body_lbl, body, &None, ctr);
@@ -297,6 +300,11 @@ fn desugar_rule_ops_sites(
 pub fn desugar(program: &Program) -> Program {
     let mut out = Vec::new();
     let mut match_sites: Vec<MatchSite> = Vec::new();
+    // §9.7: rule label → owner state for variable scoping. Every emitted rule
+    // (including sugar-generated ones) records the state of the source rule
+    // it came from, so desugared `__if_*`/`__while_*` labels share the scope
+    // of their enclosing user state.
+    let mut label_owner: Vec<(String, String)> = Vec::new();
     // One counter shared by rules and fns so generated labels never collide.
     let mut ctr = 0u32;
     // `alloc(x, Name)` is a typed alloc only if Name is a declared type or an
@@ -356,6 +364,12 @@ pub fn desugar(program: &Program) -> Program {
         .any(|r| matches!(&r.guard, Guard::At(l) if l == "end"));
     for r in &program.rules {
         let mut sites = Vec::new();
+        // §9.7: this rule's scope owner is its at() state (the state the
+        // rule lives in). Sugar-generated labels created while desugaring
+        // this rule inherit the same owner, so they share its scope.
+        let owner = crate::bytecode::guard_at_label(&r.guard)
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| r.name.clone());
         let mut rules = desugar_rule_ops_sites(
             &r.name,
             &r.effect,
@@ -364,15 +378,30 @@ pub fn desugar(program: &Program) -> Program {
             &mut ctr,
             &mut sites,
         );
+        for rr in &rules {
+            label_owner.push((rr.name.clone(), owner.clone()));
+        }
+        // §9.7: sugar *dispatch* labels (e.g. `__while_1`, `__match_1`) appear
+        // as goto targets but are never emitted as rules — record their owner
+        // too, so a goto to them resolves the enclosing state's scope.
+        for rr in &rules {
+            for op in &rr.effect {
+                if let Op::Goto(l, _) = op
+                    && !label_owner.iter().any(|(n, _)| n == l)
+                {
+                    label_owner.push((l.clone(), owner.clone()));
+                }
+            }
+        }
         // Sugar: a rule whose effect does not end in a control-flow op
         // implicitly halts at `end` (`goto(end)`), §2.
         if let Some(last) = rules.last_mut() {
             let ends_in_cf = matches!(
                 last.effect.last(),
-                Some(Op::Goto(_) | Op::GotoVar(_) | Op::Ret(_))
+                Some(Op::Goto(..)) | Some(Op::GotoVar(_)) | Some(Op::Ret(_))
             );
             if !ends_in_cf {
-                last.effect.push(Op::Goto("end".into()));
+                last.effect.push(Op::Goto("end".into(), vec![]));
             }
         }
         out.extend(rules);
@@ -408,6 +437,18 @@ pub fn desugar(program: &Program) -> Program {
         let fnlbl = crate::ast::fn_label(&f.name);
         let prefix = format!("{fnlbl}__");
         let renamed = rename_sugar_labels(body_rules, &prefix, &fnlbl);
+        // §9.7: fn-body labels scope to the reserved fn label (frames isolate
+        // fn scopes anyway; the label keeps the runner's key stable).
+        for rr in &renamed {
+            label_owner.push((rr.name.clone(), fnlbl.clone()));
+            for op in &rr.effect {
+                if let Op::Goto(l, _) = op
+                    && !label_owner.iter().any(|(n, _)| n == l)
+                {
+                    label_owner.push((l.clone(), fnlbl.clone()));
+                }
+            }
+        }
         out.extend(renamed);
         match_sites.extend(
             sites
@@ -424,6 +465,8 @@ pub fn desugar(program: &Program) -> Program {
             effect: vec![],
         });
     }
+    // The implicit `end` rule has no scope of its own (it halts).
+    label_owner.push(("end".to_string(), "end".to_string()));
     let p = Program {
         rules: out,
         fns: program.fns.clone(),
@@ -432,6 +475,7 @@ pub fn desugar(program: &Program) -> Program {
         matches: match_sites,
         paths: program.paths.clone(),
         path_uses: program.path_uses.clone(),
+        label_owner,
     };
     infer_inv(p)
 }

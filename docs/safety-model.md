@@ -110,6 +110,31 @@ target, so when one exists all path checks are skipped — sound (never a false
 rejection). Fn bodies live under reserved `__fn_*` labels and are not user
 states.
 
+## 5b. State-scoped variables (§9.7)
+
+Variables belong to a **state scope**, not to the program. A `goto` into
+another state carries only the variables it lists — its entry interface:
+
+```
+goto(work)          // nothing crosses; 'work starts with an empty scope
+goto(work, n, h)    // n and h cross into 'work
+```
+
+- Goto arguments must be **variables** (literals are a parse error) and must
+  be **defined in the source state** (otherwise a compile error).
+- **Own handles move**: the link is rewired into the target scope and the
+  source state loses the binding (no aliasing — the exact-link `drop` rule of
+  §2 is preserved across the boundary). **Value variables copy**.
+- Reading a variable that was not carried into the state is an error (static
+  or runtime): it does not exist there.
+- A `goto` within the **same** state (loop back-edge, or the sugar labels
+  `if`/`while`/`match` desugar to) crosses no boundary — the full scope is
+  shared. Function bodies have their own scope; `call`/`ret` move values
+  across the frame boundary the same way.
+- The checker propagates only the listed vars through a cross-state goto
+  (the abstract summary is projected onto the interface), so the static
+  analysis matches the runtime scoping exactly.
+
 ## 6. Priorities and exclusivity (§9.5)
 
 Several rules may guard the same `at(label)`. To keep execution

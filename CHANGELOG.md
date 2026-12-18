@@ -3,7 +3,8 @@
 ## 0.2.2 — 2026-12-18
 
 **Breaking syntax change** (see `ideas/0.2.2-new-syntax.md`): states now own
-their rules and priorities; state relations become **named paths**.
+their rules and priorities; state relations become **named paths**; variables
+become **state-scoped** (§9.7).
 
 - A state is `state 'name [on 'path, …] { … }`; state names start with `'`.
   Rules and `priority (a > b)` directives live **inside** the state body —
@@ -26,9 +27,22 @@ their rules and priorities; state relations become **named paths**.
   — the implicit `start` that jumped to the first rule is gone (parse error
   when missing; `rule start` must live in `state 'start`). Only the halt label
   `end` stays implicit.
-- All 32 examples, the built-in suite and every test fixture were migrated;
-  every doc snippet re-verified. 73 unit tests.
-- Gates: fmt, clippy -D warnings, 73 tests, 6-case suite, 32 examples, links OK.
+- **State-scoped variables (§9.7)**: `goto('state, x, y)` carries only the
+  listed variables into the target state — the entry interface.
+  `goto('state)` passes **nothing**. Goto arguments must be variables
+  (literals are a parse error) and must be defined in the source state
+  (compile error otherwise). Own handles **move** (link rewired into the
+  target scope, source loses the binding); value variables **copy**. Reading
+  a var that was not carried is an error. Same-state gotos (loop back-edges,
+  sugar `__if_*`/`__while_*`/`__match_*` labels) share the full scope.
+  `call`/`ret` move args/results across fn frames the same way. Final vars
+  print as `state.name = value`. New negative examples: `bad-scope-var.lb`,
+  `bad-scope-goto-arg.lb`, `bad-scope-read.lb`.
+- All 35 examples, the built-in suite and every test fixture were migrated;
+  every doc snippet re-verified (§9.7 in the language reference, README,
+  guides, safety model, tutorial). 74 unit tests.
+- Gates: fmt, clippy -D warnings, 74 tests, 6-case suite (debug + release),
+  35 examples (12 positive exit 0, 23 `bad-*` exit 1), links OK.
 
 ## 0.2.1 — 2026-12-16
 

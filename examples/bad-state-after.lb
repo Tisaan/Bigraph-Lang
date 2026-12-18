@@ -13,7 +13,7 @@ state 'fin [on 'gate] {
 
 state 'start {
   rule start {
-    c = 0; goto(work)
+    c = 0; goto(work, c)
   }
 
 }
@@ -22,18 +22,18 @@ state 'work {
   priority (work > other)
   rule work {
     when (c == 0) =>
-    goto(fin)   // bypass: fin reachable without mid
+    goto(fin, c)   // bypass: fin reachable without mid
   }
 
   rule other {
-    goto(mid)
+    goto(mid, c)
   }
 
 }
 
 state 'mid {
   rule mid {
-    goto(fin)
+    goto(fin, c)
   }
 
 }

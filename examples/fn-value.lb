@@ -17,7 +17,7 @@ fn other(n: int) -> int {
 state 'start {
   rule start {
     cb = fn helper; acc = call *cb (41);
-    cb = fn other; acc = call *cb (acc); goto(fin)
+    cb = fn other; acc = call *cb (acc); goto(fin, acc)
   }
 
 }
