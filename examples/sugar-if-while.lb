@@ -1,8 +1,8 @@
-// Surface sugar: if/else and while, implicit start/end, no inv: annotations.
+// Surface sugar: if/else and while, required start + implicit end, no inv: annotations.
 // The while's invariant is inferred (h own grade 1, acc/n const).
 
-state 'main {
-  rule main {
+state 'start {
+  rule start {
     acc = 0; alloc(h, next, val); n = 3;
     while (n > 0) {
     acc += 1; n += -1;

@@ -6,8 +6,8 @@ type B = { v: int }
 type D = B { extra: string }
 type Holder = { next: @B }
 
-state 'init {
-  rule init {
+state 'start {
+  rule start {
     alloc(h, Holder);
     alloc(d, D);
     h.next = d;          // OK statically: D <: B

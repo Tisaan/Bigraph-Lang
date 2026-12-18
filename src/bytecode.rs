@@ -555,7 +555,15 @@ state 'after {
     #[test]
     fn guard_pool_is_postfix_and_at_comes_first() {
         let (_program, bc) = lower_src(
-            r#"state 'work {
+            r#"state 'start {
+  rule start {
+    when (x > 0) && (y != 5) =>
+    acc = 1; goto(end)
+  }
+
+}
+
+state 'work {
   rule a {
     when (x > 0) && (y != 5) =>
     acc = 1; goto(end)
@@ -627,8 +635,8 @@ state 'start {
     #[test]
     fn desugared_sugar_becomes_plain_blocks_with_goto_label_ids() {
         let (_program, bc) = lower_src(
-            r#"state 'main {
-  rule main {
+            r#"state 'start {
+  rule start {
     acc = 0; n = 2;
     while (n > 0) { acc += 1; n += -1 }; goto(end)
   }
@@ -653,7 +661,7 @@ state 'start {
         // goto target is the interned id of the body label
         assert!(matches!(last, Ins::Goto(l) if sym::name(*l).starts_with("__wbody_")));
         // the original rule's last op jumps to the while head label id
-        let main = &bc.blocks[bc.block_index["main"]];
+        let main = &bc.blocks[bc.block_index["start"]];
         let g = bc.ins[main.code.clone()]
             .iter()
             .find(|i| matches!(i, Ins::Goto(_)))

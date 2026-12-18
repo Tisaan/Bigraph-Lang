@@ -4,8 +4,8 @@
 type A = B { x: int }
 type B = A { y: int }
 
-state 'init {
-  rule init {
+state 'start {
+  rule start {
     goto(end)
   }
 

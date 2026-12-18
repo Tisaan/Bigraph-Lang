@@ -2,8 +2,8 @@
 // at the join the grade must be ω (max), so drop(h) after the join is
 // rejected even though the other branch never borrowed.
 
-state 'init {
-  rule init {
+state 'start {
+  rule start {
     alloc(h, next); c = 1; goto(split)
   }
 

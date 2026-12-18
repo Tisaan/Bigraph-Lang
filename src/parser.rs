@@ -452,6 +452,15 @@ impl Parser {
                 )));
             }
         }
+        // v0.2.2: the entry rule `start` is **required** — no implicit start
+        // is generated anymore. It may live in any state, but exactly the
+        // rule named `start` is where the runner begins.
+        if !rules.iter().any(|r| r.name == "start") {
+            return Err(self.err(
+                "no rule named 'start' — the entry rule is required: \
+                 add `rule start { … }` inside a state (e.g. `state 'start { rule start { … } }`)",
+            ));
+        }
         Ok(Program {
             rules,
             fns,
@@ -924,7 +933,20 @@ impl Parser {
     /// Its state label is the enclosing state; there is no `at()` in the guard.
     fn parse_rule(&mut self, state: &str) -> PResult<Rule> {
         self.eat_kw("rule")?;
+        let name_loc = self.loc();
         let name = self.ident()?;
+        // v0.2.2: `start` is a *rule* name living in the state of the same
+        // name — `state 'start { rule start { … } }` — so the entry point is
+        // unambiguous (the runner begins at label 'start).
+        if name == "start" && state != "start" {
+            return Err(self.err_at(
+                &name_loc,
+                format!(
+                    "rule 'start' must live in state 'start, not '{state}' — \
+                     write `state 'start {{ rule start {{ … }} }}`"
+                ),
+            ));
+        }
         let inv = if matches!(self.peek(), Tok::Punct('[')) {
             self.next();
             self.eat_kw("inv")?;
@@ -1634,7 +1656,7 @@ mod tests {
     #[test]
     fn product_type_with_extends_still_parses() {
         let p = parse(
-            "type B = { v: int }\ntype D = B { extra: string }\n\nstate 's {\n  rule s {\n    goto(end)\n  }\n\n}\n",
+            "type B = { v: int }\ntype D = B { extra: string }\n\nstate 'start {\n  rule start {\n    goto(end)\n  }\n\n}\n",
         )
         .unwrap();
         assert!(p.types[1].extends.as_deref() == Some("B"));
@@ -1715,26 +1737,24 @@ mod tests {
         assert_eq!(p.rules[0].guard, Guard::At("start".into()));
         // `when n == 1 =>` = at(name) && n == 1 (parens optional)
         let p =
-            parse("state 'work {\n  rule work {\n    when (n == 1) =>\n    acc = 2\n  }\n\n}\n")
+            parse("state 'start {\n  rule start {\n    when (n == 1) =>\n    acc = 2\n  }\n\n}\n")
                 .unwrap();
         assert_eq!(
             p.rules[0].guard,
             Guard::And(
-                Box::new(Guard::At("work".into())),
+                Box::new(Guard::At("start".into())),
                 Box::new(Guard::Eq("n".into(), Value::Int(1)))
             )
         );
-        // explicit at() still works and wins when different
-        let p = parse("state 'b {\n  rule a {\n    goto(end)\n  }\n\n}\n").unwrap();
-        assert_eq!(p.rules[0].guard, Guard::At("b".into()));
         // field-path atom without parens
-        let p =
-            parse("state 'w {\n  rule w {\n    when (h.next == null) =>\n    acc = 1\n  }\n\n}\n")
-                .unwrap();
+        let p = parse(
+            "state 'start {\n  rule start {\n    when (h.next == null) =>\n    acc = 1\n  }\n\n}\n",
+        )
+        .unwrap();
         assert_eq!(
             p.rules[0].guard,
             Guard::And(
-                Box::new(Guard::At("w".into())),
+                Box::new(Guard::At("start".into())),
                 Box::new(Guard::IsNull("h.next".into()))
             )
         );
@@ -1759,6 +1779,8 @@ mod tests {
         let p = parse(
             "path 'gate = 'start -> 'mid => 'fin\n\
              path 'clean = use 'gate !'err\n\
+             state 'start { rule start { goto(fin) } }\n\
+             state 'mid { rule mid { goto(fin) } }\n\
              state 'fin [on 'clean, on 'gate] { rule fin { goto(end) } }\n",
         )
         .unwrap();
@@ -1777,8 +1799,13 @@ mod tests {
 
     #[test]
     fn path_open_endpoint_parses_empty_target() {
-        let p = parse("path 'p = 'a -> 'b =>\nstate 'fin [on 'p] { rule fin { goto(end) } }\n")
-            .unwrap();
+        let p = parse(
+            "path 'p = 'start -> 'b =>\n\
+             state 'start { rule start { goto(b) } }\n\
+             state 'b { rule b { goto(fin) } }\n\
+             state 'fin [on 'p] { rule fin { goto(end) } }\n",
+        )
+        .unwrap();
         let last = p.paths[0].links.last().unwrap();
         assert_eq!(last.kind, PathLinkKind::Direct);
         assert_eq!(last.to, "");
@@ -1787,10 +1814,22 @@ mod tests {
     #[test]
     fn path_rejects_garbage() {
         // no links, no use, no exclusions
-        assert!(parse("path 'p =\nstate 'a { rule a { goto(end) } }\n").is_err());
+        assert!(parse("path 'p =\nstate 'start { rule start { goto(end) } }\n").is_err());
         // link without arrow
-        assert!(parse("path 'p = 'a 'b\nstate 'a { rule a { goto(end) } }\n").is_err());
+        assert!(parse("path 'p = 'a 'b\nstate 'start { rule start { goto(end) } }\n").is_err());
         // unquoted names are rejected
-        assert!(parse("path p = 'a -> 'b\nstate 'a { rule a { goto(end) } }\n").is_err());
+        assert!(parse("path p = 'a -> 'b\nstate 'start { rule start { goto(end) } }\n").is_err());
+    }
+
+    #[test]
+    fn start_rule_is_required_and_must_live_in_state_start() {
+        // no rule named start -> parse error
+        let err = parse("state 'work { rule a { goto(end) } }\n").unwrap_err();
+        assert!(err.contains("no rule named 'start'"), "{err}");
+        // rule start inside another state is rejected
+        let err = parse("state 'work { rule start { goto(end) } }\n").unwrap_err();
+        assert!(err.contains("must live in state"), "{err}");
+        // the canonical form parses
+        assert!(parse("state 'start { rule start { goto(end) } }\n").is_ok());
     }
 }

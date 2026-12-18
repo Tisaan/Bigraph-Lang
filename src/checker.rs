@@ -200,29 +200,10 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
     // Worklist fixpoint: summaries[label] = join of transfers.
     let mut summaries: HashMap<String, Summary> = HashMap::new();
     let mut worklist: VecDeque<String> = VecDeque::new();
+    // v0.2.2: the entry rule `start` is required (parser-enforced) and lives
+    // in `state 'start`, so the entry label is always `start`.
     let entry = entry_label(program);
-    // The real entry is the rule the implicit `start` jumps to (or `start`
-    // itself if the user wrote one). Seed *that* label, and start the
-    // worklist there.
-    let real_entry = if entry == "start" {
-        let seeding = program
-            .rules
-            .iter()
-            .find(|r| r.name == "start")
-            .and_then(|r| goto_targets(&r.effect).into_iter().next());
-        // if start itself carries an inv, it seeds itself
-        if program
-            .rules
-            .iter()
-            .any(|r| r.name == "start" && r.inv.is_some())
-        {
-            entry.clone()
-        } else {
-            seeding.unwrap_or_else(|| entry.clone())
-        }
-    } else {
-        entry.clone()
-    };
+    let real_entry = entry.clone();
     // Seed the real entry with the inv: of the rule(s) at that label (if any).
     let mut seed = Summary::default();
     if let Some(idxs) = by_label.get(&real_entry) {
@@ -561,6 +542,9 @@ fn collect_label_refs_op(op: &Op, used: &mut HashSet<String>) {
     }
 }
 
+/// The entry label. v0.2.2: `rule start` is required by the parser and lives
+/// in `state 'start`, so this is always `"start"`; the fallback only guards
+/// hand-built `Program`s in tests.
 fn entry_label(program: &Program) -> String {
     if program.rules.iter().any(|r| r.name == "start") {
         "start".to_string()
@@ -2023,8 +2007,7 @@ fn check_priorities(program: &Program, errors: &mut Vec<String>) {
 /// - `'a => 'b` — `'a` is a direct predecessor of `'b`. When several paths
 ///   attached to the same state declare `=>` links, their sources form the
 ///   state's **allowed-predecessor set**: the actual predecessors must equal
-///   that set exactly (multi-entry gate). The implicit entry edge
-///   (`start → first rule`) is compiler-generated and does not count.
+///   that set exactly (multi-entry gate).
 /// - `!'c` — no path from the entry to the endpoint visits `'c`.
 ///
 /// A path whose last link has no target is **open** (`path 'p = 'a -> 'b =>`);
@@ -2187,7 +2170,7 @@ fn check_paths(program: &Program, errors: &mut Vec<String>) {
             for s in [&l.from, &l.to] {
                 if !s.is_empty() && !is_state(s) {
                     errors.push(format!(
-                        "path: '{} is not a declared state (no rule guards at({}))",
+                        "path: '{} is not a declared state 'start' rule start at({}))",
                         s, s
                     ));
                 }
@@ -2196,7 +2179,7 @@ fn check_paths(program: &Program, errors: &mut Vec<String>) {
         for c in excludes {
             if !is_state(c) {
                 errors.push(format!(
-                    "path exclusion: '{} is not a declared state (no rule guards at({}))",
+                    "path exclusion: '{} is not a declared state 'start' rule start at({}))",
                     c, c
                 ));
             }
@@ -2623,8 +2606,8 @@ mod tests {
     #[test]
     fn drop_after_a_join_is_rejected_if_one_branch_dropped() {
         let err = check_src(
-            r#"state 'init {
-  rule init {
+            r#"state 'start {
+  rule start {
     alloc(h, next); c = 1; goto(split)
   }
 
@@ -3010,7 +2993,7 @@ state 'work {
         let ok = check_src(
             r#"
             path 'p = 'init => 'fin
-            state 'init { rule init { goto(mid) } }
+            state 'start { rule start { goto(mid) } }
             state 'mid { rule mid { t = @fin; goto *t } }
             state 'fin [on 'p] { rule fin { goto(end) } }
             "#,

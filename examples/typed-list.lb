@@ -11,8 +11,8 @@
 
 type List = { next: @List, val: int }
 
-state 'init {
-  rule init {
+state 'start {
+  rule start {
     acc = 0;
     alloc(h, List); h.val = 3;
     alloc(t, List); t.val = 2; h.next = t;

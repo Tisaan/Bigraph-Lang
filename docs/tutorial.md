@@ -34,8 +34,9 @@ pc; `end` is the implicit halt label.
 - Output: `acc = Int(42)` (the final value of every top-level variable is
   printed).
 
-There is no `main`: if no rule is named `start`, one is generated that jumps
-to the first rule.
+There is no `main`: the program must contain a rule named `start` (inside
+`state 'start`) — the runner begins there. It is a parse error if it is
+missing.
 
 ## Step 2 — guards and branches
 

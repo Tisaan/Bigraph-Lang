@@ -348,7 +348,8 @@ pub fn desugar(program: &Program) -> Program {
         rewrite_allocs(&mut f.body, &type_names, &ctors);
     }
     let program = &prog;
-    let has_start = program.rules.iter().any(|r| r.name == "start");
+    // v0.2.2: `start` is required (enforced by the parser) — no implicit
+    // start rule is generated. Only the halt label `end` stays implicit.
     let has_end = program
         .rules
         .iter()
@@ -414,19 +415,7 @@ pub fn desugar(program: &Program) -> Program {
                 .map(|(label, scrutinee)| MatchSite { label, scrutinee }),
         );
     }
-    // Sugar: implicit `start` and `end`.
-    if !has_start {
-        out.push(Rule {
-            name: "start".into(),
-            inv: None,
-            guard: Guard::At("start".into()),
-            effect: vec![Op::Goto(
-                out.first()
-                    .map(|r| r.name.clone())
-                    .unwrap_or_else(|| "end".into()),
-            )],
-        });
-    }
+    // Sugar: implicit halt label `end` only (`start` is user-written).
     if !has_end {
         out.push(Rule {
             name: "end".into(),

@@ -4,8 +4,8 @@
 
 type P = { x: int }
 
-state 'init {
-  rule init {
+state 'start {
+  rule start {
     c = 1; alloc(p, P); goto(split)
   }
 

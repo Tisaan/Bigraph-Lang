@@ -87,18 +87,18 @@ state 'done {
         "typed-values dispatch (ok)",
         r#"state 'start {
   rule start {
-    mode = 'fast; x = 3; y = 2.5; s = "hi"; b = true; goto(work)
+    mode = 'fast; x = 3; y = 2.5; s = "hi"; b = true; goto(dispatch)
   }
 
 }
 
-state 'work {
-  rule work [ inv: mode:const, x:const, y:const, s:const, b:const ] {
+state 'dispatch {
+  rule fast [inv: mode:const, x:const, y:const, s:const, b:const] {
     when (mode == 'fast) && (b == true) && (x > 0) =>
     acc = 0; acc += 1; goto(fin)
   }
 
-  rule slow {
+  rule slow [inv: mode:const, x:const, y:const, s:const, b:const] {
     when (mode != 'fast) =>
     acc = 0; goto(fin)
   }
@@ -108,13 +108,6 @@ state 'work {
 state 'fin {
   rule fin {
     when (y >= 2.5) && (s == "hi") =>
-    goto(done)
-  }
-
-}
-
-state 'done {
-  rule done {
     goto(end)
   }
 
@@ -302,16 +295,9 @@ fn run_named(src: &str, name: &str) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    let entry = if program.rules.iter().any(|r| r.name == "start") {
-        "start"
-    } else {
-        &program
-            .rules
-            .first()
-            .map(|r| r.name.clone())
-            .unwrap_or_else(|| "end".into())
-    };
-    let mut r = runner::Runner::new(entry);
+    // v0.2.2: `rule start` is required by the parser and lives in
+    // `state 'start`, so the entry label is always "start".
+    let mut r = runner::Runner::new("start");
     match r.run(&program, 100_000) {
         Ok(msg) => {
             println!("dynamic: {msg}");

@@ -1101,8 +1101,8 @@ mod tests {
         // compute.lb: acc accumulates h.val while n > 0, rewriting h.val each
         // iteration: 3 + 2 + 1 = 6, then the field is read and h dropped
         let acc = run_acc(
-            r#"state 'init {
-  rule init {
+            r#"state 'start {
+  rule start {
     acc = 0; n = 3; alloc(h, next, val);
     h.val = 3; tmp = 2; h.next = tmp; goto(loop)
   }
@@ -1132,8 +1132,8 @@ state 'loop {
         let acc = run_acc(
             r#"type List = { next: @List, val: int }
 
-state 'init {
-  rule init {
+state 'start {
+  rule start {
     acc = 0; alloc(h, List); h.val = 3;
     alloc(t, List); t.val = 2; h.next = t;
     alloc(u, List); u.val = 1; t.next = u; u.next = null; goto(sum)
@@ -1276,8 +1276,8 @@ state 'start {
     #[test]
     fn while_and_if_sugar_desugars_and_runs_on_the_ir() {
         let acc = run_acc(
-            r#"state 'main {
-  rule main {
+            r#"state 'start {
+  rule start {
     acc = 0; n = 3;
     while (n > 0) { acc += 1; n += -1 };
     if (acc == 3) { flag = 'yes } else { flag = 'no };
@@ -1452,8 +1452,15 @@ state 'split {
 
 }
 
+state 'start {
+  rule start {
+    c = 1; alloc(b, B); goto(split)
+  }
+
+}
+
 state 'join {
-  rule j {
+  rule join {
     b.v = s; goto(end)
   }
 

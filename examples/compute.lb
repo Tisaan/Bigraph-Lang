@@ -4,8 +4,8 @@
 // goto(end) needed — a rule without one halts at `end` implicitly.
 // dispatch arms share the at(loop) state under different rule names
 
-state 'init {
-  rule init {
+state 'start {
+  rule start {
     acc = 0; n = 3; alloc(h, next, val);
     h.val = 3; tmp = 2; h.next = tmp;
     goto(loop)

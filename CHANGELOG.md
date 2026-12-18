@@ -22,9 +22,13 @@ their rules and priorities; state relations become **named paths**.
   If any rule uses `goto *x`/`call *x`, path checks are skipped (conservative).
 - Function bodies may omit a trailing `ret`: an implicit unit `ret` is added
   in desugar.
+- The entry rule `start` is now **required**: `state 'start { rule start { … } }`
+  — the implicit `start` that jumped to the first rule is gone (parse error
+  when missing; `rule start` must live in `state 'start`). Only the halt label
+  `end` stays implicit.
 - All 32 examples, the built-in suite and every test fixture were migrated;
-  every doc snippet re-verified. 72 unit tests.
-- Gates: fmt, clippy -D warnings, 72 tests, 6-case suite, 32 examples, links OK.
+  every doc snippet re-verified. 73 unit tests.
+- Gates: fmt, clippy -D warnings, 73 tests, 6-case suite, 32 examples, links OK.
 
 ## 0.2.1 — 2026-12-16
 

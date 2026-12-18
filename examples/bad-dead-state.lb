@@ -2,8 +2,8 @@
 // no goto, fn entry, or @label references 'orphan'. Dead rule, likely a typo
 // (maybe meant goto(orphan) somewhere).
 
-state 'init {
-  rule init {
+state 'start {
+  rule start {
     n = 0; goto(end)
   }
 

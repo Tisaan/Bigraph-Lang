@@ -411,6 +411,8 @@ fn transfer(program: &Program, effects: &[Op], facts: &mut Facts) -> Transfer {
 
 fn analyze(program: &Program) -> (HashMap<String, Facts>, IndirectTargets) {
     let by_label = candidates_by_label(program);
+    // v0.2.2: `rule start` is required (parser-enforced) and lives in
+    // `state 'start`; the fallbacks only guard hand-built test programs.
     let entry = program
         .rules
         .iter()

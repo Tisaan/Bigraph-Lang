@@ -54,9 +54,9 @@ A rule's label is its enclosing state — there is no `at(...)` in its guard.
 If a rule's effects don't end in `goto`/`ret`, `goto(end)` is implicit; a fn
 body without `ret` gets an implicit unit `ret`. `end`/`done` are halt labels.
 
-**Implicit start/end:** if no rule named `start` exists, one is generated that jumps
-to the first rule; if no rule guards `at(end)`, an empty halt rule is added. So a
-program can be just a list of rules.
+**Required `start`, implicit `end`:** every program must contain `rule start`
+inside `state 'start` (a parse error otherwise) — the runner begins there. If
+no rule guards `at(end)`, an empty halt rule is added.
 
 **Functions** are independent of rules — they have no `at()` precondition and
 can be called from any state:
@@ -292,7 +292,7 @@ explicit `inv:` overrides the inference.
 ```
 src/ast.rs       AST: Program { rules, fns, types, priorities, paths, path_uses, matches }
 src/parser.rs    hand-rolled lexer + parser (rule sugar: optional at(name), parens)
-src/sugar.rs     desugaring: if/while/match → rules, implicit start/end + goto(end)
+src/sugar.rs     desugaring: if/while/match → rules, implicit end + goto(end)
 src/heap.rs      the bigraph: frames stack, objs, dense link partition; drop = exact-link match
 src/checker.rs   static checker: kinds + grades, z3 guard exclusivity, named paths
 src/bytecode.rs  flat instruction arena (Ins) over interned u32 operands

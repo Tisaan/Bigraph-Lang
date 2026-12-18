@@ -2,8 +2,8 @@
 
 type Box = { v: int }
 
-state 'init {
-  rule init {
+state 'start {
+  rule start {
     alloc(a, [int; 4]);
     a[0] = 10; a[1] = 7; a[2] = 3;
     v = a[2];                 // literal index

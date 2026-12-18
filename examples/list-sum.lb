@@ -1,10 +1,10 @@
-// Sum a linked list, then drop it — implicit start/end, inferred inv.
-// The first rule is the entry (implicit `start` jumps to it); no `inv:` needed:
+// Sum a linked list, then drop it — required start, implicit end, inferred inv.
+// The entry rule `start` begins the run; no `inv:` needed:
 // h is own + never borrowed → inferred grade 1, which licenses drop(h).
 // Sugar shown: `at(name)` omitted when it equals the rule name.
 
-state 'init {
-  rule init {
+state 'start {
+  rule start {
     acc = 0; alloc(h, next, val); goto(loop)
   }
 

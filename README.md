@@ -69,7 +69,7 @@ specialization are implemented — see the
 AS-BUILT log in the idea doc and `src/compile.rs`. The runner executes a flat
 bytecode IR over an interned (`u32`-id) dense heap (`src/bytecode.rs`,
 `src/sym.rs`): no per-step string/clone allocation, O(1) exact-link `drop`
-check, semantics and error output unchanged. 72 unit tests + 6-case suite +
+check, semantics and error output unchanged. 73 unit tests + 6-case suite +
 32 examples.
 Not yet done: machine-checked (Rocq) proof of the core calculus, SMT-inferred loop
 invariants, I/O, concurrency, resizable arrays (fixed-size `[T; n]` with `int`
@@ -78,7 +78,7 @@ indices and matcher-enforced bounds exist), cycle GC. See §10 of the idea doc a
 
 ## Releases
 
-- **v0.2.2** (2026-12-18) — **breaking syntax change**: states own their rules and priorities (`state 'name { rule … }`); top-level `rule`/`priority` and `at()` in guards are gone; state relations become **named paths** (`path 'p = 'a -> 'b => 'fin !'err`, attached with `state 'fin [on 'p]`): `->` is dominance, `=>` an allowed-predecessor set (union across paths), `!` an exclusion; fn bodies may omit `ret`. 72 tests, 32 examples.
+- **v0.2.2** (2026-12-18) — **breaking syntax change**: states own their rules and priorities (`state 'name { rule … }`); top-level `rule`/`priority` and `at()` in guards are gone; state relations become **named paths** (`path 'p = 'a -> 'b => 'fin !'err`, attached with `state 'fin [on 'p]`): `->` is dominance, `=>` an allowed-predecessor set (union across paths), `!` an exclusion; the entry rule `state 'start { rule start { … } }` is required (no more implicit start); fn bodies may omit `ret`. 73 tests, 32 examples.
 - **v0.2.1** (2026-12-16) — **breaking**: `fn f = label` is an error; functions
   are independent declarations with typed parameters, returns and `dst = call(...)`
   / `call *cb(...)`. Also adds fixed-size `int`-indexed arrays `[T; n]` with

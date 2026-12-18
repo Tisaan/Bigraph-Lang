@@ -5,8 +5,8 @@ type B = { v: int }
 type S = { w: int }
 type Holder = { next: @B }
 
-state 'init {
-  rule init {
+state 'start {
+  rule start {
     alloc(h, Holder);
     alloc(s, S);
     h.next = s           // rejected: field 'next' expects @B (or subtype), s : S
