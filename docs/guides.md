@@ -43,8 +43,6 @@ use a `priority` directive (§9.5):
 
 ```text
 
-// implicit goto(end)
-
 state 'start {
   rule start {
     n = 1; goto(work, n)
@@ -102,8 +100,10 @@ state 'loop {
 }
 ```
 
-Rules sharing `at(loop)` must have exclusive guards (or priorities) — here
-the `state == …` equalities are provably disjoint by z3.
+Rules sharing one state must have exclusive guards (or priorities) — here
+the `state == …` equalities are provably disjoint by z3. Remember §9.7:
+`goto(loop, state)` carries `state` into `'loop`; `goto(loop, *)` would pass
+the whole scope; `goto(loop, @)` forwards the entry interface onward.
 
 ### 3b. Declaring named paths (§9.6)
 
@@ -128,6 +128,30 @@ state 'fin [on 'clean] { ... }
 See `examples/state-relations.lb` (accepted) and `examples/bad-state-after.lb` /
 `bad-state-not.lb` (rejected). If any rule uses `goto *x`, path checks are
 skipped (conservative — never a false rejection).
+
+### 3c. Entry-interface signatures (§9.9)
+
+Declare the params a state expects in its header —
+`state 'mid(n: int, acc: int) { … }` — and every `goto('mid, …)` is checked
+against it: explicit lists and `@` match exactly (arity, kinds, sorts);
+`*` must cover all declared params (extras tolerated). A mismatch is a
+compile error at the goto:
+
+```
+state 'mid(n: int, acc: int) {
+  rule loop {
+    when (n > 0) =>
+    acc += n; n += -1; goto(mid, @)     // @ forwards the entry interface — matches the sig
+  }
+  rule fin {
+    when (n <= 0) =>
+    goto(end, acc)
+  }
+}
+```
+
+See `examples/state-signature.lb` (accepted, acc = 6) and
+`examples/bad-state-signature.lb` (string passed where `int` is declared).
 
 ## 4. Error handling without exceptions
 
@@ -217,8 +241,14 @@ type Holder = { next: @B }
   an `int` field is rejected before running (`bad-type-write.lb`); a var whose
   sort is ⊤ at a join is also rejected (`bad-type-join.lb`).
 - Cyclic `extends` is rejected (`bad-subtype-cycle.lb`).
+- ADTs: `type Shape = Circle { r: int } | Point`, `alloc(x, Circle)`,
+  `x is Circle` guards, statically-exhaustive `match`, `@Shape` width
+  subtyping (`examples/adt-shapes.lb` and the `bad-adt-*.lb` negatives).
+- Arrays: `alloc(a, [int; 4])`, `v = a[i]`, `a[i] = v`, `a[i] = null`
+  (pointer arrays), `n = len(a)` — int indices only, matcher-enforced bounds
+  (`examples/array-basics.lb`).
 
-## 8. Functions and first-class labels/fns
+## 8. Functions, labels, and built-ins as callables
 
 ```text
 
@@ -243,18 +273,31 @@ state 'after {
 }
 ```
 
-Functions are independent of rules (no `at()` precondition). Calls pass
+Functions are independent of rules (no precondition on the pc). Calls pass
 arguments and bind results (`dst = call(...)`); `ret v` returns to the caller.
 `call *x` dispatches through a typed callable value. See
 `examples/call-and-labels.lb`, `examples/fn-value.lb`.
 
-§9.9 (v0.2.4): the function-like instructions are also **built-ins** callable
-the same way — `h = call builtin alloc('next, "next,val")`,
-`call builtin write(h, 'val, 41)`, `v = call builtin read(h, 'val)`,
-`call builtin drop(h)` — and a built-in can be held as a first-class value:
-`op = builtin drop; call *op(h)`. A state may declare its entry-interface
-signature, `state 'mid(n: int, acc: int) { … }`, which every `goto('mid, …)`
-is checked against (see `examples/call-builtin.lb`, `examples/state-signature.lb`).
+**§9.9 — built-ins are callables too.** The function-like instructions are
+registered built-ins (`src/builtins.rs`) callable through the uniform call
+syntax, and holdable as first-class values:
+
+```text
+
+h = call builtin alloc('next, "next,val");   // = alloc(h, next, val)
+call builtin write(h, 'val, 41);             // = h.val = 41
+v = call builtin read(h, 'val);              // = v = h.val
+v = call builtin add(v, 1);                  // = v += 1
+n = call builtin len(a);                     // = n = len(a)
+call builtin drop(h);                        // = drop(h) — same exact-link rule
+op = builtin drop; call *op(h);              // first-class built-in value
+```
+
+Both spellings lower to the same internal op, so ownership and the §2
+drop rule are unchanged. `goto`/`ret`/`call` stay special instructions.
+`call *x` on a non-callable is rejected statically
+(`examples/bad-builtin-kind.lb`). Full example: `examples/call-builtin.lb`
+(acc = 42).
 
 ## 9. Control flow with `if` / `while` sugar
 
@@ -275,19 +318,20 @@ a `while` is optional (inferred). See `examples/sugar-if-while.lb`.
 | static error format | `rule <name> (at <label>, op #<i> <Op>): <reason>` — e.g. `drop(h): link grade is ω (shared), need exactly 1` |
 | runtime error format | `at pc=(<label>,<opidx>) in rule '<name>' op <Op>: <reason>` |
 | parse error format | `line L, col C: <what was expected>, got <token>` |
-| dead states | any `at(l)` never targeted by goto/fn/`@label` is a compile error (`examples/bad-dead-state.lb`) |
+| dead states | any state never targeted by goto/fn/`@label` is a compile error (`examples/bad-dead-state.lb`) |
 | final state of the program | after `dynamic: halted at …`, every variable is printed grouped by state (`state.name = value`, bare `name = value` at `end`/`done`; handles as `own(obj N)` / `ref(obj N)` / `null`) (§9.7) |
 
 ## 11. Checklist before a program passes the checker
 
-1. Every `at(l)` label is targeted somewhere (dead-state check).
-2. Rules on one label: guards pairwise exclusive (z3) **or** separated by
+1. Every state label is targeted somewhere (dead-state check).
+2. Rules on one state: guards pairwise exclusive (z3) **or** separated by
    `priority`.
-3. Every `drop(x)`: `x` allocated, grade exactly 1, alive on all paths, and no
-   live borrow / pointer field on its link.
+3. Every `drop(x)` (or `call builtin drop(x)`): `x` allocated, grade exactly
+   1, alive on all paths, and no live borrow / pointer field on its link.
 4. Every typed-field write has a provable sort (not ⊤) and a matching pointee
    type for `@T` fields.
-5. `call`/`goto *x` targets exist and hold the right kind (fn / label).
+5. `call`/`goto *x`/`call *x` targets exist and hold the right kind (fn /
+   label / builtin — `x = fn f` or `x = builtin drop` first).
 6. Every `path`/`on` assertion holds over the goto CFG (§9.6).
 7. Every cross-state `goto('s, …)` lists only variables defined in the source
    state, and the target state only reads variables it received (§9.7) — or
@@ -296,3 +340,6 @@ a `while` is optional (inferred). See `examples/sugar-if-while.lb`.
 8. Every variable holds one sort in its whole scope: no reassignment to a
    different sort, and no join where the same var arrives with two different
    sorts (§9.8). The numeric family (int/float) is exempt.
+9. If the target state declares an entry signature
+   (`state 's(n: int, acc: int)`), the goto matches it exactly (lists/`@`)
+   or covers it (`*`) (§9.9).

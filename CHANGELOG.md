@@ -24,7 +24,10 @@ On top of 0.2.3 (state-scoped variables + `goto(*)`/`goto(@)` sugar):
   `bad-state-signature.lb`, `bad-builtin-kind.lb` (negative). New tests:
   parser (state header sig, `builtin` value, builtin call lowering), checker
   (goto-vs-signature, `call *builtin`), runner (end-to-end builtin calls).
-- Docs: §9.9 in the language reference, README. 89 unit tests.
+- Docs: full documentation rewrite for v0.2.4 — §9.9 in the language reference
+  (grammar, built-in call table, state header signatures, example index),
+  README quick tour, tutorial step 9, guides §3c/§8/§11, safety-model §8,
+  optimization roadmap note. 89 unit tests.
 - Gates: fmt, clippy -D warnings, 89 tests, 6-case suite (debug + release),
   45 examples (16 positive exit 0, 29 `bad-*` exit 1), links OK.
 

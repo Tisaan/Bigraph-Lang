@@ -9,9 +9,10 @@ runnable `.lb` file; run it with:
 ```
 
 Positive programs print `static check: OK`, then `dynamic: halted at …`,
-then one `name = value` line per top-level variable still in scope (value vars
-print their value; handle vars print `own(obj N)` / `ref(obj N)` / `null`).
-Negative programs exit 1 with the static error on stderr.
+then one `state.name = value` line per variable still in scope (value vars
+print their value; handle vars print `own(obj N)` / `ref(obj N)` / `null`;
+bare `name = value` at the halt states `end`/`done`). Negative programs exit
+1 with the static error on stderr.
 
 ## Step 1 — the smallest program
 
@@ -25,14 +26,13 @@ state 'init {
 }
 ```
 
-A program is a list of **rules**. `at(label)` in a guard is the program
-counter: the rule fires when the pc is at that label. `goto(end)` moves the
-pc; `end` is the implicit halt label.
+A program is a list of **states**; each state owns the **rules** that fire when
+the program counter is at that state's label. `goto(end)` moves the pc to the
+halt label `end`.
 
 - `acc = 40` assigns a literal to a variable.
 - `acc += 2` adds a number.
-- Output: `acc = Int(42)` (the final value of every top-level variable is
-  printed).
+- Output: `acc = Int(42)` (the final value of every variable is printed).
 
 There is no `main`: the program must contain a rule named `start` (inside
 `state 'start`) — the runner begins there. It is a parse error if it is
@@ -40,7 +40,7 @@ missing.
 
 ## Step 2 — guards and branches
 
-Rules sharing one `at(label)` are selected by their guards. Guards must be
+Rules sharing one state are selected by their guards. Guards must be
 **mutually exclusive** (the checker proves it with z3) **or** separated by a
 `priority` directive (see step 6):
 
@@ -73,9 +73,9 @@ it). `goto(work, *)` is sugar for passing the whole current scope at once,
 and `goto(work, @)` forwards the same entry interface the current state was
 entered with (see `examples/goto-star.lb`, `examples/goto-at.lb`).
 
-(Here the rules are named `big`/`small`, so they keep `at(work)`. When the rule
-name *is* the label, `at(...)` can be dropped — and a trailing `goto(end)`
-is implicit — so a one-state program is just `rule work { when n > 10 => acc = 1 }`.)
+(Here the rules are named `big`/`small`, so they keep their own labels. When the rule
+name *is* the state's label, a trailing `goto(end)` is implicit — so a one-state
+program is just `state 'init { rule init { n = 7 } }`.)
 
 `n = 7`, so `small` fires: `acc = Int(2)`.
 
@@ -83,20 +83,6 @@ is implicit — so a one-state program is just `rule work { when n > 10 => acc =
 compile error (`bad-sort-reassign.lb`), and so is a join where `n` arrives as
 int on one path and string on the other (`bad-sort-join.lb`). int/float are
 compatible (`n += 1.5` is fine).
-
-Sugar: when the `at(...)` label equals the rule name it can be omitted, and a
-trailing `goto(end)` can be dropped (a rule without one halts at `end`
-implicitly). So a single-rule program shrinks to:
-
-```text
-
-state 'init {
-  rule init {
-    n = 7
-  }
-
-}
-```
 
 Guard forms: `x == null` / `x != null`, numeric comparisons
 (`x < n`, `x <= n`, `x > n`, `x >= n`), and equality with any literal
@@ -279,15 +265,68 @@ state 'init {
 ```
 
 Labels are first-class too: `cont = @after; …; goto *cont`
-(see `examples/call-and-labels.lb`).
+(see `examples/call-and-labels.lb`). `call *x` dispatches through a typed
+callable value — checked statically against its signature.
 
-§9.9 (v0.2.4): built-ins are callables too — `op = builtin drop; call *op(h)`
-works like `cb = fn helper; call *cb (x)`, and `h = call builtin alloc(...)`,
-`call builtin drop(h)` spell the usual instructions as calls. A state can declare
-its entry signature (`state 'mid(n: int, acc: int) { … }`), checked at every
-goto into it (see `examples/call-builtin.lb`, `examples/state-signature.lb`).
+## Step 9 — built-ins as callables, and state signatures (§9.9)
 
-## Step 9 — subtyping
+The function-like instructions (`alloc`, `write`, `read`, `drop`, …) are also
+**built-in functions** you can call through the uniform call syntax, and hold
+as first-class values:
+
+```text
+
+state 'start {
+  rule start {
+    h = call builtin alloc('next, "next,val");   // = alloc(h, next, val)
+    call builtin write(h, 'val, 41);             // = h.val = 41
+    v = call builtin read(h, 'val);              // = v = h.val
+    v = call builtin add(v, 1);                  // = v += 1
+    op = builtin drop;                           // first-class built-in value
+    call *op(h);                                 // = drop(h) — same safety rules
+    goto(end, v)
+  }
+
+}
+```
+
+Output: `v = Int(42)`. This is `examples/call-builtin.lb`. Both spellings
+lower to the *same* internal op, so the exact-link `drop` rule of step 7 is
+unchanged. `goto`/`ret`/`call` themselves stay special instructions.
+
+A state can also declare its **entry-interface signature** in its header, and
+every `goto` into it is checked against it:
+
+```text
+
+state 'start {
+  rule start {
+    n = 3; acc = 0;
+    goto(mid, n, acc)
+  }
+
+}
+
+state 'mid(n: int, acc: int) {
+  rule loop {
+    when (n > 0) =>
+    acc += n; n += -1; goto(mid, @)    // @ forwards the entry interface — matches the sig
+  }
+
+  rule fin {
+    when (n <= 0) =>
+    goto(end, acc)
+  }
+
+}
+```
+
+Output: `acc = Int(6)` (`examples/state-signature.lb`). Explicit goto lists
+and `@` must match the signature exactly (arity, kinds, sorts); `*` must cover
+all declared params (extras tolerated). Passing a string where `int` is
+declared is a compile error at the `goto` (`examples/bad-state-signature.lb`).
+
+## Step 10 — subtyping
 
 ```text
 
@@ -314,12 +353,12 @@ case (assigning an unrelated type to a `@B` field).
 
 ## Where to go next
 
-- **Language reference** — `language-reference.md` (full op/guard table, error
-  formats, checker notes).
+- **Language reference** — `language-reference.md` (full op/guard table incl.
+  `call builtin …`, error formats, checker notes, index of all 45 examples).
 - **Task recipes** — `guides.md` (dispatch tables, state machines, error
-  handling, list/tree patterns).
+  handling, list/tree patterns, built-in calls).
 - **Why it works** — `safety-model.md` (the bigraph model of memory, link
   grades, the exact-link drop rule) and the full design doc
   `../ideas/bigraph-memory-safety.md`.
-- **All runnable programs** — `../examples/*.lb` (32 files:
-  positive + negative).
+- **All runnable programs** — `../examples/*.lb` (45 files: 16 positive,
+  29 negative).

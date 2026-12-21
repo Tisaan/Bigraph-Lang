@@ -16,11 +16,11 @@ exactly `{own(x), selfOf(s)}`. Use-after-free and double-free are therefore
 
 | path | what |
 |---|---|
-| [`docs/`](docs/) | **start here**: [tutorial](docs/tutorial.md) (9 steps), [guides](docs/guides.md) (task recipes), [safety model](docs/safety-model.md) |
+| [`docs/`](docs/) | **start here**: [tutorial](docs/tutorial.md) (10 steps), [guides](docs/guides.md) (task recipes), [safety model](docs/safety-model.md), [language reference](docs/language-reference.md) |
 | [`ideas/bigraph-memory-safety.md`](ideas/bigraph-memory-safety.md) | the full design doc: core calculus, safety theorems, pattern types, restriction set, SMT division of labor, rule-based control flow, build plan |
 | [`ideas/0.2.2-new-syntax.md`](ideas/0.2.2-new-syntax.md) | the v0.2.2 breaking syntax proposal |
-| [`src/`](src/) | working Rust prototype: parser, static checker (z3), bigraph heap, dynamic runner; [language reference](docs/language-reference.md) |
-| `examples/*.lb` | 32 runnable programs, incl. 20 negative tests (exit 1) |
+| [`src/`](src/) | working Rust prototype: parser, static checker (z3), bigraph heap, dynamic runner, built-in registry (`builtins.rs`); [language reference](docs/language-reference.md) |
+| `examples/*.lb` | 45 runnable programs, incl. 29 negative tests (`bad-*`, exit 1) |
 
 ## Quick start
 
@@ -32,97 +32,108 @@ pip install z3-solver        # provides libz3 + headers
 
 ## Language in 30 seconds
 
-A program is a set of **states** (`state 'name { … }`); each state owns the rules that fire when the program counter is at that label:
+A program is a set of **states** (`state 'name { … }`); each state owns the rules
+that fire when the program counter is at that state's label:
 
 ```
 state 'start {
   rule start {
-    acc = 0; alloc(h, next, val); goto(loop, acc, h)
+    acc = 0; alloc(h, List); h.val = 42; goto(sum, acc, h)
   }
 }
 
-state 'loop {
-  rule loop [inv: h:own, acc:const, h:1] {
+state 'sum {
+  rule sum {
     when (h.next != null) =>
-    acc += h.next.val; goto(loop, acc, h)
+    acc += h.next.val; h = move h.next; goto(sum, acc, h)
   }
-}
-
-state 'free {
-  rule free [inv: h:own, h:1] { drop(h) }    // legal: grade 1; implicit goto(end)
+  rule last {
+    when (h.next == null) =>
+    acc += h.val; drop(h)            // legal: link is exactly {own(h), selfOf}
+  }
 }
 ```
 
-**Variables are state-scoped (§9.7)**: `goto(loop)` carries nothing into
-`'loop`; `goto(loop, acc, h)` lists the variables that cross — the target
-state's *entry interface*. Everything else from the source state does not
-exist there.
+- **Variables are state-scoped (§9.7)**: `goto(sum, acc, h)` lists the variables
+  that cross into `'sum` — its *entry interface*. `goto(sum)` passes nothing;
+  `goto(sum, *)` passes the whole current scope; `goto(sum, @)` forwards the same
+  entry interface this state was entered with.
+- **One variable, one sort (§9.8)**: reassigning a var to a different sort, or a
+  join where it arrives with two sorts, is a compile error (int/float compatible).
+- A state may declare its **entry-interface signature** (§9.9):
+  `state 'sum(n: int, acc: int) { … }` — every `goto('sum, …)` is checked against
+  it (exact for explicit lists and `@`; `*` must cover the declared params).
+- **Built-ins are callables (§9.9)**: the function-like instructions are also
+  built-in functions — `h = call builtin alloc('v, "v")`,
+  `call builtin write(h, 'v, 42)`, `v = call builtin read(h, 'v)`,
+  `call builtin drop(h)` — and first-class values: `op = builtin drop; call *op(h)`.
+  The old dedicated syntax (`alloc(h, v)`, `drop(h)`, …) remains as sugar.
+- **Functions** are independent of rules: `fn f(p: int) -> int { …; ret v }` with
+  `dst = call(f, args)` or `dst = call *cb (args)` where `cb = fn f`. Labels are
+  first-class too: `cont = @after; goto *cont`.
+- States may be gated by **named paths** (§9.6) — `path 'gate = 'start -> 'mid => 'fin !'err`,
+  attached with `state 'fin [on 'gate]` — checked statically over the goto CFG.
 
-Values: `int · float · string · bool · symbol ('name) · @label` (first-class labels,
-`goto *x`) · `fn name` (first-class functions). Functions are independent of rules:
-`fn f(p: int) -> int { …; ret v }` with `dst = call(f, args)` or `dst = call *cb (args)`.
-States may also be gated by **named paths** — `path 'gate = 'start -> 'mid => 'fin !'err`
-then `state 'fin [on 'gate]` (mid dominates fin and is its only direct
-predecessor; no path to fin visits err), checked statically over the goto CFG
-(§9.6). **Variables are state-scoped (§9.7)**: `goto('work, n, h)` carries only
-`n` and `h` into `'work` — `goto('work)` alone passes nothing, and
-`goto('work, *)` is sugar for passing the whole current scope. A successful
-run prints every variable grouped by state (`state.name = value`; handles as
-`own(obj N)` / `ref(obj N)` / `null`).
-Full reference in
-[language reference](docs/language-reference.md).
+Values: `int · float · string · bool · symbol ('name) · @label · fn name · builtin name`.
+A successful run prints every variable grouped by state (`state.name = value`;
+handles as `own(obj N)` / `ref(obj N)` / `null`).
+
+Full reference in the [language reference](docs/language-reference.md).
 
 ## Status
 
-Prototype v1: static + dynamic checking agree on the test suite (safe programs run;
-drop-with-borrow and double-drop are rejected on both layers). Custom types with
-nominal subtyping (`type D = B { … }`), first-class functions/labels, explicit
-state priorities (`priority (a > b)` in a state), compile-time sort checks at joins, a
-dead-state check, named paths (`path 'gate = 'start -> 'mid => 'fin !'err` + `on 'gate`, §9.6), and comptime dispatch
-specialization are implemented — see the
-AS-BUILT log in the idea doc and `src/compile.rs`. **State-scoped variables
-(§9.7)**: `goto('state, x, y)` carries only the listed vars into the target
-state (own handles move, values copy); `goto('state)` passes nothing; literal
-goto args are parse errors. The runner executes a flat
-bytecode IR over an interned (`u32`-id) dense heap (`src/bytecode.rs`,
-`src/sym.rs`): no per-step string/clone allocation, O(1) exact-link `drop`
-check, semantics and error output unchanged. **One variable, one sort (§9.8)**:
-reassigning a var to a different sort, or joining two paths that give the same
-var different sorts, is a compile error (the numeric family int/float is
-exempt). `goto('state, *)` sugar passes the whole current scope;
-`goto('state, @)` sugar forwards the same entry interface the current state
-was entered with. §9.9 (v0.2.4): built-ins are callable via
-`call builtin name(…)` and first-class (`builtin drop`), and states may declare
-an entry-interface signature (`state 'mid(n: int, acc: int)`) checked at every
-goto. 89 unit tests + 6-case suite + 45 examples.
+Prototype at **v0.2.4**: static + dynamic checking agree on the test suite (safe
+programs run; drop-with-borrow and double-drop are rejected on both layers).
+Custom types with nominal subtyping (`type D = B { … }`), ADTs/sum types
+(`type Shape = Circle { r: int } | Point`), fixed-size `int`-indexed arrays
+`[T; n]`, first-class functions/labels, explicit state priorities, named paths
+(§9.6), state-scoped variables (§9.7), one-variable-one-sort (§9.8), and the
+§9.9 uniform callable surface (built-ins via `call builtin name(…)`, first-class
+`builtin name` values, state entry signatures) are implemented. The runner
+executes a flat bytecode IR over an interned (`u32`-id) dense heap
+(`src/bytecode.rs`, `src/sym.rs`): no per-step string/clone allocation, O(1)
+exact-link `drop` check, semantics and error output unchanged. Comptime dispatch
+specialization (`src/compile.rs`) prunes statically false guards and dispatches
+directly when one candidate remains. **89 unit tests + 6-case suite + 45 examples**
+(16 positive exit 0, 29 `bad-*` exit 1).
+
 Not yet done: machine-checked (Rocq) proof of the core calculus, SMT-inferred loop
-invariants, I/O, concurrency, resizable arrays (fixed-size `[T; n]` with `int`
-indices and matcher-enforced bounds exist), cycle GC. See §10 of the idea doc and
-`docs/language-reference.md` → Known v1 limitations.
+invariants, I/O, concurrency, resizable arrays, cycle GC. See §10 of the idea doc
+and `docs/language-reference.md` → Known v1 limitations.
 
 ## Releases
 
-- **v0.2.2** (2026-12-18) — **breaking syntax change**: states own their rules and priorities (`state 'name { rule … }`); top-level `rule`/`priority` and `at()` in guards are gone; state relations become **named paths** (`path 'p = 'a -> 'b => 'fin !'err`, attached with `state 'fin [on 'p]`): `->` is dominance, `=>` an allowed-predecessor set (union across paths), `!` an exclusion; the entry rule `state 'start { rule start { … } }` is required (no more implicit start); fn bodies may omit `ret`. **State-scoped variables (§9.7)**: `goto('state, x, y)` carries only the listed vars into the target state's entry interface — `goto('state)` passes nothing; own handles move (link rewire), values copy; literal goto args are parse errors; passing an undefined var or reading a var not carried is an error. Final vars print as `state.name = value`. 74 tests, 35 examples.
-- **v0.2.3** (2026-12-21) — on top of v0.2.2: **state-scoped variables (§9.7)** —
-  `goto('state, x, y)` carries only the listed vars into the target state
-  (own handles move, values copy; `goto('state)` passes nothing; literal goto
-  args are parse errors; `goto('state, *)` passes the whole scope) — and
-  **one variable, one sort (§9.8)** — reassigning a
-  var to a different sort, or a join where the same var arrives with two
-  different sorts, is a compile error (int/float compatible). New negative
-  examples: `bad-scope-var.lb`, `bad-scope-goto-arg.lb`, `bad-scope-read.lb`,
-  `bad-sort-reassign.lb`, `bad-sort-join.lb`; `goto('state, *)` sugar passes
-  the whole scope (`goto-star.lb`, `bad-goto-star-mix.lb`). 79 tests, 39 examples.
 - **v0.2.4** (2026-12-21) — **§9.9 uniform callable surface**: the function-like
   instructions (`alloc`, `borrow`, `move`, `drop`, `len`, …) are also built-in
   functions callable via `call builtin name(args)` / `dst = call builtin name(args)`,
   and first-class values (`op = builtin drop; call *op(h)`), statically checked
-  against the built-in registry signature. States may declare an entry-interface
-  signature (`state 'mid(n: int, acc: int) { … }`) that every `goto('mid, …)` is
-  checked against (exact for explicit lists and `@`; `*` requires the declared
-  params, extras tolerated). `goto`/`ret`/`call` stay special instructions.
+  against the built-in registry signature (`src/builtins.rs`). States may declare an
+  entry-interface signature (`state 'mid(n: int, acc: int) { … }`) that every
+  `goto('mid, …)` is checked against (exact for explicit lists and `@`; `*`
+  requires the declared params, extras tolerated). `goto`/`ret`/`call` stay special
+  instructions; the old dedicated syntax remains as sugar lowering to the same ops.
   New examples: `call-builtin.lb`, `state-signature.lb`, `bad-state-signature.lb`,
   `bad-builtin-kind.lb`. 89 tests, 45 examples.
+- **v0.2.3** (2026-12-21) — on top of v0.2.2: `goto('state, *)` sugar passes the
+  whole current scope; `goto('state, @)` sugar forwards the same entry interface
+  the current state was entered with (both must stand alone). **One variable, one
+  sort (§9.8)**: reassigning a var to a different sort, or a join where the same
+  var arrives with two different sorts, is a compile error (int/float compatible).
+  New examples: `goto-star.lb`, `goto-at.lb`, `bad-goto-star-mix.lb`,
+  `bad-goto-at-mix.lb`, `bad-sort-reassign.lb`, `bad-sort-join.lb`. 82 tests,
+  41 examples.
+- **v0.2.2** (2026-12-18) — **breaking syntax change**: states own their rules and
+  priorities (`state 'name { rule … }`); top-level `rule`/`priority` and `at()` in
+  guards are gone; state relations become **named paths** (`path 'p = 'a -> 'b => 'fin !'err`,
+  attached with `state 'fin [on 'p]`): `->` is dominance, `=>` an allowed-predecessor
+  set (union across paths), `!` an exclusion; the entry rule
+  `state 'start { rule start { … } }` is required (no more implicit start);
+  fn bodies may omit `ret`. **State-scoped variables (§9.7)**:
+  `goto('state, x, y)` carries only the listed vars into the target state's entry
+  interface — `goto('state)` passes nothing; own handles move (link rewire), values
+  copy; literal goto args are parse errors; passing an undefined var or reading a
+  var not carried is an error. Final vars print as `state.name = value`.
+  74 tests, 35 examples.
 - **v0.2.1** (2026-12-16) — **breaking**: `fn f = label` is an error; functions
   are independent declarations with typed parameters, returns and `dst = call(...)`
   / `call *cb(...)`. Also adds fixed-size `int`-indexed arrays `[T; n]` with

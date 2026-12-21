@@ -44,6 +44,11 @@ is deliberately left for later. It is a *design note*, not a commitment: the
      and `LB_TRACE` are byte-identical to the AST-level runner (verified by
      diffing old vs new binaries over all 32 examples + suite + trace mode).
 
+- **v0.2.4 — callable built-ins** (`src/builtins.rs`): `call builtin name(…)`
+  and `builtin name` values lower to the *same* arena ops as the dedicated
+  syntax, so the dispatch plan above is untouched; `call *x` with a builtin
+  constant resolves to the direct op exactly like a known fn constant.
+
 Runtime safety checks — the exact-link `drop`, borrows, field sorts and
 subtyping — were not removed. The matcher remains the backstop because the
 core calculus has no machine-checked proof yet.

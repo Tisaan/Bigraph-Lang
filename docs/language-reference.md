@@ -6,6 +6,8 @@ link graph = pointers) and **memory safety is enforced by pattern matching** —
 a `drop` only fires when the target link is *exactly* `{own(x), selfOf(s)}`, so
 use-after-free and double-free are unconstructible, statically *and* dynamically.
 
+Current version: **v0.2.4** (see [`../CHANGELOG.md`](../CHANGELOG.md)).
+
 ## Build & run
 
 ```sh
@@ -16,17 +18,16 @@ use-after-free and double-free are unconstructible, statically *and* dynamically
 ./target/debug/lambda_bigraph run examples/bad-drop-borrow.lb  # rejected, exit 1
 ```
 
-Positive examples exit 0 and then print one `name = value` line per top-level
-variable still in scope (sorted by name; handle vars show `own(obj N)` /
-`ref(obj N)` / `null`). The `bad-*.lb` files (20 of them) are negative tests and
-exit 1 with the static error on stderr. New here? See the
-[tutorial](tutorial.md), [guides](guides.md), and
-[safety model](safety-model.md) in this directory.
+Positive examples exit 0 and then print one `state.name = value` line per variable
+still in scope (sorted by name; handle vars show `own(obj N)` / `ref(obj N)` /
+`null`). The `bad-*.lb` files (29 of them) are negative tests and exit 1 with the
+static error on stderr. New here? See the [tutorial](tutorial.md), [guides](guides.md),
+and the [safety model](safety-model.md) in this directory.
 
 Z3 is taken from the Python `z3-solver` wheel (`pip install z3-solver`); `build.sh` wires
 headers + dylib automatically. Rust via `rustup`.
 
-## The language (v1 surface syntax, v0.2.2 state syntax)
+## The language (v1 surface syntax, v0.2.4)
 
 A program is a list of **type declarations**, **fn declarations**, **named paths**, and **states**:
 
@@ -58,7 +59,34 @@ body without `ret` gets an implicit unit `ret`. `end`/`done` are halt labels.
 
 **Required `start`, implicit `end`:** every program must contain `rule start`
 inside `state 'start` (a parse error otherwise) — the runner begins there. If
-no rule guards `at(end)`, an empty halt rule is added.
+no rule guards `end`, an empty halt rule is added.
+
+### State headers: paths and entry-interface signatures
+
+A state header is `state 'name [on 'p1, 'p2] [(param: sort, …)] { … }`:
+
+- `[on 'p, …]` attaches **named paths** (§9.6, below).
+- `(n: int, acc: int)` is the state's **entry-interface signature** (§9.9):
+  every `goto('name, …)` is checked against it — explicit lists and `@` must
+  match exactly (arity, kinds, sorts); `*` requires all declared params to be
+  present (extra variables are tolerated):
+
+```
+state 'mid(n: int, acc: int) {
+  rule loop {
+    when (n > 0) =>
+    acc += n; n += -1; goto(mid, @)     // @ forwards the entry interface — matches the sig
+  }
+  rule fin {
+    when (n <= 0) =>
+    goto(end, acc)
+  }
+}
+```
+
+A mismatch is a compile error at the `goto` (see `examples/bad-state-signature.lb`).
+
+### Functions
 
 **Functions** are independent of rules — they have no `at()` precondition and
 can be called from any state:
@@ -83,24 +111,52 @@ function value (`fn add`) carries that signature, so `call *cb` is statically
 checked even when the target is chosen at runtime. The old `fn f = label` form
 is a **breaking error**.
 
-**§9.9 — built-ins as callables and state signatures:** the function-like
-instructions (`alloc`, `borrow`, `move`, `drop`, `len`, …) are also available
-as **built-in functions** callable through `call builtin name(args)` (or
-`dst = call builtin name(args)` when the built-in returns a value), e.g.
-`h = call builtin alloc('next, "next,val")`, `call builtin write(h, 'val, 41)`,
-`v = call builtin read(h, 'val)`, `call builtin drop(h)`, `n = call builtin len(a)`.
-A built-in is also a **first-class value**: `op = builtin drop; call *op(h)` —
-the call is statically checked against the built-in's registry signature.
-`goto`, `ret` and `call` stay special control-flow instructions. A state may
-declare its **entry-interface signature** in its header —
-`state 'mid(n: int, acc: int) { … }` — and every `goto('mid, …)` is then
-checked against it: explicit lists and `@` must match exactly (arity, kinds,
-sorts), while `*` requires all declared params to be present (extra
-variables are tolerated). See `examples/call-builtin.lb`,
-`examples/state-signature.lb`, `examples/bad-state-signature.lb`,
-`examples/bad-builtin-kind.lb`.
+### §9.9 — built-ins as callables
 
-**Arrays:** `alloc(a, [int; 4])` allocates a fixed-size array. Indices must be
+The function-like instructions (`alloc`, `borrow`, `move`, `drop`, `len`, …) are
+also **built-in functions** registered in `src/builtins.rs` with a static
+signature each. They are callable through the uniform call syntax —
+
+- `call builtin name(args)` — when the built-in returns nothing, e.g.
+  `call builtin write(h, 'val, 41)`, `call builtin drop(h)`,
+  `call builtin write_null(h, 'next)`, `call builtin array_write(a, i, v)`;
+- `dst = call builtin name(args)` — when it returns a value, e.g.
+  `h = call builtin alloc('next, "next,val")`, `v = call builtin read(h, 'val)`,
+  `r = call builtin borrow(h)`, `n = call builtin len(a)`, `v = call builtin array_read(a, i)`,
+  `y = call builtin move(x)`, `y = call builtin move_field(h, 'next)`, `acc = call builtin add(acc, 1)`.
+
+The mapping from the dedicated syntax to the built-in call form:
+
+| dedicated syntax (still valid — sugar) | built-in call |
+|---|---|
+| `alloc(x, T)` / `alloc(x, f1, f2, …)` / `alloc(x, [T; n])` | `x = call builtin alloc('T)` / `… alloc("f1,f2")` / `… alloc("[T; n]")` |
+| `borrow(y, x)` / `y = &x` | `y = call builtin borrow(x)` |
+| `y = x.f` (or multi-hop `y = x.f.g`) | `y = call builtin read(x, 'f)` / `… read(x, "f.g")` |
+| `x.f = y` / `x.f = <lit>` | `call builtin write(x, 'f, y)` |
+| `x.f = null` | `call builtin write_null(x, 'f)` |
+| `y = move x` | `y = call builtin move(x)` |
+| `y = move x.f.g` | `y = call builtin move_field(x, "f.g")` |
+| `drop(x)` | `call builtin drop(x)` |
+| `n = len(a)` | `n = call builtin len(a)` |
+| `v = a[i]` / `a[i] = v` | `v = call builtin array_read(a, i)` / `call builtin array_write(a, i, v)` |
+| `x += n` / `x += y` | `x = call builtin add(x, n)` |
+
+Both forms lower to the **same internal op**, so ownership and the §2 exact-link
+`drop` rule are unchanged — `call builtin drop(h)` on a borrowed handle is
+refused exactly like `drop(h)`. `null` is accepted as a call argument (e.g.
+`call builtin array_write(a, i, null)` for pointer arrays).
+
+A built-in is also a **first-class value**: `op = builtin drop; call *op(h)` —
+the value carries the built-in's registry signature, so `call *op` is statically
+checked like `call *cb` for a fn value (see `examples/bad-builtin-kind.lb` for a
+non-callable `call *x`).
+
+**`goto`, `ret` and `call` stay special control-flow instructions** — they are
+not built-ins.
+
+### Arrays
+
+`alloc(a, [int; 4])` allocates a fixed-size array. Indices must be
 `int` (literals or variables); literal indices are bounds-checked statically and
 all indices are checked by the runtime matcher, so out-of-bounds access cannot
 match. `v = a[i]`, `a[i] = v`, `a[i] = null` (pointer arrays) and `n = len(a)`
@@ -114,13 +170,15 @@ different, map-like type; and a generic `Index` protocol would need a
 trait/type-class story. Arrays stay `int`-indexed until one of those is added
 properly.
 
-**ADTs (sum types):** `type Shape = Circle { r: int } | Square { side: int } | Point`
+### ADTs (sum types)
+
+`type Shape = Circle { r: int } | Square { side: int } | Point`
 declares a sum type whose constructors each carry their own payload fields (a
 variant with no fields is just a name). `alloc(x, Circle)` allocates an object
 tagged with the `Circle` variant. The tag is **immutable heap metadata**: it is
 fixed at `alloc` and never changes, so the §2 exact-link `drop` rule is unchanged.
 `x is Circle` is a guard usable in rule guards and `if`/`while` conditions, and
-`match x { Circle { ops } | Square { ops } | _ { ops } }` dispatches on the tag —
+`match x { Circle { … } | Square { … } | _ { … } }` dispatches on the tag —
 `match` is pure sugar that desugars to guarded dispatch rules (`IsCtor` guards;
 the `_` arm negates the named constructors, so z3 still proves the arms
 mutually exclusive). Exhaustiveness is **checked statically**: the match must
@@ -132,7 +190,9 @@ of `c` declares `r` with a compatible sort. **Width subtyping**: a pointer field
 shows an unrelated type being rejected); product `extends` depth subtyping is
 unchanged.
 
-**Inferred `inv:`:** if a rule omits `inv:`, the desugarer infers it from op usage —
+### Inferred `inv:`
+
+If a rule omits `inv:`, the desugarer infers it from op usage —
 `alloc`/`drop`/`move`/`read`/`write` on `x` → `x:own`; `borrow(y,x)` → `y:ref, x:own`;
 `x = lit` → `x:const` (or `x:label` for `@lit`); and every own var is `1` (linear) unless
 some rule in the program borrows it. Explicit `inv:` still wins when present.
@@ -141,13 +201,12 @@ some rule in the program borrows it. Explicit `inv:` still wins when present.
 
 | syntax | meaning |
 |---|---|
-| `at(lbl)` | program counter is at `lbl` (required) |
 | `x == null` / `x != null` | `x` is null / not null (also `x.field`) |
 | `x < n`, `x <= n`, `x > n`, `x >= n` | numeric comparison (z3-checked) |
 | `x == lit` / `x != lit` | equality with a literal of any sort (`=` alone is assignment in effects) |
 | `x is Ctor` | ADT variant test (`alloc(x, Ctor)` tagged `x`; z3 tag atoms are pairwise exclusive) |
 
-Guards on the same `at(label)` must be mutually exclusive (checked with z3) —
+Guards on the same state must be mutually exclusive (checked with z3) —
 **or** disambiguated by an explicit priority directive (§9.5):
 
 ```
@@ -165,7 +224,7 @@ required between rules at the *same* priority level — so a catch-all
 ### Named paths (§9.6)
 
 States relate to each other through **named paths** — reusable patterns
-declared at top level and attached to states with `[...] [on 'p]`. All links
+declared at top level and attached to states with `[on 'p]` in the header. All links
 are checked **statically** over the goto CFG (a violation is a compile error,
 like the dead-state check):
 
@@ -258,23 +317,28 @@ A variable may hold **only one sort** in its whole scope:
 
 | op | meaning |
 |---|---|
-| `goto lbl` / `goto(lbl)` / `goto *x` | jump (direct, or indirect through a label var); `goto(lbl, x, y)` lists the vars that cross into the target state, `goto(lbl, *)` passes the whole scope, `goto(lbl, @)` forwards the same entry interface (§9.7) |
+| `goto lbl` / `goto(lbl)` / `goto *x` | jump (direct, or indirect through a label var); `goto(lbl, x, y)` lists the vars that cross into the target state, `goto(lbl, *)` passes the whole scope, `goto(lbl, @)` forwards the same entry interface (§9.7); the target's entry signature, if declared, is checked (§9.9) |
 | `call(f, args)` / `dst = call(f, args)` | call a declared fn with arguments; the result binds to `dst` |
-| `call *x(args)` / `dst = call *x(args)` | call a **first-class fn** held in var `x` (`cb = fn helper`); checked against the fn value's signature |
+| `call *x(args)` / `dst = call *x(args)` | call a **first-class callable** held in var `x` — a fn value (`cb = fn helper`) or a built-in value (`op = builtin drop`); checked against the value's signature (§9.9) |
+| `call builtin name(args)` / `dst = call builtin name(args)` | call a **built-in function** (`alloc`, `borrow`, `read`, `write`, `write_null`, `move`, `move_field`, `drop`, `len`, `array_read`, `array_write`, `add`) (§9.9); lowers to the same op as the dedicated syntax |
 | `ret` / `ret v` | return from the function, optionally binding `v` in the caller's `dst` |
-| `alloc(x, f1, f2, …)` | allocate an anonymous-shape object, `x` becomes the owning handle |
+| `alloc(x, f1, f2, …)` | allocate an anonymous-shape object, `x` becomes the owning handle — sugar for `x = call builtin alloc("f1,f2, …")` |
 | `alloc(x, T)` | allocate an object of **custom type `T`** (declared with `type T = { f: sort, … }`) |
 | `alloc(x, Circle)` | allocate an object of **ADT variant `Circle`** (declared in `type Shape = Circle { … } | …`) |
+| `alloc(x, [T; n])` | allocate a fixed-size array |
 | `borrow(y, x)` or `y = &x` | shared borrow: joins `y`'s link with `x`'s (grade 1 → ω) |
 | `read(y, x, f)` — `y = x.f` | read a field; multi-hop paths (`h.next.val`) walk pointer links. Data fields copy the value; **pointer fields (`@T`) yield a `ref`** bound to the target's link |
 | `write(x, f, y)` / `x.f = y` / `x.f = <lit>` / `x.f = null` | write a field; on a pointer field, `x.f = y` joins the field port into `y`'s link (a real edge); `= null` clears it. Data fields are **sort-checked** against the type declaration (statically and at runtime) |
 | `move(y, x)` — `y = move x` | move the owning handle |
 | `y = move x.f.g` | move ownership out of a pointer-field path (list walk: `h = move h.next`) |
 | `drop(x)` | free — **only legal when the link is exactly `{own(x), selfOf}`** |
-| `x = lit` | assign a value: `42`, `2.5`, `"str"`, `true`, `'sym`, `@label` |
+| `x = lit` | assign a value: `42`, `2.5`, `"str"`, `true`, `'sym`, `@label`, `fn name`, `builtin name`, `null` |
+| `x = src` | **copy** a value var (`Op::Copy`) — not an ownership move; moves use `move` |
 | `x += n` | numeric add |
 | `x += y` | add another variable |
 | `x += h.next.val` | sugar: add a (data) field |
+| `n = len(a)` | array length |
+| `v = a[i]` / `a[i] = v` / `a[i] = null` | array read/write (int indices, matcher-enforced bounds) |
 | `match x { C { … } \| _ { … } }` | **sugar** — desugars to `x is C` guarded dispatch rules; checked exhaustive statically |
 | `if (cond) { … } else { … }` | **sugar** — desugars to guarded dispatch rules |
 | `while [inv: …] (cond) { … }` | **sugar** — desugars to a self-referential rule; `inv:` optional |
@@ -291,7 +355,7 @@ Every error is meant to be actionable:
 
 - **Parse errors** carry `line L, col C:` and a readable token description, e.g.
   `line 1, col 44: bad right-hand side for 'x +=': expected a number or 'x.field', got string "nope"`.
-- **Static errors** name the rule, the `at(label)` and the op index:
+- **Static errors** name the rule, the state and the op index:
   `rule start (at start, op #2 Drop("h")): drop(h): link grade is ω (shared), need exactly 1 (linear). a borrow on h is still live …`.
   Guard-overlap errors print both offending guards; unknown `fn`/labels list the known ones.
 - **Runtime errors** are wrapped with the pc: `at pc=(start,2) in rule 'start' op Drop("h"): …`,
@@ -299,7 +363,9 @@ Every error is meant to be actionable:
 
 ### Values (`cnst` sort)
 
-`int` · `float` · `string` · `bool` · `symbol` (`'name`) · **`@label`** (first-class label) · **`fn name`** (first-class function, called with `call *x`)
+`int` · `float` · `string` · `bool` · `symbol` (`'name`) · **`@label`** (first-class label,
+`goto *x`) · **`fn name`** (first-class function, `call *x`) · **`builtin name`**
+(first-class built-in, `call *x`, §9.9) · **`null`** (null literal, e.g. as a call argument).
 
 ### Custom types
 
@@ -331,14 +397,26 @@ explicit `inv:` overrides the inference.
 
 ## Examples
 
+45 files: 16 positive (exit 0) and 29 `bad-*` negative tests (exit 1).
+
 | file | what it shows |
 |---|---|
 | `examples/list-sum.lb` | list traversal with invariant-licensed `drop` |
+| `examples/compute.lb` | arithmetic on vars and field reads (`acc` ends at 6) |
 | `examples/dispatch.lb` | all value sorts in guards |
 | `examples/call-and-labels.lb` | functions + first-class labels |
 | `examples/fn-value.lb` | **first-class functions**: `cb = fn helper; call *cb` |
 | `examples/typed-list.lb` | **custom type** `List` with a `@List` pointer field: real link edges, `h = move h.next` list walk, sum = 6, tail dropped |
 | `examples/sugar-if-while.lb` | `if`/`else` + `while` with `inv:` desugaring |
+| `examples/array-basics.lb` | **fixed-size arrays**: `alloc(a, [int; 4])`, literal/variable `int` indices, `len(a)`, and a `[@Box; 2]` pointer array |
+| `examples/adt-shapes.lb` | **ADTs (sum types)**: `type Shape = Circle {…} | Square {…} | Point`, `alloc(x, Circle)`, `x is Circle` guards, statically-exhaustive `match`, `@Shape` width subtyping, acc = 21 |
+| `examples/subtype.lb` | **subtyping**: `type D = B { … }`, `D <: B` transitive, `@B` field accepts a `D`, inherited fields readable/writable |
+| `examples/priority-catchall.lb` | **priorities (§9.5)**: `priority (specific > fallback)` inside `state 'work` lets overlapping guards coexist — highest priority fires; acc = 10 not 99 |
+| `examples/state-relations.lb` | **named paths (§9.6)**: `path 'to_fin = 'start -> 'mid => 'fin !'err` — mid dominates fin, is its only predecessor, err excluded; acc = 7 |
+| `examples/goto-star.lb` | **§9.7 sugar**: `goto(loop, *)` passes the whole current scope into the target state |
+| `examples/goto-at.lb` | **§9.7 sugar**: `goto(mid2, @)` forwards the same entry interface the current state was entered with |
+| `examples/call-builtin.lb` | **§9.9**: built-ins callable via `call builtin name(…)` and as first-class values (`op = builtin drop; call *op(h)`); acc = 42 |
+| `examples/state-signature.lb` | **§9.9**: `state 'mid(n: int, acc: int)` entry-interface signature checked at every `goto('mid, …)`; acc = 6 |
 | `examples/bad-drop-borrow.lb` | **rejected**: drop with live borrow (static + runtime) |
 | `examples/bad-double-drop.lb` | **rejected**: double free (static + runtime) |
 | `examples/bad-join-grade.lb` | **rejected statically**: a `borrow` on one incoming path raises the joined link grade to ω, so `drop` after the join is refused |
@@ -348,50 +426,42 @@ explicit `inv:` overrides the inference.
 | `examples/bad-type-ptr-mismatch.lb` | **rejected statically**: pointer field `@List` assigned an object of type `Other` |
 | `examples/bad-call-var.lb` | **rejected statically**: `call *x` where `x` holds an int, not a fn |
 | `examples/bad-ptr-drop.lb` | **rejected**: drop of an object still pointed to by a `Field` port (exact-link rule, §2) |
-| `examples/subtype.lb` | **subtyping**: `type D = B { … }`, `D <: B` transitive, `@B` field accepts a `D`, inherited fields readable/writable |
 | `examples/bad-subtype.lb` | **rejected statically**: `@B` field assigned an unrelated type `S` |
 | `examples/bad-subtype-cycle.lb` | **rejected statically**: cyclic `extends` chain |
-| `examples/bad-dead-state.lb` | **rejected statically**: a state (`at(orphan)`) never targeted by any goto/fn/`@label` — dead rule (typo check) |
-| `examples/priority-catchall.lb` | **priorities (§9.5)**: `priority (specific > fallback)` inside `state 'work` lets overlapping guards coexist — highest priority fires; acc = 10 not 99 |
-| `examples/bad-priority-overlap.lb` | **rejected statically**: overlapping guards at the *same* priority level (no directive separates them) |
-| `examples/bad-priority-unknown.lb` | **rejected statically**: priority names a nonexistent rule |
-| `examples/bad-priority-wrong-label.lb` | **rejected statically**: priority lists a rule under the wrong label |
-| `examples/state-relations.lb` | **named paths (§9.6)**: `path 'to_fin = 'start -> 'mid => 'fin !'err` — mid dominates fin, is its only predecessor, err excluded; acc = 7 |
-| `examples/bad-state-after.lb` | **rejected statically**: `path 'gate = 'mid => 'fin` violated — allowed predecessors [mid], found [mid, work] |
-| `examples/bad-state-not.lb` | **rejected statically**: `path 'clean = 'start -> 'fin !'err` — exclusion 'err violated, err lies on a path to fin |
-| `examples/array-basics.lb` | **fixed-size arrays**: `alloc(a, [int; 4])`, literal/variable `int` indices, `len(a)`, and a `[@Box; 2]` pointer array |
-| `examples/adt-shapes.lb` | **ADTs (sum types)**: `type Shape = Circle {…} | Square {…} | Point`, `alloc(x, Circle)`, `x is Circle` guards, statically-exhaustive `match`, `@Shape` width subtyping, acc = 21 |
 | `examples/bad-adt-ptr.lb` | **rejected statically**: `@Shape` field assigned an object of unrelated type `Other` (width subtyping is by ADT, not by name) |
 | `examples/bad-adt-nonexhaustive.lb` | **rejected statically**: `match` missing the `Point` arm and no `_` — non-exhaustive match |
 | `examples/bad-adt-field.lb` | **rejected statically**: reading `c.side` in the `Circle` arm — variant `Circle` declares no `side` |
+| `examples/bad-dead-state.lb` | **rejected statically**: a state never targeted by any goto/fn/`@label` — dead rule (typo check) |
+| `examples/bad-priority-overlap.lb` | **rejected statically**: overlapping guards at the *same* priority level (no directive separates them) |
+| `examples/bad-priority-unknown.lb` | **rejected statically**: priority names a nonexistent rule |
+| `examples/bad-priority-wrong-label.lb` | **rejected statically**: priority lists a rule under the wrong label |
+| `examples/bad-state-after.lb` | **rejected statically**: `path 'gate = 'mid => 'fin` violated — allowed predecessors [mid], found [mid, work] |
+| `examples/bad-state-not.lb` | **rejected statically**: `path 'clean = 'start -> 'fin !'err` — exclusion 'err violated, err lies on a path to fin |
 | `examples/bad-scope-var.lb` | **rejected statically (§9.7)**: `goto(work, ghost)` passes a var not defined in the source state |
 | `examples/bad-scope-goto-arg.lb` | **parse error (§9.7)**: `goto(work, 1)` — goto args must be variables, not literals |
 | `examples/bad-scope-read.lb` | **rejected (§9.7)**: reading/passing a var that the empty `goto(work)` interface did not carry into 'work |
+| `examples/bad-goto-star-mix.lb` | **parse error (§9.7)**: `goto(work, *, n)` — `*` must stand alone |
+| `examples/bad-goto-at-mix.lb` | **parse error (§9.7)**: `goto(work, @, n)` — `@` must stand alone |
 | `examples/bad-sort-reassign.lb` | **rejected statically (§9.8)**: `x = 1; x = "s"` — one variable holds one sort |
 | `examples/bad-sort-join.lb` | **rejected statically (§9.8)**: `s` arrives at the join as string on one path, int on the other — sort conflict |
-| `examples/goto-star.lb` | **§9.7 sugar**: `goto(loop, *)` passes the whole current scope into the target state |
-| `examples/bad-goto-star-mix.lb` | **parse error (§9.7)**: `goto(work, *, n)` — `*` must stand alone |
-| `examples/goto-at.lb` | **§9.7 sugar**: `goto(mid2, @)` forwards the same entry interface the current state was entered with |
-| `examples/bad-goto-at-mix.lb` | **parse error (§9.7)**: `goto(work, @, n)` — `@` must stand alone |
-| `examples/call-builtin.lb` | **§9.9**: built-ins callable via `call builtin name(…)` and as first-class values (`op = builtin drop; call *op(h)`) |
-| `examples/state-signature.lb` | **§9.9**: `state 'mid(n: int, acc: int)` entry-interface signature checked at every `goto('mid, …)` |
 | `examples/bad-state-signature.lb` | **rejected statically (§9.9)**: `goto` passes a string where the state signature declares `int` |
 | `examples/bad-builtin-kind.lb` | **rejected statically (§9.9)**: `call *x` where `x` holds an int, not a callable |
 
 ## Architecture
 
 ```
-src/ast.rs       AST: Program { rules, fns, types, priorities, paths, path_uses, matches }
-src/parser.rs    hand-rolled lexer + parser (rule sugar: optional at(name), parens)
-src/sugar.rs     desugaring: if/while/match → rules, implicit end + goto(end)
+src/ast.rs       AST: Program { rules, fns, types, priorities, paths, path_uses, state_sigs, matches }
+src/parser.rs    hand-rolled lexer + parser (rule sugar: optional at(name), parens; §9.9 builtin forms)
+src/sugar.rs     desugaring: if/while/match → rules, implicit end + goto(end), call-builtin lowering
+src/builtins.rs  §9.9 built-in registry: Builtin enum + static FnSig per built-in
 src/heap.rs      the bigraph: frames stack, objs, dense link partition; drop = exact-link match
-src/checker.rs   static checker: kinds + grades, z3 guard exclusivity, named paths
+src/checker.rs   static checker: kinds + grades, z3 guard exclusivity, named paths, state sigs
 src/bytecode.rs  flat instruction arena (Ins) over interned u32 operands
 src/sym.rs       process-global interner: every name → one u32 id
 src/runner.rs    dynamic runner: pc = (label_id, opidx), matcher-enforced safety
 src/opt.rs       optimization layer: precomputed rule/priority/type indexes
 src/compile.rs   comptime path specialization: literal-fact dispatch pruning
-src/main.rs      built-in suite + `run <file>` CLI (prints all final top-level vars)
+src/main.rs      built-in suite + `run <file>` CLI (prints all final vars)
 ```
 
 `src/opt.rs` builds a `ProgramIndex` once per run: `at(label) → rules`,
@@ -421,7 +491,7 @@ records the larger changes still to come.
 ## Architecture notes (checker)
 
 The static checker is a **worklist fixpoint over labels**, not per-rule: each
-`at(label)` gets an abstract summary; rules are transfer functions; summaries
+state gets an abstract summary; rules are transfer functions; summaries
 **join on a true lattice** when several rules target the same label:
 
 - `grades`: var → link grade in the chain lattice `0 < 1 < ω` (null < linear < shared), join = `max` — a borrow on *any* incoming path makes the joined grade ω;
@@ -437,6 +507,11 @@ runtime. `inv:` is *verified* against the incoming summary (and only seeds the
 entry label). Field writes/reads move real `Value`s (`h.val = 3`, `acc += h.val`),
 so examples actually compute — see `examples/compute.lb` (`acc` ends at 6).
 
+Cross-state gotos project the summary onto the listed interface (§9.7), and —
+when the target state declares an entry signature — the projection is checked
+against it (§9.9): explicit lists and `@` must match the declared params exactly,
+`*` must cover them (extras tolerated).
+
 ## Known v1 limitations
 
 - `inv:` inference is per-rule, not a real loop-invariant fixpoint (v2 item).
@@ -447,5 +522,7 @@ so examples actually compute — see `examples/compute.lb` (`acc` ends at 6).
   statically and at runtime); there is no structural typing yet. Pointer
   fields support single edges; fixed-size `int`-indexed arrays `[T; n]` are
   supported, but map-like `string`/`sym` indexing is not.
+- The §9.9 callable surface covers **built-ins and fns only** — a program (rule
+  set) is not a first-class value.
 - No I/O, no concurrency, no bounds safety (`obj[n]`), no cycle GC.
 - The Rocq machine-checked proof of the core calculus is not done yet (see §10 of the idea doc).

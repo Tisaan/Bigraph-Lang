@@ -7,7 +7,7 @@
 ## 0.2.4
 - rewrite of builti--in call
 - string operation
-- 
+- comptime
 
 ## 0.2.5
 - Map

@@ -66,7 +66,7 @@ running. It approximates "the link is exactly `{own(x), selfOf}`" with a
 - `ω` — shared: a borrow or a pointer field is on the link (not safe).
 
 `drop(x)` type-checks only if `grade(x) = 1` **and** `x` is known alive on
-*all* incoming paths. The checker computes per-label summaries with a worklist
+*all* incoming paths. The checker computes per-state summaries with a worklist
 fixpoint and joins them on a true lattice (grades join = max, alive = keep only
 if alive on both, etc.). So a borrow on a single branch raises the joined
 grade to ω and a later `drop` is rejected **at compile time**
@@ -110,7 +110,7 @@ target, so when one exists all path checks are skipped — sound (never a false
 rejection). Fn bodies live under reserved `__fn_*` labels and are not user
 states.
 
-## 5b. State-scoped variables (§9.7)
+## 6. State-scoped variables (§9.7)
 
 Variables belong to a **state scope**, not to the program. A `goto` into
 another state carries only the variables it lists — its entry interface:
@@ -126,7 +126,8 @@ goto(work, @)       // sugar: the same entry interface this state was entered wi
   be **defined in the source state** (otherwise a compile error).
 - **Own handles move**: the link is rewired into the target scope and the
   source state loses the binding (no aliasing — the exact-link `drop` rule of
-  §2 is preserved across the boundary). **Value variables copy**.
+  §2 is preserved across the boundary). **Value variables copy** (plain
+  `dst = src` is a copy, `Op::Copy`; ownership moves use `move`).
 - Reading a variable that was not carried into the state is an error (static
   or runtime): it does not exist there.
 - A `goto` within the **same** state (loop back-edge, or the sugar labels
@@ -137,21 +138,7 @@ goto(work, @)       // sugar: the same entry interface this state was entered wi
   (the abstract summary is projected onto the interface), so the static
   analysis matches the runtime scoping exactly.
 
-## 5d. Built-ins as callables and state signatures (§9.9)
-
-The function-like instructions (`alloc`, `borrow`, `move`, `drop`, `len`, …)
-are also **built-in functions** with a static signature in the registry
-(`src/builtins.rs`): `call builtin drop(h)`, `h = call builtin alloc('v, "v")`.
-They lower to the *same* internal ops as the dedicated syntax, so the §2
-exact-link drop rule and ownership transfer are unchanged — calling
-`builtin drop` on a borrowed handle is refused exactly like `drop(x)`.
-A built-in is also a first-class value (`op = builtin drop; call *op(h)`),
-checked against the registry signature. A state may declare its entry
-interface (`state 'mid(n: int, acc: int)`); every `goto('mid, …)` is then
-checked against it, so a mismatched interface is a compile error rather than
-a scope violation discovered later.
-
-## 5c. One variable, one sort (§9.8)
+## 7. One variable, one sort (§9.8)
 
 The sort lattice (§4) used to *degrade* silently: a var that was string on one
 path and int on another simply became ⊤ at the join, and only the later typed
@@ -167,16 +154,33 @@ The numeric family (int / float / the `+=` result `num`) is exempt — an `int`
 var may become `float` via `x += 1.5`. ⊤ never conflicts. Handles (own/ref)
 are not value sorts and stay governed by the grade/exact-link rules (§2, §3).
 
-## 6. Priorities and exclusivity (§9.5)
+## 8. Built-ins as callables and state signatures (§9.9)
 
-Several rules may guard the same `at(label)`. To keep execution
-deterministic, guards on one label must be **mutually exclusive** — proven by
+The function-like instructions (`alloc`, `borrow`, `move`, `drop`, `len`, …)
+are also **built-in functions** with a static signature in the registry
+(`src/builtins.rs`): `call builtin drop(h)`, `h = call builtin alloc('v, "v")`.
+They lower to the *same* internal ops as the dedicated syntax, so the §2
+exact-link drop rule and ownership transfer are unchanged — calling
+`builtin drop` on a borrowed handle is refused exactly like `drop(x)`.
+A built-in is also a first-class value (`op = builtin drop; call *op(h)`),
+checked against the registry signature; `goto`/`ret`/`call` stay special
+control-flow instructions.
+
+A state may declare its entry interface (`state 'mid(n: int, acc: int)`);
+every `goto('mid, …)` is then checked against it (exact for explicit lists
+and `@`; `*` requires the declared params, extras tolerated), so a mismatched
+interface is a compile error rather than a scope violation discovered later.
+
+## 9. Priorities and exclusivity (§9.5)
+
+Several rules may guard the same state. To keep execution
+deterministic, guards on one state must be **mutually exclusive** — proven by
 z3 (`guard_i ∧ guard_j` unsat) — **or** disambiguated by an explicit
-`priority (a > b > …)` directive inside a state, in which case the earliest true guard
-fires and exclusivity is only required within the same priority level
+`priority (a > b > …)` directive inside the state, in which case the earliest true
+guard fires and exclusivity is only required within the same priority level
 (that's how catch-all rules coexist with specific handlers).
 
-## 7. What is *not* guaranteed (v1 limits)
+## 10. What is *not* guaranteed (v1 limits)
 
 - No I/O, no concurrency, no resizable arrays (fixed `[T; n]` with `int`
   indices and matcher-enforced bounds is supported), no cycle GC
