@@ -135,6 +135,22 @@ goto(work, n, h)    // n and h cross into 'work
   (the abstract summary is projected onto the interface), so the static
   analysis matches the runtime scoping exactly.
 
+## 5c. One variable, one sort (§9.8)
+
+The sort lattice (§4) used to *degrade* silently: a var that was string on one
+path and int on another simply became ⊤ at the join, and only the later typed
+write was rejected. §9.8 makes the conflict itself a **compile error**:
+
+- reassignment `x = 1; x = "s"` is rejected at the op (`variable 'x' already
+  holds sort int — one variable holds one sort (§9.8)`);
+- a join where the same var arrives with two different sorts is rejected
+  (`variable 's' receives different sorts on different paths …`), even if
+  nothing downstream reads it as a typed value.
+
+The numeric family (int / float / the `+=` result `num`) is exempt — an `int`
+var may become `float` via `x += 1.5`. ⊤ never conflicts. Handles (own/ref)
+are not value sorts and stay governed by the grade/exact-link rules (§2, §3).
+
 ## 6. Priorities and exclusivity (§9.5)
 
 Several rules may guard the same `at(label)`. To keep execution

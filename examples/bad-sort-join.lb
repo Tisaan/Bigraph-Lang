@@ -1,0 +1,31 @@
+// NEGATIVE (compile-time, §9.8): one variable holds one sort. `s` arrives at
+// 'join as a string on one path and as an int on the other — a sort conflict
+// at the join, rejected even though no typed field write uses it.
+// Fix: use a different variable per path (s1 = "text", s2 = 42) and pass both.
+
+state 'start {
+  rule start {
+    c = 1; goto(split, c)
+  }
+
+}
+
+state 'split {
+  rule to1 {
+    when (c == 1) =>
+    s = "text"; goto(join, s)
+  }
+
+  rule to2 {
+    when (c != 1) =>
+    s = 42; goto(join, s)
+  }
+
+}
+
+state 'join {
+  rule j {
+    acc = 0; goto(end, acc, s)
+  }
+
+}

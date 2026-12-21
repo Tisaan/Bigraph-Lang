@@ -209,6 +209,24 @@ goto(work, n, h)      // 'n and 'h cross; everything else from the source state 
 Final variable values are printed grouped by state: `state.var = value`
 (bare `var = value` for the halt states `end`/`done`).
 
+### One variable, one sort (§9.8)
+
+A variable may hold **only one sort** in its whole scope:
+
+- Reassigning a var to a *different* sort is a compile error:
+  `x = 1; x = "s"` → `variable 'x' already holds sort int — one variable holds
+  one sort (§9.8), cannot assign string`. Use two variables.
+- At a **join** (a state entered from several paths), if the same variable
+  arrives with two different sorts, that is a compile error too — even when no
+  typed write uses it: `variable 's' receives different sorts on different
+  paths into a state — one variable holds one sort (§9.8)`. Give each path its
+  own variable and pass both through the goto interface.
+- The **numeric family is compatible**: `int`, `float` and the `+=` result
+  `num` never conflict with each other (`x = 1; x += 1.5` is fine — the var
+  becomes float). `Top` (unknown) conflicts with nothing.
+- Owns/refs are handles, not value sorts, and are governed by §9.7/§2, not by
+  this rule.
+
 ### Effects (ops)
 
 | op | meaning |
@@ -322,6 +340,8 @@ explicit `inv:` overrides the inference.
 | `examples/bad-scope-var.lb` | **rejected statically (§9.7)**: `goto(work, ghost)` passes a var not defined in the source state |
 | `examples/bad-scope-goto-arg.lb` | **parse error (§9.7)**: `goto(work, 1)` — goto args must be variables, not literals |
 | `examples/bad-scope-read.lb` | **rejected (§9.7)**: reading/passing a var that the empty `goto(work)` interface did not carry into 'work |
+| `examples/bad-sort-reassign.lb` | **rejected statically (§9.8)**: `x = 1; x = "s"` — one variable holds one sort |
+| `examples/bad-sort-join.lb` | **rejected statically (§9.8)**: `s` arrives at the join as string on one path, int on the other — sort conflict |
 
 ## Architecture
 

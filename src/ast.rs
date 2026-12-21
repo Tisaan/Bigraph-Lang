@@ -347,6 +347,18 @@ impl Sort {
         if a == b { a } else { Sort::Top }
     }
 
+    /// §9.8 (one variable, one sort): do sorts `a` and `b` conflict? `Top`
+    /// (unknown) conflicts with nothing; the numeric family (int/float/num)
+    /// is mutually compatible (an `+=` may refine int → float); any other
+    /// pair of different sorts conflicts.
+    pub fn conflicts(a: Sort, b: Sort) -> bool {
+        if a == Sort::Top || b == Sort::Top || a == b {
+            return false;
+        }
+        let numeric = |s: Sort| matches!(s, Sort::Int | Sort::Float | Sort::Num);
+        !(numeric(a) && numeric(b))
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             Sort::Int => "int",

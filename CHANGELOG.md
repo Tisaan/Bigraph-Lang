@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.2.3 — 2026-12-21
+
+On top of 0.2.2 (state-centric syntax, named paths, required `rule start`):
+
+- **State-scoped variables (§9.7)**: `goto('state, x, y)` carries only the listed
+  variables into the target state's entry interface; `goto('state)` passes
+  nothing. Own handles move (link rewired, source loses the binding); value
+  variables copy. Literal goto args are a parse error; passing an undefined var
+  or reading a var not carried is an error. Same-state gotos (loop back-edges,
+  sugar labels) share the full scope; `call`/`ret` move values across fn
+  frames. Final vars print as `state.name = value`.
+- **One variable, one sort (§9.8)**: a var may hold only one static sort in its
+  whole scope. Reassignment to a different sort is a compile error
+  (`variable 'x' already holds sort int — one variable holds one sort (§9.8)`),
+  and so is a join where the same var arrives with two different sorts
+  (`variable 's' receives different sorts on different paths into a state …`).
+  The numeric family (int/float/`num` from `+=`) is compatible; ⊤ never
+  conflicts; handles are governed by §2/§9.7, not this rule.
+- New negative examples: `bad-scope-var.lb`, `bad-scope-goto-arg.lb`,
+  `bad-scope-read.lb`, `bad-sort-reassign.lb`, `bad-sort-join.lb`.
+- Docs: §9.7 + §9.8 in the language reference, README, guides, safety model,
+  tutorial. 77 unit tests.
+- Gates: fmt, clippy -D warnings, 77 tests, 6-case suite (debug + release),
+  37 examples (12 positive exit 0, 25 `bad-*` exit 1), links OK.
+
 ## 0.2.2 — 2026-12-18
 
 **Breaking syntax change** (see `ideas/0.2.2-new-syntax.md`): states now own

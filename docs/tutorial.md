@@ -76,6 +76,11 @@ is implicit — so a one-state program is just `rule work { when n > 10 => acc =
 
 `n = 7`, so `small` fires: `acc = Int(2)`.
 
+§9.8: a variable holds **one sort** in its whole scope — `n = 7; n = "x"` is a
+compile error (`bad-sort-reassign.lb`), and so is a join where `n` arrives as
+int on one path and string on the other (`bad-sort-join.lb`). int/float are
+compatible (`n += 1.5` is fine).
+
 Sugar: when the `at(...)` label equals the rule name it can be omitted, and a
 trailing `goto(end)` can be dropped (a rule without one halts at `end`
 implicitly). So a single-rule program shrinks to:

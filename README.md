@@ -85,8 +85,10 @@ state (own handles move, values copy); `goto('state)` passes nothing; literal
 goto args are parse errors. The runner executes a flat
 bytecode IR over an interned (`u32`-id) dense heap (`src/bytecode.rs`,
 `src/sym.rs`): no per-step string/clone allocation, O(1) exact-link `drop`
-check, semantics and error output unchanged. 74 unit tests + 6-case suite +
-35 examples.
+check, semantics and error output unchanged. **One variable, one sort (§9.8)**:
+reassigning a var to a different sort, or joining two paths that give the same
+var different sorts, is a compile error (the numeric family int/float is
+exempt). 77 unit tests + 6-case suite + 37 examples.
 Not yet done: machine-checked (Rocq) proof of the core calculus, SMT-inferred loop
 invariants, I/O, concurrency, resizable arrays (fixed-size `[T; n]` with `int`
 indices and matcher-enforced bounds exist), cycle GC. See §10 of the idea doc and
@@ -95,6 +97,14 @@ indices and matcher-enforced bounds exist), cycle GC. See §10 of the idea doc a
 ## Releases
 
 - **v0.2.2** (2026-12-18) — **breaking syntax change**: states own their rules and priorities (`state 'name { rule … }`); top-level `rule`/`priority` and `at()` in guards are gone; state relations become **named paths** (`path 'p = 'a -> 'b => 'fin !'err`, attached with `state 'fin [on 'p]`): `->` is dominance, `=>` an allowed-predecessor set (union across paths), `!` an exclusion; the entry rule `state 'start { rule start { … } }` is required (no more implicit start); fn bodies may omit `ret`. **State-scoped variables (§9.7)**: `goto('state, x, y)` carries only the listed vars into the target state's entry interface — `goto('state)` passes nothing; own handles move (link rewire), values copy; literal goto args are parse errors; passing an undefined var or reading a var not carried is an error. Final vars print as `state.name = value`. 74 tests, 35 examples.
+- **v0.2.3** (2026-12-21) — on top of v0.2.2: **state-scoped variables (§9.7)** —
+  `goto('state, x, y)` carries only the listed vars into the target state
+  (own handles move, values copy; `goto('state)` passes nothing; literal goto
+  args are parse errors) — and **one variable, one sort (§9.8)** — reassigning a
+  var to a different sort, or a join where the same var arrives with two
+  different sorts, is a compile error (int/float compatible). New negative
+  examples: `bad-scope-var.lb`, `bad-scope-goto-arg.lb`, `bad-scope-read.lb`,
+  `bad-sort-reassign.lb`, `bad-sort-join.lb`. 77 tests, 37 examples.
 - **v0.2.1** (2026-12-16) — **breaking**: `fn f = label` is an error; functions
   are independent declarations with typed parameters, returns and `dst = call(...)`
   / `call *cb(...)`. Also adds fixed-size `int`-indexed arrays `[T; n]` with

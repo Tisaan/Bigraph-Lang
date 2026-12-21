@@ -1,0 +1,10 @@
+// NEGATIVE (compile-time, §9.8): one variable holds one sort. `x` is
+// assigned an int, then reassigned a string — a compile error. Use two
+// variables instead: `n = 1; s = "s"`.
+
+state 'start {
+  rule start {
+    x = 1; x = "s"; goto(end, x)
+  }
+
+}

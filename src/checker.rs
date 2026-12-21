@@ -31,9 +31,16 @@ pub struct Summary {
     pub lit: HashMap<String, Value>,
     pub grades: HashMap<String, u8>, // 0 = null, 1 = linear, ω = 2 (shared)
     pub alive: HashSet<String>,
-    /// static sort of each value-carrying var (join = ⊤ on mismatch) — used
-    /// to check writes to typed fields at compile time
+    /// static sort of each value-carrying var — used to check writes to typed
+    /// fields at compile time. §9.8 (one var, one sort): a var may hold only
+    /// ONE sort in its whole scope; reassignment to a different sort is a
+    /// compile error, and at a join two different sorts are a conflict too.
+    /// `sort_conflicts` records the vars whose sort conflicted at some join
+    /// (reported once the fixpoint ends); the `sorts` entry itself is dropped
+    /// (⊤) as before so field writes stay unprovable.
     pub sorts: HashMap<String, Sort>,
+    /// §9.8: vars that received two different sorts (reassignment or join)
+    pub sort_conflicts: HashSet<String>,
     /// var → declared type name of the object it owns (join = keep only if
     /// equal). The abstract heap is NOT joined at merges, so this map is the
     /// fallback for resolving a var's object type at a join point.
@@ -56,6 +63,31 @@ impl Summary {
         self.vals.insert(name.to_string(), n);
         self.kinds.insert(name.to_string(), kind);
         n
+    }
+
+    /// §9.8: assign `new` as the sort of var `v`. If the var already holds a
+    /// conflicting sort, record a conflict (the var may hold only one sort in
+    /// its whole scope) and return Err. `Top` never conflicts (unknown); the
+    /// numeric family (int/float/num) is compatible (an `+=` may turn an int
+    /// into a float).
+    fn set_sort(&mut self, v: &str, new: Sort) -> Result<(), String> {
+        if new == Sort::Top {
+            return Ok(());
+        }
+        match self.sorts.get(v) {
+            Some(old) if Sort::conflicts(*old, new) => {
+                self.sort_conflicts.insert(v.to_string());
+                Err(format!(
+                    "variable '{v}' already holds sort {} — one variable holds one sort (§9.8), cannot assign {}",
+                    old.name(),
+                    new.name()
+                ))
+            }
+            _ => {
+                self.sorts.insert(v.to_string(), new);
+                Ok(())
+            }
+        }
     }
 
     fn grade_of_var(&self, name: &str) -> u8 {
@@ -232,6 +264,10 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
 
     let max_iter = 10_000;
     let mut iter = 0;
+    // §9.8: vars whose sort conflict was already reported at the op level
+    // (reassignment inside a rule body) — excluded from the final
+    // join-conflict report so each conflict is reported exactly once.
+    let mut body_conflicts: HashSet<String> = HashSet::new();
     while let Some(label) = worklist.pop_front() {
         iter += 1;
         if iter > max_iter {
@@ -265,6 +301,7 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
                 }
             }
             let mut ok = true;
+            let conflicts_before = ctx.sort_conflicts.len();
             for (opi, op) in r.effect.iter().enumerate() {
                 if let Err(e) = check_op(&mut ctx, op, program, &label) {
                     let msg = format!("rule {} (at {label}, op #{} {:?}): {e}", r.name, opi, op);
@@ -275,6 +312,12 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
                     }
                     ok = false;
                 }
+            }
+            // §9.8: conflicts recorded while checking this rule's body already
+            // produced their own op-level error via set_sort — propagate them
+            // into the incoming summary so the final report can skip them.
+            for v in ctx.sort_conflicts.iter().skip(conflicts_before) {
+                body_conflicts.insert(v.clone());
             }
             // successors: gotos in the effect.
             // IMPORTANT: only propagate the post-state if the rule's ops all
@@ -361,6 +404,22 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
 
     check_exclusivity(program, &mut errors);
     check_matches(program, &summaries, &mut errors);
+
+    // §9.8: report every var whose sort conflicted at some join — one
+    // variable, one sort. Conflicts already reported at op level (body
+    // reassignment) are skipped. Deterministic order.
+    let mut conflicts: Vec<&String> = summaries
+        .values()
+        .flat_map(|s| s.sort_conflicts.iter())
+        .filter(|v| !body_conflicts.contains(*v))
+        .collect();
+    conflicts.sort();
+    conflicts.dedup();
+    for v in conflicts {
+        errors.push(format!(
+            "variable '{v}' receives different sorts on different paths into a state — one variable holds one sort (§9.8); give each path its own variable and pass it explicitly via goto('state, v)"
+        ));
+    }
 
     if errors.is_empty() {
         Ok(())
@@ -641,6 +700,9 @@ fn project_goto(ctx: &Summary, args: &[Arg]) -> Summary {
             out.sorts.insert(k.clone(), *v);
         }
     }
+    // §9.8: carry the conflict set through so it survives into the target's
+    // summary (it is only read for final error reporting).
+    out.sort_conflicts = ctx.sort_conflicts.clone();
     for (k, v) in &ctx.types {
         if keep.contains(k) {
             out.types.insert(k.clone(), v.clone());
@@ -724,19 +786,21 @@ fn join(a: &Summary, b: &Summary) -> Summary {
         .filter(|v| own_keys.contains(v))
         .cloned()
         .collect();
-    // sorts: lattice join — equal sorts keep, different sorts → ⊤ (dropped).
-    // A var only present on one side is ⊤ on the other side, so the join is ⊤
-    // too — unless both sides agree, a var's sort is unknown at the join.
-    // lattice join of sorts: a var survives only if present in BOTH sides with
-    // the SAME sort; otherwise the join is ⊤ (absent from the map).
+    // sorts: a var survives only if present in BOTH sides with the SAME sort;
+    // otherwise the join is ⊤ (absent from the map). §9.8: two *different*
+    // known sorts at a join are a conflict — one variable, one sort.
     for (k, v) in a.sorts.iter() {
         if let Some(bv) = b.sorts.get(k) {
             let j = Sort::join(*v, *bv);
             if j != Sort::Top {
                 out.sorts.insert(k.clone(), j);
+            } else if Sort::conflicts(*v, *bv) {
+                out.sort_conflicts.insert(k.clone());
             }
         }
     }
+    out.sort_conflicts.extend(a.sort_conflicts.iter().cloned());
+    out.sort_conflicts.extend(b.sort_conflicts.iter().cloned());
     // types: keep only if present and equal in both (else ⊤ = unknown)
     for (k, v) in a.types.iter() {
         if b.types.get(k) == Some(v) {
@@ -830,19 +894,19 @@ fn seed_fn_params(ctx: &mut Summary, decl: &FnDecl) {
             VarKind::Const => {
                 ctx.heap.frame_mut().consts.insert(n);
                 if let Some(s) = sort {
-                    ctx.sorts.insert(name.clone(), *s);
+                    let _ = ctx.set_sort(name, *s); // §9.8: param sort is the seed
                 }
             }
             VarKind::Label => {
                 ctx.heap.frame_mut().labels.insert(n);
                 if let Some(s) = sort {
-                    ctx.sorts.insert(name.clone(), *s);
+                    let _ = ctx.set_sort(name, *s);
                 }
             }
             VarKind::Fn => {
                 ctx.heap.frame_mut().consts.insert(n);
                 if let Some(s) = sort {
-                    ctx.sorts.insert(name.clone(), *s);
+                    let _ = ctx.set_sort(name, *s);
                 }
             }
         }
@@ -1138,7 +1202,7 @@ fn apply_call(
                 ctx.tags.remove(d);
                 ctx.lit.remove(d);
                 if let Some(s) = sort {
-                    ctx.sorts.insert(d.clone(), *s);
+                    ctx.set_sort(d, *s)?;
                 } else {
                     ctx.sorts.remove(d);
                 }
@@ -1472,7 +1536,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             let value = Value::Int(len as i64);
             ctx.heap.set_value(n, value.clone());
             ctx.lit.insert(dst.clone(), value);
-            ctx.sorts.insert(dst.clone(), Sort::Int);
+            ctx.set_sort(dst, Sort::Int)?;
             Ok(())
         }
         Op::ArrayRead { dst, arr, idx } => {
@@ -1490,7 +1554,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                     ctx.var_num(dst, VarKind::Ref); // pointer element yields a ref
                 }
                 fs => {
-                    ctx.sorts.insert(dst.clone(), elem_sort(&fs));
+                    ctx.set_sort(dst, elem_sort(&fs))?;
                     ctx.lit.remove(dst);
                 }
             }
@@ -1678,7 +1742,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                             FieldSort::Sym => Sort::Sym,
                             FieldSort::Ptr(_) | FieldSort::Array(_, _) => unreachable!(), // handled above
                         };
-                        ctx.sorts.insert(dst.clone(), s);
+                        ctx.set_sort(dst, s)?;
                     }
                 }
             } else {
@@ -1696,7 +1760,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                 let dn = ctx.var_num(dst, VarKind::Const);
                 ctx.heap.set_value(dn, v.clone());
                 ctx.lit.insert(dst.clone(), v.clone());
-                ctx.sorts.insert(dst.clone(), Sort::of_value(&v));
+                ctx.set_sort(dst, Sort::of_value(&v))?;
             } else {
                 // pointer field or unknown: yields a ref, never an own (§2)
                 let _ = ctx.var_num(dst, VarKind::Ref);
@@ -1948,7 +2012,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             let n = ctx.var_num(v, kind);
             ctx.heap.set_value(n, val.clone());
             ctx.lit.insert(v.clone(), val.clone());
-            ctx.sorts.insert(v.clone(), Sort::of_value(val));
+            ctx.set_sort(v, Sort::of_value(val))?;
             Ok(())
         }
         Op::Add(v, val) => {
@@ -1960,7 +2024,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                 Value::Float(_) => Sort::Float,
                 _ => Sort::Num,
             };
-            ctx.sorts.insert(v.clone(), s);
+            ctx.set_sort(v, s)?;
             let cur = ctx
                 .heap
                 .get_value(n)
@@ -1991,7 +2055,8 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             match ss {
                 Sort::Int | Sort::Float | Sort::Num => {
                     let vs = ctx.sorts.get(v).copied().unwrap_or(Sort::Num);
-                    ctx.sorts.insert(v.clone(), Sort::join(vs, ss));
+                    // §9.8: numeric family stays compatible under +=
+                    ctx.set_sort(v, Sort::join(vs, ss))?;
                 }
                 _ => {
                     return Err(format!(
@@ -2022,7 +2087,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
         }
         Op::AddFieldConst(v, src, field) => {
             let n = ctx.var_num(v, VarKind::Const);
-            ctx.sorts.insert(v.clone(), Sort::Num);
+            ctx.set_sort(v, Sort::Num)?;
             let sn = ctx.var_num(src, VarKind::Own);
             if !ctx.heap.target_alive(sn, "own") && ctx.grade_of_var(src) == 0 {
                 return Err(format!(
@@ -2704,6 +2769,79 @@ mod tests {
     fn check_src(src: &str) -> Result<(), Vec<String>> {
         let parsed = crate::parser::parse(src).expect("test source must parse");
         check(&crate::sugar::desugar(&parsed))
+    }
+
+    #[test]
+    fn reassigning_a_var_to_a_different_sort_is_rejected() {
+        // §9.8: one variable, one sort — x = 1 then x = "s" is a compile error.
+        let err = check_src(
+            r#"state 'start {
+  rule start {
+    x = 1; x = "s"; goto(end, x)
+  }
+}
+"#,
+        )
+        .expect_err("must be rejected");
+        assert!(
+            err.iter()
+                .any(|e| e.contains("one variable holds one sort (§9.8)")),
+            "expected a §9.8 error, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn numeric_reassignments_stay_legal() {
+        // §9.8: the numeric family (int/float) is compatible — x = 1 then
+        // x += 1.5 (int → float) must pass.
+        check_src(
+            r#"state 'start {
+  rule start {
+    x = 1; x += 1.5; goto(end, x)
+  }
+}
+"#,
+        )
+        .expect("int += float must stay legal");
+    }
+
+    #[test]
+    fn join_with_two_different_sorts_is_a_conflict() {
+        // §9.8: s is string on one path into 'join, int on the other — the
+        // join conflict is reported even though no typed write uses s.
+        let err = check_src(
+            r#"state 'start {
+  rule start {
+    c = 1; goto(split, c)
+  }
+}
+
+state 'split {
+  rule a {
+    when (c == 1) =>
+    s = "text"; goto(join, s)
+  }
+
+  rule b {
+    when (c != 1) =>
+    s = 42; goto(join, s)
+  }
+
+}
+
+state 'join {
+  rule j {
+    acc = 0; goto(end, acc, s)
+  }
+}
+"#,
+        )
+        .expect_err("must be rejected");
+        assert!(
+            err.iter()
+                .any(|e| e.contains("one variable holds one sort (§9.8)")),
+            "expected a §9.8 join-conflict error, got: {err:?}"
+        );
     }
 
     #[test]
