@@ -91,7 +91,10 @@ reassigning a var to a different sort, or joining two paths that give the same
 var different sorts, is a compile error (the numeric family int/float is
 exempt). `goto('state, *)` sugar passes the whole current scope;
 `goto('state, @)` sugar forwards the same entry interface the current state
-was entered with. 82 unit tests + 6-case suite + 41 examples.
+was entered with. §9.9 (v0.2.4): built-ins are callable via
+`call builtin name(…)` and first-class (`builtin drop`), and states may declare
+an entry-interface signature (`state 'mid(n: int, acc: int)`) checked at every
+goto. 89 unit tests + 6-case suite + 45 examples.
 Not yet done: machine-checked (Rocq) proof of the core calculus, SMT-inferred loop
 invariants, I/O, concurrency, resizable arrays (fixed-size `[T; n]` with `int`
 indices and matcher-enforced bounds exist), cycle GC. See §10 of the idea doc and
@@ -110,6 +113,16 @@ indices and matcher-enforced bounds exist), cycle GC. See §10 of the idea doc a
   examples: `bad-scope-var.lb`, `bad-scope-goto-arg.lb`, `bad-scope-read.lb`,
   `bad-sort-reassign.lb`, `bad-sort-join.lb`; `goto('state, *)` sugar passes
   the whole scope (`goto-star.lb`, `bad-goto-star-mix.lb`). 79 tests, 39 examples.
+- **v0.2.4** (2026-12-21) — **§9.9 uniform callable surface**: the function-like
+  instructions (`alloc`, `borrow`, `move`, `drop`, `len`, …) are also built-in
+  functions callable via `call builtin name(args)` / `dst = call builtin name(args)`,
+  and first-class values (`op = builtin drop; call *op(h)`), statically checked
+  against the built-in registry signature. States may declare an entry-interface
+  signature (`state 'mid(n: int, acc: int) { … }`) that every `goto('mid, …)` is
+  checked against (exact for explicit lists and `@`; `*` requires the declared
+  params, extras tolerated). `goto`/`ret`/`call` stay special instructions.
+  New examples: `call-builtin.lb`, `state-signature.lb`, `bad-state-signature.lb`,
+  `bad-builtin-kind.lb`. 89 tests, 45 examples.
 - **v0.2.1** (2026-12-16) — **breaking**: `fn f = label` is an error; functions
   are independent declarations with typed parameters, returns and `dst = call(...)`
   / `call *cb(...)`. Also adds fixed-size `int`-indexed arrays `[T; n]` with

@@ -83,6 +83,23 @@ function value (`fn add`) carries that signature, so `call *cb` is statically
 checked even when the target is chosen at runtime. The old `fn f = label` form
 is a **breaking error**.
 
+**§9.9 — built-ins as callables and state signatures:** the function-like
+instructions (`alloc`, `borrow`, `move`, `drop`, `len`, …) are also available
+as **built-in functions** callable through `call builtin name(args)` (or
+`dst = call builtin name(args)` when the built-in returns a value), e.g.
+`h = call builtin alloc('next, "next,val")`, `call builtin write(h, 'val, 41)`,
+`v = call builtin read(h, 'val)`, `call builtin drop(h)`, `n = call builtin len(a)`.
+A built-in is also a **first-class value**: `op = builtin drop; call *op(h)` —
+the call is statically checked against the built-in's registry signature.
+`goto`, `ret` and `call` stay special control-flow instructions. A state may
+declare its **entry-interface signature** in its header —
+`state 'mid(n: int, acc: int) { … }` — and every `goto('mid, …)` is then
+checked against it: explicit lists and `@` must match exactly (arity, kinds,
+sorts), while `*` requires all declared params to be present (extra
+variables are tolerated). See `examples/call-builtin.lb`,
+`examples/state-signature.lb`, `examples/bad-state-signature.lb`,
+`examples/bad-builtin-kind.lb`.
+
 **Arrays:** `alloc(a, [int; 4])` allocates a fixed-size array. Indices must be
 `int` (literals or variables); literal indices are bounds-checked statically and
 all indices are checked by the runtime matcher, so out-of-bounds access cannot
@@ -356,6 +373,10 @@ explicit `inv:` overrides the inference.
 | `examples/bad-goto-star-mix.lb` | **parse error (§9.7)**: `goto(work, *, n)` — `*` must stand alone |
 | `examples/goto-at.lb` | **§9.7 sugar**: `goto(mid2, @)` forwards the same entry interface the current state was entered with |
 | `examples/bad-goto-at-mix.lb` | **parse error (§9.7)**: `goto(work, @, n)` — `@` must stand alone |
+| `examples/call-builtin.lb` | **§9.9**: built-ins callable via `call builtin name(…)` and as first-class values (`op = builtin drop; call *op(h)`) |
+| `examples/state-signature.lb` | **§9.9**: `state 'mid(n: int, acc: int)` entry-interface signature checked at every `goto('mid, …)` |
+| `examples/bad-state-signature.lb` | **rejected statically (§9.9)**: `goto` passes a string where the state signature declares `int` |
+| `examples/bad-builtin-kind.lb` | **rejected statically (§9.9)**: `call *x` where `x` holds an int, not a callable |
 
 ## Architecture
 

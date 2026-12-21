@@ -297,6 +297,254 @@ fn desugar_rule_ops_sites(
     rules
 }
 
+/// §9.9: lower `call(builtin:name, args)` into the historical dedicated op.
+/// The parser emits built-in calls with the name `builtin:<name>`; here they
+/// become the same `Op` the old surface syntax produced, so the checker,
+/// compile and runner see an unchanged IR. `call *x` with a `builtin` value
+/// is left alone — the runner dispatches it through the same ops at runtime.
+fn lower_builtin_calls(ops: &mut [Op]) {
+    fn lower(ops: &mut [Op]) {
+        for op in ops.iter_mut() {
+            match op {
+                Op::Call { name, args, dst } if name.starts_with("builtin:") => {
+                    let bname = &name["builtin:".len()..];
+                    let b =
+                        crate::builtins::lookup(bname).expect("parser validated the builtin name");
+                    let mut args = std::mem::take(args);
+                    let dst = dst.take();
+                    *op = builtin_call_op(b, &mut args, dst);
+                }
+                Op::If { then, els, .. } => {
+                    lower(then);
+                    lower(els);
+                }
+                Op::While { body, .. } => lower(body),
+                Op::Match { arms, .. } => {
+                    for (_, body) in arms.iter_mut() {
+                        lower(body);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    lower(ops);
+}
+
+/// Build the historical op for one built-in call. `args` are consumed.
+/// §9.9: also used by the runner to execute `call *x` where `x` holds a
+/// `Value::Builtin`.
+pub fn builtin_call_op(
+    b: crate::builtins::Builtin,
+    args: &mut Vec<Arg>,
+    dst: Option<String>,
+) -> Op {
+    use crate::builtins::Builtin as B;
+    // helper: pop a variable argument
+    let var = |args: &mut Vec<Arg>| -> String {
+        match args.remove(0) {
+            Arg::Var(v) => v,
+            other => panic!("builtin call arg must be a variable, got {other:?}"),
+        }
+    };
+    let lit = |args: &mut Vec<Arg>| -> Value {
+        match args.remove(0) {
+            Arg::Lit(v) => v,
+            other => panic!("builtin call arg must be a literal, got {other:?}"),
+        }
+    };
+    // field path argument: a 'sym or "string" literal naming the path
+    let path_lit = |args: &mut Vec<Arg>| -> String {
+        match lit(args) {
+            Value::Sym(p) | Value::Str(p) => p,
+            other => panic!("path argument must be a 'sym or \"string\", got {other:?}"),
+        }
+    };
+    // array index argument: an int literal or a variable
+    let index_arg = |args: &mut Vec<Arg>| -> crate::ast::Index {
+        match args.remove(0) {
+            Arg::Lit(Value::Int(i)) => crate::ast::Index::Lit(i),
+            Arg::Var(v) => crate::ast::Index::Var(v),
+            other => panic!("array index must be an int literal or var, got {other:?}"),
+        }
+    };
+    match b {
+        B::Alloc => {
+            // §9.9: the destination may be given as the first argument
+            // (`call builtin alloc(x, T)`) or bound via `x = call builtin
+            // alloc(T)` (dst). Support both: if the first arg is a literal
+            // descriptor and dst is Some, dst is the destination.
+            let (v, desc) = match args.first() {
+                Some(Arg::Var(_)) => (var(args), lit(args)),
+                _ => {
+                    let d = dst.clone().expect("alloc needs a destination var");
+                    (d, lit(args))
+                }
+            };
+            let _ = dst;
+            match desc {
+                Value::Sym(t) => Op::AllocTyped(v, t),
+                Value::Str(s) if s.starts_with('[') => {
+                    // array descriptor "[elem; n]" — re-lexed into a FieldSort
+                    match parse_array_desc(&s) {
+                        Some(sort) => Op::AllocArray(v, sort),
+                        None => Op::Alloc2(v, vec![s]),
+                    }
+                }
+                Value::Str(shape) => {
+                    // anonymous shape descriptor "f1,f2,…"
+                    let fields: Vec<String> =
+                        shape.split(',').map(|s| s.trim().to_string()).collect();
+                    Op::Alloc2(v, fields)
+                }
+                other => {
+                    panic!("alloc descriptor must be a type sym or shape string, got {other:?}")
+                }
+            }
+        }
+        B::Borrow => Op::Borrow(var(args), var(args)),
+        B::Read => {
+            // read(obj, path) with dst, or read(dst, obj, path)
+            let (d, obj, path) = match args.first() {
+                Some(Arg::Var(_)) if args.len() == 3 => {
+                    let d = var(args);
+                    let obj = var(args);
+                    let path = path_lit(args);
+                    (d, obj, path)
+                }
+                _ => {
+                    let d = dst.clone().expect("read needs a destination var");
+                    let obj = var(args);
+                    let path = path_lit(args);
+                    (d, obj, path)
+                }
+            };
+            let _ = dst;
+            Op::Read(d, obj, path)
+        }
+        B::Write => {
+            let obj = var(args);
+            let path = path_lit(args);
+            match args.remove(0) {
+                Arg::Var(src) => Op::Write(obj, path, src),
+                Arg::Lit(Value::Null) => Op::WriteNull(obj, path),
+                Arg::Lit(v) => Op::WriteLit(obj, path, v),
+                other => panic!("write value must be a var or literal, got {other:?}"),
+            }
+        }
+        B::WriteNull => {
+            let obj = var(args);
+            let path = path_lit(args);
+            Op::WriteNull(obj, path)
+        }
+        B::Move => {
+            // move(src) with dst, or move(dst, src). A const-to-const copy
+            // (`dst = move src` where src is a value var) lowers to Set.
+            if args.len() == 1 {
+                let d = dst.clone().expect("move needs a destination var");
+                let src = var(args);
+                Op::Copy(d, src)
+            } else {
+                let d = var(args);
+                let src = var(args);
+                if args.is_empty() {
+                    Op::Copy(d, src)
+                } else {
+                    Op::Move(d, src)
+                }
+            }
+        }
+        B::MoveField => {
+            let (d, obj, path) = match args.first() {
+                Some(Arg::Var(_)) if args.len() == 3 => {
+                    let d = var(args);
+                    let obj = var(args);
+                    let path = path_lit(args);
+                    (d, obj, path)
+                }
+                _ => {
+                    let d = dst.clone().expect("move_field needs a destination var");
+                    let obj = var(args);
+                    let path = path_lit(args);
+                    (d, obj, path)
+                }
+            };
+            let _ = dst;
+            Op::MoveField(d, obj, path)
+        }
+        B::Drop => Op::Drop(var(args)),
+        B::Len => {
+            // len(arr) with dst, or len(dst, arr)
+            if args.len() == 1 {
+                let d = dst.clone().expect("len needs a destination var");
+                let arr = var(args);
+                Op::ArrayLen { dst: d, arr }
+            } else {
+                let d = var(args);
+                let arr = var(args);
+                Op::ArrayLen { dst: d, arr }
+            }
+        }
+        B::ArrayRead => {
+            // array_read(arr, idx) with dst, or array_read(dst, arr, idx)
+            let (d, arr, idx) = if args.len() == 2 {
+                let d = dst.clone().expect("array_read needs a destination var");
+                let arr = var(args);
+                let idx = index_arg(args);
+                (d, arr, idx)
+            } else {
+                let d = var(args);
+                let arr = var(args);
+                let idx = index_arg(args);
+                (d, arr, idx)
+            };
+            let _ = dst;
+            Op::ArrayRead { dst: d, arr, idx }
+        }
+        B::ArrayWrite => {
+            let arr = var(args);
+            let idx = index_arg(args);
+            match args.remove(0) {
+                Arg::Var(src) => Op::ArrayWrite { arr, idx, src },
+                Arg::Lit(Value::Null) => Op::ArrayWriteNull { arr, idx },
+                Arg::Lit(v) => Op::ArrayWriteLit { arr, idx, val: v },
+                other => panic!("array value must be a var or literal, got {other:?}"),
+            }
+        }
+        B::Add => {
+            // add(rhs) with dst, or add(dst, rhs)
+            let d = if args.len() == 1 {
+                dst.clone().expect("add needs a destination var")
+            } else {
+                var(args)
+            };
+            let _ = dst;
+            match args.remove(0) {
+                Arg::Lit(v) => Op::Add(d, v),
+                Arg::Var(src) => Op::AddVar(d, src),
+                other => panic!("add rhs must be a var or literal, got {other:?}"),
+            }
+        }
+    }
+}
+
+/// Parse an array descriptor string `[elem; n]` back into a FieldSort.
+fn parse_array_desc(s: &str) -> Option<crate::ast::FieldSort> {
+    let inner = s.strip_prefix('[')?.strip_suffix(']')?;
+    let (elem, n) = inner.split_once(';')?;
+    let n: usize = n.trim().parse().ok()?;
+    let elem = match elem.trim() {
+        "int" => crate::ast::FieldSort::Int,
+        "float" => crate::ast::FieldSort::Float,
+        "string" | "str" => crate::ast::FieldSort::Str,
+        "bool" => crate::ast::FieldSort::Bool,
+        "sym" => crate::ast::FieldSort::Sym,
+        t if t.starts_with('@') => crate::ast::FieldSort::Ptr(t[1..].to_string()),
+        _ => return None,
+    };
+    Some(crate::ast::FieldSort::Array(Box::new(elem), n))
+}
+
 pub fn desugar(program: &Program) -> Program {
     let mut out = Vec::new();
     let mut match_sites: Vec<MatchSite> = Vec::new();
@@ -359,9 +607,11 @@ pub fn desugar(program: &Program) -> Program {
     let mut prog = program.clone();
     for r in &mut prog.rules {
         rewrite_allocs(&mut r.effect, &type_names, &ctors);
+        lower_builtin_calls(&mut r.effect);
     }
     for f in &mut prog.fns {
         rewrite_allocs(&mut f.body, &type_names, &ctors);
+        lower_builtin_calls(&mut f.body);
     }
     let program = &prog;
     // v0.2.2: `start` is required (enforced by the parser) — no implicit
@@ -489,6 +739,7 @@ pub fn desugar(program: &Program) -> Program {
         paths: program.paths.clone(),
         path_uses: program.path_uses.clone(),
         label_owner,
+        state_sigs: program.state_sigs.clone(),
     };
     infer_inv(p)
 }

@@ -129,6 +129,7 @@ fn lex(src: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
                     "path" => Some("path"),
                     "on" => Some("on"),
                     "use" => Some("use"),
+                    "builtin" => Some("builtin"),
                     _ => None,
                 };
                 match s.as_str() {
@@ -342,9 +343,13 @@ type PResult<T> = Result<T, String>;
 
 /// Result of parsing one `state` declaration.
 struct StateDecl {
+    /// State label (without the leading `'`).
+    name: String,
     rules: Vec<Rule>,
     priority: Option<(String, Vec<String>)>,
     uses: Vec<PathUse>,
+    /// §9.9: entry-interface signature from `state 'name(p: T, …) { … }`.
+    sig: Option<crate::ast::FnSig>,
 }
 
 impl Parser {
@@ -415,6 +420,10 @@ impl Parser {
         let loc = self.loc();
         match self.next() {
             Tok::Ident(s) => Ok(s),
+            // §9.9: `builtin` is a keyword, but as a call target name
+            // (`call(builtin alloc, …)`) it must be accepted where an
+            // identifier is expected right after `builtin`.
+            Tok::Kw("builtin") => Ok("builtin".to_string()),
             t => Err(self.err_at(&loc, format!("expected identifier, got {}", tok_desc(&t)))),
         }
     }
@@ -437,6 +446,8 @@ impl Parser {
         let mut priorities = Vec::new();
         let mut paths = Vec::new();
         let mut path_uses = Vec::new();
+        // §9.9: `state 'name(params) { … }` entry-interface signatures.
+        let mut state_sigs = Vec::new();
         while !matches!(self.peek(), Tok::Eof) {
             if matches!(self.peek(), Tok::Kw("fn")) {
                 fns.push(self.parse_fn_decl()?);
@@ -451,6 +462,9 @@ impl Parser {
                     priorities.push(prio);
                 }
                 path_uses.extend(state.uses);
+                if let Some(sig) = state.sig {
+                    state_sigs.push((state.name, sig));
+                }
             } else {
                 return Err(self.err(format!(
                     "expected 'fn', 'type', 'path' or 'state' declaration, got {}",
@@ -477,12 +491,36 @@ impl Parser {
             path_uses,
             // filled by sugar::desugar (§9.7 scope owners)
             label_owner: Vec::new(),
+            // §9.9: collected from `state 'name(params) { … }` headers
+            state_sigs,
         })
     }
 
     fn parse_state_decl(&mut self) -> PResult<StateDecl> {
         self.next(); // Ident("state")
         let label = self.state_name()?;
+        // §9.9: optional entry-interface signature `state 'name(p: T, …)`.
+        let sig = if matches!(self.peek(), Tok::Punct('(')) {
+            self.next();
+            let mut params = Vec::new();
+            if !matches!(self.peek(), Tok::Punct(')')) {
+                loop {
+                    let pname = self.ident()?;
+                    self.eat_punct(':')?;
+                    let (kind, sort) = self.parse_fn_type()?;
+                    params.push((pname, kind, sort));
+                    if matches!(self.peek(), Tok::Punct(',')) {
+                        self.next();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            self.eat_punct(')')?;
+            Some(crate::ast::FnSig { params, ret: None })
+        } else {
+            None
+        };
         let mut uses = Vec::new();
         if matches!(self.peek(), Tok::Punct('[')) {
             self.next();
@@ -526,9 +564,11 @@ impl Parser {
             }
         }
         Ok(StateDecl {
+            name: label,
             rules,
             priority,
             uses,
+            sig,
         })
     }
 
@@ -779,12 +819,16 @@ impl Parser {
             | Tok::Bool(_)
             | Tok::Sym(_)
             | Tok::Label(_)
-            | Tok::Kw("fn") => Arg::Lit(self.parse_value()?),
+            | Tok::Kw("fn")
+            | Tok::Kw("builtin")
+            | Tok::Kw("null") => Arg::Lit(self.parse_value()?),
             _ => Arg::Var(self.ident()?),
         })
     }
 
     /// Shared `call` parser: `call(f, args)`, `call f(args)`, `call *x(args)`.
+    /// §9.9: the direct target may also be a built-in name
+    /// (`call(alloc, T)` / `call drop(x)`), parsed via `builtin`.
     fn parse_call_tail(&mut self) -> PResult<(bool, String, Vec<Arg>)> {
         let indirect = if matches!(self.peek(), Tok::Punct('*')) {
             self.next();
@@ -792,6 +836,62 @@ impl Parser {
         } else {
             false
         };
+        // §9.9: `call builtin name(args)` / `call(builtin name, args)` —
+        // the built-in as a direct target. The name after `builtin` may be
+        // any identifier (validated against the registry below).
+        if !indirect && matches!(self.peek(), Tok::Kw("builtin")) {
+            self.next();
+            let name = match self.next() {
+                Tok::Ident(s) => s,
+                Tok::Kw(k) => k.to_string(), // built-in names that are keywords
+                t => {
+                    let loc = self.loc();
+                    return Err(self.err_at(
+                        &loc,
+                        format!(
+                            "expected a builtin name after 'builtin', got {}",
+                            tok_desc(&t)
+                        ),
+                    ));
+                }
+            };
+            if crate::builtins::lookup(&name).is_none() {
+                let known: Vec<&str> = crate::builtins::ALL.iter().map(|b| b.name()).collect();
+                return Err(self.err(format!(
+                    "unknown builtin '{name}' — known builtins: {}",
+                    known.join(", ")
+                )));
+            }
+            let mut args = Vec::new();
+            // `call builtin name(args)` or `call(builtin name, args)`
+            if matches!(self.peek(), Tok::Punct('(')) {
+                self.next();
+                if !matches!(self.peek(), Tok::Punct(')')) {
+                    loop {
+                        args.push(self.parse_arg()?);
+                        if matches!(self.peek(), Tok::Punct(',')) {
+                            self.next();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                self.eat_punct(')')?;
+            } else if matches!(self.peek(), Tok::Punct(',')) {
+                // name was inside the call parens: `call(builtin name, args…)`
+                self.next();
+                loop {
+                    args.push(self.parse_arg()?);
+                    if matches!(self.peek(), Tok::Punct(',')) {
+                        self.next();
+                    } else {
+                        break;
+                    }
+                }
+                self.eat_punct(')')?;
+            }
+            return Ok((false, format!("builtin:{name}"), args));
+        }
         // Old-style `call(f, args)` keeps the name inside the parentheses.
         let in_parens = matches!(self.peek(), Tok::Punct('('));
         if in_parens {
@@ -1051,15 +1151,42 @@ impl Parser {
             Tok::Bool(b) => Ok(Value::Bool(b)),
             Tok::Sym(s) => Ok(Value::Sym(s)),
             Tok::Label(l) => Ok(Value::Label(l)),
+            // §9.9: `null` as a call argument (e.g. array_write(…, null))
+            Tok::Kw("null") => Ok(Value::Null),
             // `fn name` as a value literal → first-class function
             Tok::Kw("fn") => {
                 let n = self.ident()?;
                 Ok(Value::Fn(n))
             }
+            // §9.9: `builtin name` as a value literal → first-class built-in
+            Tok::Kw("builtin") => {
+                // the built-in name may itself be a keyword (alloc, drop, …)
+                let n = match self.next() {
+                    Tok::Ident(s) => s,
+                    Tok::Kw(k) => k.to_string(),
+                    t => {
+                        return Err(self.err_at(
+                            &loc,
+                            format!("expected a builtin name after 'builtin', got {}", tok_desc(&t)),
+                        ));
+                    }
+                };
+                if crate::builtins::lookup(&n).is_none() {
+                    let known: Vec<&str> = crate::builtins::ALL.iter().map(|b| b.name()).collect();
+                    return Err(self.err_at(
+                        &loc,
+                        format!(
+                            "unknown builtin '{n}' — known builtins: {}",
+                            known.join(", ")
+                        ),
+                    ));
+                }
+                Ok(Value::Builtin(n))
+            }
             t => Err(self.err_at(
                 &loc,
                 format!(
-                    "expected a value literal (int, float, string, bool, 'sym, @label or fn name), got {}",
+                    "expected a value literal (int, float, string, bool, 'sym, @label, fn name or builtin name), got {}",
                     tok_desc(&t)
                 ),
             )),
@@ -1337,6 +1464,13 @@ impl Parser {
                         args,
                         dst: None,
                     })
+                } else if let Some(bname) = name.strip_prefix("builtin:") {
+                    // §9.9: direct built-in call — lower immediately to the
+                    // historical op (the desugarer would do the same).
+                    let b =
+                        crate::builtins::lookup(bname).expect("parser validated the builtin name");
+                    let mut args = args;
+                    Ok(crate::sugar::builtin_call_op(b, &mut args, None))
                 } else {
                     Ok(Op::Call {
                         name,
@@ -1503,6 +1637,22 @@ impl Parser {
                                         args,
                                         dst: Some(dst),
                                     })
+                                } else if let Some(bname) = name.strip_prefix("builtin:") {
+                                    // §9.9: `dst = call(builtin name, …)` —
+                                    // lower to the historical op with dst.
+                                    let b = crate::builtins::lookup(bname)
+                                        .expect("parser validated the builtin name");
+                                    let mut args = args;
+                                    let op = crate::sugar::builtin_call_op(
+                                        b,
+                                        &mut args,
+                                        Some(dst.clone()),
+                                    );
+                                    // builtins that don't produce a value keep
+                                    // dst unused; emulate `dst = unit` by
+                                    // ignoring (the checker rejects dst on
+                                    // unit-returning builtins).
+                                    Ok(op)
                                 } else {
                                     Ok(Op::Call {
                                         name,
@@ -1522,7 +1672,14 @@ impl Parser {
                                     Ok(Op::Move(dst, src))
                                 }
                             }
-                            Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::Bool(_) | Tok::Sym(_) | Tok::Label(_) | Tok::Kw("fn") => {
+                            Tok::Int(_)
+                            | Tok::Float(_)
+                            | Tok::Str(_)
+                            | Tok::Bool(_)
+                            | Tok::Sym(_)
+                            | Tok::Label(_)
+                            | Tok::Kw("fn")
+                            | Tok::Kw("builtin") => {
                                 Ok(Op::Set(dst, self.parse_value()?))
                             }
                             Tok::Kw("len") => {
@@ -1542,7 +1699,12 @@ impl Parser {
                                     let f = self.parse_path_tail()?;
                                     Ok(Op::Read(dst, src, f))
                                 } else {
-                                    Ok(Op::Move(dst, src))
+                                    // plain `dst = src` is a VALUE copy, not an
+                                    // ownership move — `move` is only for own
+                                    // handles (the checker rejects Move on const
+                                    // vars). §9.9: builtin move lowers to Copy for
+                                    // value vars.
+                                    Ok(Op::Copy(dst, src))
                                 }
                             }
                             Tok::Punct('&') => {
@@ -1937,5 +2099,54 @@ mod tests {
         assert!(err.contains("must live in state"), "{err}");
         // the canonical form parses
         assert!(parse("state 'start { rule start { goto(end) } }\n").is_ok());
+    }
+
+    #[test]
+    fn state_header_parses_entry_signature() {
+        // §9.9: `state 'mid(n: int, acc: int) { … }` records a FnSig
+        let p = parse(
+            "state 'start { rule start { n = 1; acc = 0; goto(mid, n, acc) } }\n\nstate 'mid(n: int, acc: own) { rule mid { goto(end) } }\n",
+        )
+        .unwrap();
+        let sig = p.state_sig("mid").expect("state 'mid has a signature");
+        assert_eq!(sig.params.len(), 2);
+        assert_eq!(sig.params[0].0, "n");
+        assert_eq!(sig.params[0].1, VarKind::Const);
+        assert_eq!(sig.params[0].2, Some(Sort::Int));
+        assert_eq!(sig.params[1].0, "acc");
+        assert_eq!(sig.params[1].1, VarKind::Own);
+        assert!(p.state_sig("start").is_none());
+    }
+
+    #[test]
+    fn builtin_value_and_builtin_call_parse() {
+        // §9.9: `op = builtin drop` → Set("op", Builtin("drop"))
+        let p = parse("state 'start { rule start { op = builtin drop; goto(end) } }\n").unwrap();
+        assert!(
+            p.rules[0]
+                .effect
+                .iter()
+                .any(|op| matches!(op, Op::Set(v, Value::Builtin(b)) if v == "op" && b == "drop"))
+        );
+        // unknown builtin name is a parse error
+        assert!(parse("state 'start { rule start { op = builtin nope; goto(end) } }\n").is_err());
+        // §9.9: `call builtin name(args)` lowers to the historical op —
+        // note: `parse` returns the RAW program; lowering happens in
+        // sugar::desugar, so run it through desugar here.
+        let p = crate::sugar::desugar(
+            &parse("state 'start { rule start { h = call builtin alloc('v, \"v\"); call builtin drop(h); goto(end) } }\n")
+                .unwrap(),
+        );
+        assert!(
+            p.rules[0]
+                .effect
+                .iter()
+                .any(|op| matches!(op, Op::Drop(x) if x == "h"))
+        );
+        assert!(
+            p.rules[0].effect.iter().any(
+                |op| matches!(op, Op::Alloc2(v, fs) if v == "h" && fs == &vec!["v".to_string()])
+            )
+        );
     }
 }

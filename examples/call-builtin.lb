@@ -1,0 +1,19 @@
+// POSITIVE (§9.9): the function-like instructions are also built-in
+// functions callable through `call builtin <name>(…)`, and a built-in can
+// be held as a first-class value (`op = builtin drop; call *op(h)`).
+// Here we allocate, write/read a field, add, and drop — all via built-in
+// calls. acc ends at 41 + 1 = 42.
+
+state 'start {
+  rule start {
+    h = call builtin alloc('next, "next,val");
+    call builtin write(h, 'val, 41);
+    v = call builtin read(h, 'val);
+    call builtin add(v, 1);
+    acc = v;
+    op = builtin drop;
+    call *op(h);
+    goto(end, acc)
+  }
+
+}

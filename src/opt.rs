@@ -282,6 +282,7 @@ mod tests {
             paths: vec![],
             path_uses: vec![],
             label_owner: vec![],
+            state_sigs: vec![],
         }
     }
 

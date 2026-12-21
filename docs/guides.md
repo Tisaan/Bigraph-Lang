@@ -245,8 +245,16 @@ state 'after {
 
 Functions are independent of rules (no `at()` precondition). Calls pass
 arguments and bind results (`dst = call(...)`); `ret v` returns to the caller.
-`call *x` dispatches through a typed function value. See
+`call *x` dispatches through a typed callable value. See
 `examples/call-and-labels.lb`, `examples/fn-value.lb`.
+
+§9.9 (v0.2.4): the function-like instructions are also **built-ins** callable
+the same way — `h = call builtin alloc('next, "next,val")`,
+`call builtin write(h, 'val, 41)`, `v = call builtin read(h, 'val)`,
+`call builtin drop(h)` — and a built-in can be held as a first-class value:
+`op = builtin drop; call *op(h)`. A state may declare its entry-interface
+signature, `state 'mid(n: int, acc: int) { … }`, which every `goto('mid, …)`
+is checked against (see `examples/call-builtin.lb`, `examples/state-signature.lb`).
 
 ## 9. Control flow with `if` / `while` sugar
 

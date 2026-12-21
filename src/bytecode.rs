@@ -75,6 +75,8 @@ pub enum Ins {
     WriteLit(u32, u32, Value), // dst, path id, lit
     WriteNull(u32, u32),       // dst, path id
     Move(u32, u32),            // dst, src
+    /// §9.9: value copy `dst = move src` on a const var (from builtin move).
+    Copy(u32, u32), // dst, src
     MoveField(u32, u32, u32),  // dst, src, path id
     Drop(u32),
     Set(u32, Value),
@@ -272,6 +274,7 @@ fn lower_op(op: &Op, low: &mut Lower) -> Ins {
         Op::WriteLit(dst, f, val) => Ins::WriteLit(low.var(dst), low.path(f), val.clone()),
         Op::WriteNull(dst, f) => Ins::WriteNull(low.var(dst), low.path(f)),
         Op::Move(dst, src) => Ins::Move(low.var(dst), low.var(src)),
+        Op::Copy(dst, src) => Ins::Copy(low.var(dst), low.var(src)),
         Op::MoveField(dst, src, path) => Ins::MoveField(low.var(dst), low.var(src), low.path(path)),
         Op::Drop(x) => Ins::Drop(low.var(x)),
         Op::Set(v, val) => Ins::Set(low.var(v), val.clone()),
@@ -447,6 +450,7 @@ pub fn op_to_ast(i: &Ins) -> Op {
         Ins::WriteLit(d, p, v) => Op::WriteLit(sym::name(*d), sym::name(*p), v.clone()),
         Ins::WriteNull(d, p) => Op::WriteNull(sym::name(*d), sym::name(*p)),
         Ins::Move(d, s) => Op::Move(sym::name(*d), sym::name(*s)),
+        Ins::Copy(d, s) => Op::Copy(sym::name(*d), sym::name(*s)),
         Ins::MoveField(d, s, p) => Op::MoveField(sym::name(*d), sym::name(*s), sym::name(*p)),
         Ins::Drop(x) => Op::Drop(sym::name(*x)),
         Ins::Set(v, val) => Op::Set(sym::name(*v), val.clone()),

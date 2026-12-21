@@ -1,0 +1,11 @@
+// NEGATIVE (§9.9): `call *x` where x holds an int, not a callable —
+// assign it with `x = fn name` or `x = builtin name` first.
+
+state 'start {
+  rule start {
+    x = 1;
+    call *x(2);
+    goto(end)
+  }
+
+}

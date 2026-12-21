@@ -137,6 +137,20 @@ goto(work, @)       // sugar: the same entry interface this state was entered wi
   (the abstract summary is projected onto the interface), so the static
   analysis matches the runtime scoping exactly.
 
+## 5d. Built-ins as callables and state signatures (§9.9)
+
+The function-like instructions (`alloc`, `borrow`, `move`, `drop`, `len`, …)
+are also **built-in functions** with a static signature in the registry
+(`src/builtins.rs`): `call builtin drop(h)`, `h = call builtin alloc('v, "v")`.
+They lower to the *same* internal ops as the dedicated syntax, so the §2
+exact-link drop rule and ownership transfer are unchanged — calling
+`builtin drop` on a borrowed handle is refused exactly like `drop(x)`.
+A built-in is also a first-class value (`op = builtin drop; call *op(h)`),
+checked against the registry signature. A state may declare its entry
+interface (`state 'mid(n: int, acc: int)`); every `goto('mid, …)` is then
+checked against it, so a mismatched interface is a compile error rather than
+a scope violation discovered later.
+
 ## 5c. One variable, one sort (§9.8)
 
 The sort lattice (§4) used to *degrade* silently: a var that was string on one

@@ -713,7 +713,7 @@ impl Runner {
                         .heap
                         .borrow(to, from)
                         .map_err(|e| format!("call({fname}): argument '{}': {e}", sym::name(*v)))?,
-                    VarKind::Const | VarKind::Label | VarKind::Fn => {
+                    VarKind::Const | VarKind::Label | VarKind::Fn | VarKind::Builtin => {
                         if let Some(v) = self.heap.get_value(from).cloned() {
                             self.heap.set_value(to, v);
                         }
@@ -898,21 +898,48 @@ impl Runner {
             Ins::CallVar { var, args, dst } => {
                 let n = self.var_num(*var);
                 let vn = sym::name(*var);
-                let fname = match self.heap.get_value(n) {
-                    Some(Value::Fn(f)) => f.clone(),
+                match self.heap.get_value(n) {
+                    Some(Value::Fn(f)) => {
+                        let fname = f.clone();
+                        self.do_call(&fname, args, dst, rule_name_id, next_pc, index)?;
+                    }
+                    // §9.9: a first-class built-in value — run it as the
+                    // equivalent historical op, in the CURRENT frame (no
+                    // call frame: built-ins are not user fns).
+                    Some(Value::Builtin(b)) => {
+                        let builtin = crate::builtins::lookup(b)
+                            .ok_or_else(|| format!("call *{vn}: unknown builtin '{b}'"))?;
+                        // convert interned args back to AST args, build the
+                        // historical op, re-lower it and run it in place
+                        let mut ast_args: Vec<crate::ast::Arg> = args
+                            .iter()
+                            .map(|a| match a {
+                                ArgI::Var(v) => crate::ast::Arg::Var(sym::name(*v)),
+                                ArgI::Lit(v) => crate::ast::Arg::Lit(v.clone()),
+                                ArgI::All => crate::ast::Arg::All,
+                                ArgI::SameAsEntry => crate::ast::Arg::SameAsEntry,
+                            })
+                            .collect();
+                        let op = crate::sugar::builtin_call_op(
+                            builtin,
+                            &mut ast_args,
+                            dst.map(sym::name),
+                        );
+                        let ins = crate::bytecode::lower_op_shim(&op);
+                        self.exec_ins(&ins, bc, index, rule_name_id, next_pc)?;
+                    }
                     Some(other) => {
                         return Err(format!(
-                            "call *{vn}: {vn} holds {other:?} ({}), not a fn value — assign it with '{vn} = fn name' first",
+                            "call *{vn}: {vn} holds {other:?} ({}), not a callable — assign it with '{vn} = fn name' or '{vn} = builtin name' first",
                             other.sort_name()
                         ));
                     }
                     None => {
                         return Err(format!(
-                            "call *{vn}: {vn} has no value — assign it with '{vn} = fn name' first"
+                            "call *{vn}: {vn} has no value — assign it with '{vn} = fn name' or '{vn} = builtin name' first"
                         ));
                     }
-                };
-                self.do_call(&fname, args, dst, rule_name_id, next_pc, index)?;
+                }
             }
             Ins::Ret(rv) => self.do_ret(rv, index, next_pc)?,
             Ins::Alloc2(v, fields) => {
@@ -1204,6 +1231,14 @@ impl Runner {
                 let sn = self.var_num(*src);
                 let dn = self.var_num(*dst);
                 self.heap.rewire_own(sn, dn);
+            }
+            Ins::Copy(dst, src) => {
+                // §9.9: value copy — copy the value, leave the source var
+                let sn = self.var_num(*src);
+                let dn = self.var_num(*dst);
+                if let Some(v) = self.heap.get_value(sn).cloned() {
+                    self.heap.set_value(dn, v);
+                }
             }
             Ins::MoveField(dst, src, path) => {
                 let sn = self.var_num(*src);
@@ -1899,5 +1934,68 @@ state 'work {
             e.contains("at pc=(start,2) in rule 'start' op Drop(\"h\"):"),
             "{e}"
         );
+    }
+    #[test]
+    fn builtin_calls_and_builtin_values_run() {
+        // §9.9: alloc/write/read/add via `call builtin …`, then `call *op(h)`
+        // with op = builtin drop. acc = 41 + 1 = 42, h dropped.
+        let (res, r) = run_src(
+            r#"state 'start {
+  rule start {
+    h = call builtin alloc('next, "next,val");
+    call builtin write(h, 'val, 41);
+    v = call builtin read(h, 'val);
+    call builtin add(v, 1);
+    acc = v;
+    op = builtin drop;
+    call *op(h);
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert!(res.expect("runs").starts_with("halted at"), "must halt");
+        let acc_id = sym::intern("acc");
+        let acc = r
+            .vars
+            .iter()
+            .find(|((d, _, s), _)| *d == 0 && *s == acc_id)
+            .map(|(_, &n)| n)
+            .expect("acc set");
+        assert_eq!(r.heap.get_value(acc), Some(&Value::Int(42)));
+        // h was dropped: its own port is gone (no link), value cleared
+        let h_id = sym::intern("h");
+        let h = r
+            .vars
+            .iter()
+            .find(|((d, _, s), _)| *d == 0 && *s == h_id)
+            .map(|(_, &n)| n)
+            .expect("h var exists");
+        assert!(
+            r.heap.link_of(&crate::heap::Port::Own(h)).is_none(),
+            "dropped handle must have no own link"
+        );
+    }
+
+    #[test]
+    fn state_signature_runs_and_forwards() {
+        // §9.9: state signature + `goto(mid, @)` chain; acc = 3+2+1 = 6
+        let (res, _r) = run_src(
+            r#"state 'start {
+  rule start { n = 3; acc = 0; goto(mid, n, acc) }
+}
+state 'mid(n: int, acc: int) {
+  rule loop {
+    when (n > 0) =>
+    acc += n; n += -1; goto(mid, @)
+  }
+  rule fin {
+    when (n <= 0) =>
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert!(res.expect("runs").starts_with("halted at"), "must halt");
     }
 }

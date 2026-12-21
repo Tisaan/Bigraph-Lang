@@ -25,6 +25,20 @@ pub struct Program {
     /// they were generated from, and fn bodies (`__fn_*`) map to their
     /// reserved fn label. Not touched by desugaring of ops.
     pub label_owner: Vec<(String, String)>,
+    /// §9.9 (v0.2.4): declared entry-interface signature per state:
+    /// `state 'mid(n: int, acc: int) { … }`. A `goto('mid, …)` is checked
+    /// against the target state's signature when one is declared.
+    pub state_sigs: Vec<(String, FnSig)>,
+}
+
+impl Program {
+    /// §9.9: the declared signature of a state, if any.
+    pub fn state_sig(&self, state: &str) -> Option<&FnSig> {
+        self.state_sigs
+            .iter()
+            .find(|(s, _)| s == state)
+            .map(|(_, sig)| sig)
+    }
 }
 
 impl Program {
@@ -97,9 +111,11 @@ pub struct PathUse {
     pub path: String,
 }
 
-/// A function signature. Return type is explicit: `None` means unit, otherwise
-/// the kind plus the static sort of the returned value (for typed call results
-/// and dynamic calls through a function value).
+/// A callable signature (§9.9): shared by user `fn` declarations, built-in
+/// functions (`builtins::REGISTRY`) and declared state entry interfaces
+/// (`state 'mid(n: int, acc: int)`). Return type is explicit: `None` means
+/// unit, otherwise the kind plus the static sort of the returned value (for
+/// typed call results and dynamic calls through a callable value).
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnSig {
     /// parameter name, kind and (for value parameters) static sort
@@ -340,6 +356,8 @@ impl Sort {
             Value::Sym(_) => Sort::Sym,
             Value::Label(_) => Sort::Label,
             Value::Fn(_) => Sort::Fn,
+            Value::Builtin(_) => Sort::Fn, // callable, like a fn value
+            Value::Null => Sort::Top,
         }
     }
 
@@ -391,10 +409,17 @@ pub enum Value {
     Str(String),
     Bool(bool),
     Sym(String),
+    /// §9.9: null literal, usable as a call argument (e.g. `array_write`).
+    Null,
     /// First-class label: a jump target as a value (@name).
     Label(String),
     /// First-class function: a fn name as a value (`fn name`), called with `call *x`.
     Fn(String),
+    /// §9.9 (v0.2.4): first-class built-in: a built-in name as a value
+    /// (`builtin drop`), called with `call *x`. Built-ins carry a static
+    /// signature in `builtins::REGISTRY`, so `call *op` is checked even
+    /// when the target is chosen at runtime.
+    Builtin(String),
 }
 
 impl Value {
@@ -416,6 +441,8 @@ impl Value {
             Value::Sym(_) => "sym".into(),
             Value::Label(_) => "@label".into(),
             Value::Fn(_) => "fn".into(),
+            Value::Builtin(_) => "builtin".into(),
+            Value::Null => "null".into(),
         }
     }
 }
@@ -494,6 +521,8 @@ pub enum VarKind {
     Const,
     Label,
     Fn, // holds a first-class function (Value::Fn)
+    /// §9.9 (v0.2.4): holds a first-class built-in (Value::Builtin).
+    Builtin,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -555,12 +584,15 @@ pub enum Op {
         dst: String,
         arr: String,
     }, // n = len(a)
-    Borrow(String, String),            // y := &x
-    Read(String, String, String),      // y := x.field
+    Borrow(String, String),          // y := &x
+    Read(String, String, String),    // y := x.field
     Write(String, String, String), // x.field := y (data field, or pointer field if the type says @T)
     WriteLit(String, String, Value), // x.field := <literal> (sugar)
     WriteNull(String, String),     // x.field := null (pointer field)
-    Move(String, String),          // y := move x
+    Move(String, String),          // y := move x (own handle)
+    /// §9.9: `y = move x` where x is a value (const) var — a copy, not an
+    /// ownership move. Produced by `call builtin move` on value vars.
+    Copy(String, String), // y := x (value copy)
     MoveField(String, String, String), // y := move x.f.g — move out of a pointer field path
     Drop(String),
     Set(String, Value),

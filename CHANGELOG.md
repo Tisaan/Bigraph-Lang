@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.2.4 — 2026-12-21
+
+On top of 0.2.3 (state-scoped variables + `goto(*)`/`goto(@)` sugar):
+
+- **§9.9 uniform callable surface**: the function-like instructions (`alloc`,
+  `borrow`, `read`, `write`, `write_null`, `move`, `move_field`, `drop`, `len`,
+  `array_read`, `array_write`, `add`) are also **built-in functions** callable
+  via `call builtin name(args)` / `dst = call builtin name(args)`; the old
+  dedicated syntax remains as sugar and lowers to the same ops, so ownership /
+  exact-link drop semantics (§2) are unchanged.
+- **First-class built-ins**: `op = builtin drop` yields a `Value::Builtin`;
+  `call *op(h)` is statically checked against the built-in registry signature
+  (`src/builtins.rs`) and dispatched at runtime to the same op.
+- **State entry-interface signatures**: `state 'mid(n: int, acc: int) { … }`
+  declares the params every `goto('mid, …)` must supply — explicit lists and
+  `@` match exactly (arity + kinds + sorts), `*` requires all declared params
+  (extra vars tolerated). Checked in the checker's propagation loop.
+- `goto`, `ret`, `call` stay special control-flow instructions.
+- Plain `dst = src` on a value var is now a copy (`Op::Copy`), not an
+  ownership move.
+- New examples: `call-builtin.lb`, `state-signature.lb` (positive),
+  `bad-state-signature.lb`, `bad-builtin-kind.lb` (negative). New tests:
+  parser (state header sig, `builtin` value, builtin call lowering), checker
+  (goto-vs-signature, `call *builtin`), runner (end-to-end builtin calls).
+- Docs: §9.9 in the language reference, README. 89 unit tests.
+- Gates: fmt, clippy -D warnings, 89 tests, 6-case suite (debug + release),
+  45 examples (16 positive exit 0, 29 `bad-*` exit 1), links OK.
+
 ## 0.2.3 — 2026-12-21
 
 On top of 0.2.2 (state-centric syntax, named paths, required `rule start`):

@@ -1,0 +1,25 @@
+// POSITIVE (§9.9): a state may declare its entry-interface signature —
+// `state 'mid(n: int, acc: int)` — and every `goto('mid, …)` is checked
+// against it (arity, kinds, sorts). `*` and `@` must cover the declared
+// params too. acc ends at 3+2+1 = 6.
+
+state 'start {
+  rule start {
+    n = 3; acc = 0;
+    goto(mid, n, acc)
+  }
+
+}
+
+state 'mid(n: int, acc: int) {
+  rule loop {
+    when (n > 0) =>
+    acc += n; n += -1; goto(mid, @)
+  }
+
+  rule fin {
+    when (n <= 0) =>
+    goto(end, acc)
+  }
+
+}

@@ -254,6 +254,7 @@ fn effect_writes(effects: &[Op], vars: &mut HashSet<String>, fields: &mut HashSe
                 vars.insert(src.clone()); // src becomes null
             }
             Op::Set(v, _)
+            | Op::Copy(v, _)
             | Op::Add(v, _)
             | Op::AddFieldConst(v, _, _)
             | Op::AddVar(v, _)
@@ -321,7 +322,7 @@ fn transfer(program: &Program, effects: &[Op], facts: &mut Facts) -> Transfer {
             Op::Set(v, val) => {
                 facts.lit.insert(v.clone(), val.clone());
             }
-            Op::Move(dst, src) => {
+            Op::Move(dst, src) | Op::Copy(dst, src) => {
                 if let Some(v) = facts.lit.remove(src) {
                     facts.lit.insert(dst.clone(), v);
                 } else {

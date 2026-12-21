@@ -1,0 +1,17 @@
+// NEGATIVE (§9.9): `state 'mid(n: int, acc: int)` declares `acc: int`, but
+// 'start passes a string for acc — rejected statically at the goto.
+
+state 'start {
+  rule start {
+    n = 3; acc = "oops";
+    goto(mid, n, acc)
+  }
+
+}
+
+state 'mid(n: int, acc: int) {
+  rule mid {
+    goto(end)
+  }
+
+}

@@ -61,7 +61,9 @@ impl Summary {
         }
         let n = self.heap.fresh();
         self.vals.insert(name.to_string(), n);
-        self.kinds.insert(name.to_string(), kind);
+        // §9.9: never overwrite an existing kind (e.g. a builtin value var
+        // re-seen through a join) — keep the richer/first kind.
+        self.kinds.entry(name.to_string()).or_insert(kind);
         n
     }
 
@@ -344,6 +346,16 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
                 if target == real_entry {
                     continue;
                 }
+                // §9.9: if the target state declares an entry-interface
+                // signature `state 't(p: T, …)`, the goto's argument list is
+                // checked against it (exact for explicit lists and `@`; `*`
+                // requires all declared params present with matching kinds,
+                // extra vars are tolerated).
+                if let Some(sig) = program.state_sig(&target)
+                    && let Err(e) = check_goto_sig(&ctx, sig, args, &target)
+                {
+                    errors.push(format!("rule {} (at {label}): {e}", r.name));
+                }
                 let same_scope = program.scope_owner(&target) == cur_owner;
                 // §9.7: `goto('t, @)` forwards the interface the current state
                 // was ENTERED with — that is the incoming summary (in_sum),
@@ -427,6 +439,10 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
         ));
     }
 
+    // §9.9: the goto-signature check runs inside the fixpoint loop, so the
+    // same rule can report the same error on every iteration — dedupe.
+    errors.sort();
+    errors.dedup();
     if errors.is_empty() {
         Ok(())
     } else {
@@ -667,6 +683,107 @@ fn goto_targets(ops: &[Op]) -> Vec<String> {
 /// only the listed variables survive; everything else from the source state
 /// does not exist in the target scope. The abstract heap keeps only the vars
 /// that are passed (its per-var entries are filtered the same way).
+/// §9.9: check a `goto('t, args)` against the target state's declared
+/// entry-interface signature `state 't(p: T, …)`. Explicit lists and `@`
+/// must match the signature exactly (names in any order, arity + kind +
+/// sort); `*` requires every declared param to be present with a matching
+/// kind/sort but tolerates extra vars (it passes the whole scope).
+fn check_goto_sig(ctx: &Summary, sig: &FnSig, args: &[Arg], target: &str) -> Result<(), String> {
+    let all = args.iter().any(|a| matches!(a, Arg::All));
+    let same_as_entry = args.iter().any(|a| matches!(a, Arg::SameAsEntry));
+    if all || same_as_entry {
+        // `*` / `@`: every declared param must be available in the current
+        // state with a compatible kind (and sort when known).
+        for (pname, pkind, psort) in &sig.params {
+            let Some(k) = ctx.kinds.get(pname) else {
+                if all {
+                    return Err(format!(
+                        "goto('{target}, *): state '{target}' declares param '{pname}' but it is not defined in the current state (§9.9)"
+                    ));
+                }
+                continue; // `@` forwards the entry interface — already checked
+            };
+            if k != pkind {
+                return Err(format!(
+                    "goto('{target}, {}{}): param '{pname}' has kind {k:?}, state '{target}' declares {pkind:?} (§9.9)",
+                    if all { "*" } else { "@" },
+                    ""
+                ));
+            }
+            if let Some(want) = psort {
+                let got = ctx
+                    .sorts
+                    .get(pname)
+                    .copied()
+                    .or_else(|| ctx.lit.get(pname).map(Sort::of_value))
+                    .unwrap_or(Sort::Top);
+                if !sort_fits(*want, got) {
+                    return Err(format!(
+                        "goto('{target}, *): param '{pname}' has sort {}, state '{target}' declares {} (§9.9)",
+                        got.name(),
+                        want.name()
+                    ));
+                }
+            }
+        }
+        return Ok(());
+    }
+    // explicit list: arity must match exactly
+    let vars: Vec<&String> = args
+        .iter()
+        .filter_map(|a| match a {
+            Arg::Var(v) => Some(v),
+            _ => None,
+        })
+        .collect();
+    if vars.len() != sig.params.len() {
+        return Err(format!(
+            "goto('{target}', …): state '{target}' declares {} entry param(s) ({}), but the goto lists {} (§9.9)",
+            sig.params.len(),
+            sig.params
+                .iter()
+                .map(|(n, _, _)| n.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            vars.len()
+        ));
+    }
+    // each declared param must be passed with matching kind/sort
+    for (pname, pkind, psort) in &sig.params {
+        let Some(v) = vars.iter().find(|v| v.as_str() == pname) else {
+            return Err(format!(
+                "goto('{target}', …): state '{target}' declares param '{pname}' but the goto does not pass it (§9.9)"
+            ));
+        };
+        let Some(k) = ctx.kinds.get(*v) else {
+            return Err(format!(
+                "goto('{target}', …): passes '{v}' but '{v}' is not defined in the current state (§9.7/§9.9)"
+            ));
+        };
+        if k != pkind {
+            return Err(format!(
+                "goto('{target}', …): param '{v}' has kind {k:?}, state '{target}' declares '{pname}: {pkind:?}' (§9.9)"
+            ));
+        }
+        if let Some(want) = psort {
+            let got = ctx
+                .sorts
+                .get(*v)
+                .copied()
+                .or_else(|| ctx.lit.get(*v).map(Sort::of_value))
+                .unwrap_or(Sort::Top);
+            if !sort_fits(*want, got) {
+                return Err(format!(
+                    "goto('{target}', …): param '{v}' has sort {}, state '{target}' declares {} (§9.9)",
+                    got.name(),
+                    want.name()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn project_goto(ctx: &Summary, args: &[Arg]) -> Summary {
     // §9.7: `goto('state, *)` (Arg::All) passes the whole current scope.
     // (Arg::SameAsEntry is handled by the caller via in_sum, since the
@@ -872,6 +989,9 @@ fn seed_inv(ctx: &mut Summary, inv: &[InvConstraint]) {
                 VarKind::Fn => {
                     ctx.heap.frame_mut().consts.insert(n);
                 }
+                VarKind::Builtin => {
+                    ctx.heap.frame_mut().consts.insert(n);
+                }
             }
         }
     }
@@ -916,6 +1036,12 @@ fn seed_fn_params(ctx: &mut Summary, decl: &FnDecl) {
                 }
             }
             VarKind::Fn => {
+                ctx.heap.frame_mut().consts.insert(n);
+                if let Some(s) = sort {
+                    let _ = ctx.set_sort(name, *s);
+                }
+            }
+            VarKind::Builtin => {
                 ctx.heap.frame_mut().consts.insert(n);
                 if let Some(s) = sort {
                     let _ = ctx.set_sort(name, *s);
@@ -1151,6 +1277,8 @@ fn apply_call(
                 let have = match v {
                     Value::Label(_) => VarKind::Label,
                     Value::Fn(_) => VarKind::Fn,
+                    Value::Builtin(_) => VarKind::Builtin,
+                    Value::Null => VarKind::Const,
                     _ => VarKind::Const,
                 };
                 if have != *pkind {
@@ -1193,7 +1321,7 @@ fn apply_call(
                     VarKind::Ref => {
                         ctx.grades.insert(a.clone(), 2);
                     }
-                    VarKind::Const | VarKind::Label | VarKind::Fn => {
+                    VarKind::Const | VarKind::Label | VarKind::Fn | VarKind::Builtin => {
                         if let Some(want) = psort {
                             let got = ctx
                                 .sorts
@@ -1296,6 +1424,16 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                     };
                     apply_call(ctx, &decl.sig, args, dst, &format!("call *{var}"))
                 }
+                // §9.9: a first-class built-in value — checked against the
+                // built-in registry's static signature.
+                Some(Value::Builtin(b)) => {
+                    let Some(sig) = crate::builtins::sig_of(b) else {
+                        return Err(format!(
+                            "call *{var}: holds builtin '{b}' which is not registered"
+                        ));
+                    };
+                    apply_call(ctx, &sig, args, dst, &format!("call *{var}"))
+                }
                 // Target unknown: degrade all arguments and the result to ⊤,
                 // but do not reject — dynamic dispatch is intentionally allowed.
                 Some(_) | None => {
@@ -1316,8 +1454,20 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                     Ok(())
                 }
             },
+            // §9.9: a var holding a built-in value may be called directly too.
+            Some(VarKind::Builtin) => match ctx.lit.get(var) {
+                Some(Value::Builtin(b)) => {
+                    let Some(sig) = crate::builtins::sig_of(b) else {
+                        return Err(format!(
+                            "call *{var}: holds builtin '{b}' which is not registered"
+                        ));
+                    };
+                    apply_call(ctx, &sig, args, dst, &format!("call *{var}"))
+                }
+                _ => Ok(()), // unknown target: allow dynamic dispatch
+            },
             Some(k) => Err(format!(
-                "call *{var}: {var} holds a {k:?}, not a fn — assign it with '{var} = fn name' first"
+                "call *{var}: {var} holds a {k:?}, not a callable — assign it with '{var} = fn name' or '{var} = builtin name' first"
             )),
             None => Err(format!(
                 "call *{var}: {var} is never assigned a fn on this path"
@@ -1945,6 +2095,19 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             }
             Ok(())
         }
+        Op::Copy(dst, src) => {
+            // §9.9: value copy — read src's literal/sort into dst
+            let n = ctx.var_num(src, VarKind::Const);
+            let d = ctx.var_num(dst, VarKind::Const);
+            if let Some(v) = ctx.heap.get_value(n).cloned() {
+                ctx.heap.set_value(d, v.clone());
+                ctx.lit.insert(dst.clone(), v);
+            }
+            if let Some(s) = ctx.sorts.get(src).copied() {
+                ctx.set_sort(dst, s)?;
+            }
+            Ok(())
+        }
         Op::Move(dst, src) => {
             let sn = ctx.var_num(src, VarKind::Own);
             let dn = ctx.var_num(dst, VarKind::Own);
@@ -2025,6 +2188,8 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             let kind = match val {
                 Value::Label(_) => VarKind::Label,
                 Value::Fn(_) => VarKind::Fn,
+                // §9.9: `x = builtin name` — first-class built-in value.
+                Value::Builtin(_) => VarKind::Builtin,
                 _ => VarKind::Const,
             };
             if let Value::Fn(f) = val
@@ -2034,7 +2199,19 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                     "{v} = fn {f}: fn '{f}' is not declared — add 'fn {f}(...) -> T {{ ... }}'"
                 ));
             }
+            // §9.9: a builtin name must resolve to the registry (the parser
+            // already validates it; this is the backstop for hand-built ASTs).
+            if let Value::Builtin(b) = val
+                && crate::builtins::lookup(b).is_none()
+            {
+                let known: Vec<&str> = crate::builtins::ALL.iter().map(|x| x.name()).collect();
+                return Err(format!(
+                    "{v} = builtin {b}: unknown builtin — known builtins: {}",
+                    known.join(", ")
+                ));
+            }
             let n = ctx.var_num(v, kind);
+            ctx.kinds.insert(v.clone(), kind); // §9.9: Set re-asserts the kind
             ctx.heap.set_value(n, val.clone());
             ctx.lit.insert(v.clone(), val.clone());
             ctx.set_sort(v, Sort::of_value(val))?;
@@ -3363,5 +3540,95 @@ state 'next {
             ok.is_ok(),
             "indirect goto must skip path checks (conservative): {ok:?}"
         );
+    }
+    #[test]
+    fn state_signature_checks_goto_args() {
+        // §9.9: `state 'mid(n: int, acc: int)` — a goto must match arity/kinds/sorts
+        check_src(
+            r#"state 'start {
+  rule start { n = 1; acc = 0; goto(mid, n, acc) }
+}
+state 'mid(n: int, acc: int) {
+  rule mid { goto(end) }
+}
+"#,
+        )
+        .expect("matching signature must check");
+
+        // wrong sort
+        let bad_sort = check_src(
+            r#"state 'start {
+  rule start { n = 1; acc = "s"; goto(mid, n, acc) }
+}
+state 'mid(n: int, acc: int) {
+  rule mid { goto(end) }
+}
+"#,
+        );
+        assert!(
+            bad_sort.is_err(),
+            "string acc vs int param must be rejected"
+        );
+
+        // missing param (arity)
+        let bad_arity = check_src(
+            r#"state 'start {
+  rule start { n = 1; goto(mid, n) }
+}
+state 'mid(n: int, acc: int) {
+  rule mid { goto(end) }
+}
+"#,
+        );
+        assert!(bad_arity.is_err(), "missing acc must be rejected");
+
+        // `*` tolerates extra vars but requires the declared params
+        check_src(
+            r#"state 'start {
+  rule start { n = 1; acc = 0; junk = 9; goto(mid, *) }
+}
+state 'mid(n: int, acc: int) {
+  rule mid { goto(end) }
+}
+"#,
+        )
+        .expect("* with all declared params present must check");
+
+        let bad_star = check_src(
+            r#"state 'start {
+  rule start { n = 1; goto(mid, *) }
+}
+state 'mid(n: int, acc: int) {
+  rule mid { goto(end) }
+}
+"#,
+        );
+        assert!(bad_star.is_err(), "* without acc must be rejected");
+    }
+
+    #[test]
+    fn builtin_value_is_callable_and_typed() {
+        // §9.9: `op = builtin drop; call *op(h)` — checked against the
+        // registry signature (drop takes an own handle).
+        check_src(
+            r#"state 'start {
+  rule start {
+    alloc(h, v); op = builtin drop; call *op(h); goto(end)
+  }
+}
+"#,
+        )
+        .expect("call *op with an own handle must check");
+
+        // wrong kind: call *op on an int var must be rejected
+        let bad = check_src(
+            r#"state 'start {
+  rule start {
+    n = 1; op = builtin drop; call *op(n); goto(end)
+  }
+}
+"#,
+        );
+        assert!(bad.is_err(), "drop on a const var must be rejected");
     }
 }

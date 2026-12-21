@@ -3,10 +3,13 @@
 
 ## 0.2.3
 - explicite context passing
-- rewrite of current function call
-- string operation
 - variabele can hold one type not type T
 ## 0.2.4
+- rewrite of builti--in call
+- string operation
+- 
+
+## 0.2.5
 - Map
 - resizable array
 - numeric grade

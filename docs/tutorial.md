@@ -281,6 +281,12 @@ state 'init {
 Labels are first-class too: `cont = @after; …; goto *cont`
 (see `examples/call-and-labels.lb`).
 
+§9.9 (v0.2.4): built-ins are callables too — `op = builtin drop; call *op(h)`
+works like `cb = fn helper; call *cb (x)`, and `h = call builtin alloc(...)`,
+`call builtin drop(h)` spell the usual instructions as calls. A state can declare
+its entry signature (`state 'mid(n: int, acc: int) { … }`), checked at every
+goto into it (see `examples/call-builtin.lb`, `examples/state-signature.lb`).
+
 ## Step 9 — subtyping
 
 ```text
