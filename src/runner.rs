@@ -110,11 +110,27 @@ impl Runner {
         if src_scope == dst_scope {
             return Ok((target, 0)); // same state scope: nothing to transfer
         }
-        for a in args {
+        // §9.7: `goto('state, *)` (ArgI::All) expands to every var in the
+        // current scope — collect their ids up front (the loop below removes
+        // entries from self.vars, so we can't iterate it directly).
+        let args: Vec<ArgI> = if args.iter().any(|a| matches!(a, ArgI::All)) {
+            let mut all: Vec<u32> = self
+                .vars
+                .keys()
+                .filter(|(d, s, _)| *d == depth && *s == src_scope)
+                .map(|(_, _, v)| *v)
+                .collect();
+            all.sort(); // deterministic transfer order
+            all.into_iter().map(ArgI::Var).collect()
+        } else {
+            args.to_vec()
+        };
+        for a in &args {
             match a {
                 ArgI::Lit(_) => {
                     return Err("goto args must be variables, not literals (§9.7)".into());
                 }
+                ArgI::All => unreachable!("expanded above"),
                 ArgI::Var(v) => {
                     let vn = sym::name(*v);
                     let Some(&from) = self.vars.get(&(depth, src_scope, *v)) else {
@@ -587,6 +603,7 @@ impl Runner {
             .map(|a| match a {
                 ArgI::Var(v) => self.vars.get(&(caller_depth, caller_scope, *v)).copied(),
                 ArgI::Lit(_) => None,
+                ArgI::All => None, // unreachable: parser emits All only in goto
             })
             .collect();
         let params: Vec<(String, VarKind)> = decl
@@ -637,6 +654,7 @@ impl Runner {
                     }
                 },
                 (ArgI::Var(_), None) => unreachable!(),
+                (ArgI::All, _) => unreachable!("parser emits All only in goto"),
             }
         }
         *next_pc = (sym::intern(&fn_label(fname)), 0);

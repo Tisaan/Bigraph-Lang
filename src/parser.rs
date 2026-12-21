@@ -1271,7 +1271,8 @@ impl Parser {
                     self.next();
                     let l = self.label_name()?;
                     // `goto('state, x, y)` — entry interface of the target state.
-                    // Args must be plain variables (literals rejected).
+                    // Args must be plain variables (literals rejected), or the
+                    // single `*` meaning "pass the whole current scope" (§9.7).
                     let mut args = Vec::new();
                     if matches!(self.peek(), Tok::Punct(',')) {
                         self.next();
@@ -1279,11 +1280,20 @@ impl Parser {
                             let loc = self.loc();
                             match self.next() {
                                 Tok::Ident(s) => args.push(Arg::Var(s)),
+                                Tok::Punct('*') => {
+                                    if !args.is_empty() || matches!(self.peek(), Tok::Punct(',')) {
+                                        return Err(self.err_at(
+                                            &loc,
+                                            "goto('state, *) must stand alone — * already passes the whole scope, cannot mix with named vars",
+                                        ));
+                                    }
+                                    args.push(Arg::All);
+                                }
                                 t => {
                                     return Err(self.err_at(
                                         &loc,
                                         format!(
-                                            "goto arguments must be variables, got {} — write goto('state, x, y)",
+                                            "goto arguments must be variables (or * for the whole scope), got {} — write goto('state, x, y) or goto('state, *)",
                                             tok_desc(&t)
                                         ),
                                     ))
@@ -1785,6 +1795,30 @@ mod tests {
                 Box::new(Guard::At("start".into())),
                 Box::new(Guard::IsNull("h.next".into()))
             )
+        );
+    }
+
+    #[test]
+    fn goto_star_parses_as_all_and_must_stand_alone() {
+        // §9.7: `goto('work, *)` → Arg::All
+        let p =
+            parse("state 'start {\n  rule start {\n    n = 1; goto(work, *)\n  }\n\n}\n").unwrap();
+        assert!(matches!(
+            p.rules[0].effect.last(),
+            Some(Op::Goto(l, args)) if l == "work" && args == &vec![Arg::All]
+        ));
+        // `*` mixed with a named var is a parse error (either position)
+        assert!(
+            parse("state 'start {\n  rule start {\n    n = 1; goto(work, *, n)\n  }\n\n}\n")
+                .is_err()
+        );
+        assert!(
+            parse("state 'start {\n  rule start {\n    n = 1; goto(work, n, *)\n  }\n\n}\n")
+                .is_err()
+        );
+        // literals are still rejected
+        assert!(
+            parse("state 'start {\n  rule start {\n    n = 1; goto(work, 1)\n  }\n\n}\n").is_err()
         );
     }
 

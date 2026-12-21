@@ -447,10 +447,12 @@ pub enum Index {
 }
 
 /// A call argument: a variable of the caller's frame or a literal value.
+/// `All` is goto-only sugar (`goto('state, *)`): pass the whole current scope.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Arg {
     Var(String),
     Lit(Value),
+    All,
 }
 
 /// Value returned by `ret`: a variable of the current frame, a field path

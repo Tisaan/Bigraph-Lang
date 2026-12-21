@@ -1,0 +1,26 @@
+// POSITIVE (§9.7 sugar): `goto('state, *)` passes the WHOLE current scope
+// into the target state — no need to list every variable. Here 'start hands
+// acc, n and h all at once to 'loop; the loop back-edge and the exit also
+// use *, so the state's variables keep flowing. acc ends at 3+2+1 = 6.
+
+state 'start {
+  rule start {
+    acc = 0; n = 3; alloc(h, next, val);
+    h.val = 3; tmp = 2; h.next = tmp;
+    goto(loop, *)
+  }
+
+}
+
+state 'loop {
+  rule loop {
+    when (n > 0) =>
+    acc += h.val; n += -1; h.val = n; goto(loop, *)
+  }
+
+  rule exit {
+    when (n <= 0) =>
+    r = h.val; drop(h)   // implicit goto(end)
+  }
+
+}

@@ -68,7 +68,9 @@ state 'work {
 ```
 
 §9.7: `goto(work, n)` carries `n` into `'work` — `goto(work)` alone would pass
-nothing and `n` would not exist in `'work` (a compile error if a rule reads it).
+nothing and `n` would not exist in `'work` (a compile error if a rule reads
+it). `goto(work, *)` is sugar for passing the whole current scope at once
+(see `examples/goto-star.lb`).
 
 (Here the rules are named `big`/`small`, so they keep `at(work)`. When the rule
 name *is* the label, `at(...)` can be dropped — and a trailing `goto(end)`

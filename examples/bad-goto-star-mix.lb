@@ -1,0 +1,17 @@
+// NEGATIVE (parse error, §9.7): `*` passes the whole scope, so it cannot be
+// mixed with named variables — `goto(work, *, n)` is rejected at parse time.
+// Use either `goto(work, *)` or `goto(work, n, …)`.
+
+state 'start {
+  rule start {
+    n = 1; goto(work, *, n)
+  }
+
+}
+
+state 'work {
+  rule work {
+    goto(end)
+  }
+
+}

@@ -18,12 +18,17 @@ On top of 0.2.2 (state-centric syntax, named paths, required `rule start`):
   (`variable 's' receives different sorts on different paths into a state …`).
   The numeric family (int/float/`num` from `+=`) is compatible; ⊤ never
   conflicts; handles are governed by §2/§9.7, not this rule.
+- `goto('state, *)` sugar: passes the **whole current scope** into the target
+  state; it must stand alone (`goto('state, *, n)` is a parse error). Works in
+  the parser, checker (projection keeps everything), compile facts, and
+  runner (expands to all vars of the source scope, own handles still move).
 - New negative examples: `bad-scope-var.lb`, `bad-scope-goto-arg.lb`,
-  `bad-scope-read.lb`, `bad-sort-reassign.lb`, `bad-sort-join.lb`.
+  `bad-scope-read.lb`, `bad-sort-reassign.lb`, `bad-sort-join.lb`,
+  `bad-goto-star-mix.lb`; new positive `goto-star.lb`.
 - Docs: §9.7 + §9.8 in the language reference, README, guides, safety model,
-  tutorial. 77 unit tests.
-- Gates: fmt, clippy -D warnings, 77 tests, 6-case suite (debug + release),
-  37 examples (12 positive exit 0, 25 `bad-*` exit 1), links OK.
+  tutorial. 79 unit tests.
+- Gates: fmt, clippy -D warnings, 79 tests, 6-case suite (debug + release),
+  39 examples (13 positive exit 0, 26 `bad-*` exit 1), links OK.
 
 ## 0.2.2 — 2026-12-18
 

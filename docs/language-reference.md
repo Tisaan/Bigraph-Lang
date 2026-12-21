@@ -186,12 +186,15 @@ the variables it lists — its *entry interface*:
 ```
 goto(work)            // empty interface: no variables cross into 'work
 goto(work, n, h)      // 'n and 'h cross; everything else from the source state does not exist in 'work
+goto(work, *)         // sugar: pass the WHOLE current scope (cannot be mixed with named vars)
 ```
 
 - `goto('label)` alone passes **nothing** — the target state starts with an
   empty scope. `goto('label, x, y)` passes exactly `x` and `y`.
 - Arguments must be **variables**, not literals — `goto(work, 1)` is a parse
-  error (`goto arguments must be variables, got …`).
+  error (`goto arguments must be variables (or * for the whole scope), got …`).
+- `goto('state, *)` is sugar for "pass everything": it must stand alone —
+  `goto(work, *, n)` is a parse error (`goto('state, *) must stand alone`).
 - A passed variable must be **defined in the source state** — passing an
   undefined var is a compile error (`goto passes 'ghost' but 'ghost' is not
   defined in state 'start …`).
@@ -231,7 +234,7 @@ A variable may hold **only one sort** in its whole scope:
 
 | op | meaning |
 |---|---|
-| `goto lbl` / `goto(lbl)` / `goto *x` | jump (direct, or indirect through a label var); `goto(lbl, x, y)` lists the vars that cross into the target state (§9.7) |
+| `goto lbl` / `goto(lbl)` / `goto *x` | jump (direct, or indirect through a label var); `goto(lbl, x, y)` lists the vars that cross into the target state, `goto(lbl, *)` passes the whole scope (§9.7) |
 | `call(f, args)` / `dst = call(f, args)` | call a declared fn with arguments; the result binds to `dst` |
 | `call *x(args)` / `dst = call *x(args)` | call a **first-class fn** held in var `x` (`cb = fn helper`); checked against the fn value's signature |
 | `ret` / `ret v` | return from the function, optionally binding `v` in the caller's `dst` |
@@ -342,6 +345,8 @@ explicit `inv:` overrides the inference.
 | `examples/bad-scope-read.lb` | **rejected (§9.7)**: reading/passing a var that the empty `goto(work)` interface did not carry into 'work |
 | `examples/bad-sort-reassign.lb` | **rejected statically (§9.8)**: `x = 1; x = "s"` — one variable holds one sort |
 | `examples/bad-sort-join.lb` | **rejected statically (§9.8)**: `s` arrives at the join as string on one path, int on the other — sort conflict |
+| `examples/goto-star.lb` | **§9.7 sugar**: `goto(loop, *)` passes the whole current scope into the target state |
+| `examples/bad-goto-star-mix.lb` | **parse error (§9.7)**: `goto(work, *, n)` — `*` must stand alone |
 
 ## Architecture
 

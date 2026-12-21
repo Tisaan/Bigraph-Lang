@@ -662,41 +662,45 @@ fn goto_targets(ops: &[Op]) -> Vec<String> {
 /// does not exist in the target scope. The abstract heap keeps only the vars
 /// that are passed (its per-var entries are filtered the same way).
 fn project_goto(ctx: &Summary, args: &[Arg]) -> Summary {
+    // §9.7: `goto('state, *)` (Arg::All) passes the whole current scope.
+    let all = args.iter().any(|a| matches!(a, Arg::All));
     let keep: HashSet<&String> = args
         .iter()
         .filter_map(|a| match a {
             Arg::Var(v) => Some(v),
             Arg::Lit(_) => None, // rejected by check_op
+            Arg::All => None,
         })
         .collect();
     let mut out = Summary::default();
+    let keep_var = |k: &String| all || keep.contains(k);
     for (k, v) in &ctx.kinds {
-        if keep.contains(k) {
+        if keep_var(k) {
             out.kinds.insert(k.clone(), *v);
         }
     }
     for (k, v) in &ctx.vals {
-        if keep.contains(k) {
+        if keep_var(k) {
             out.vals.insert(k.clone(), *v);
         }
     }
     for (k, v) in &ctx.lit {
-        if keep.contains(k) {
+        if keep_var(k) {
             out.lit.insert(k.clone(), v.clone());
         }
     }
     for (k, v) in &ctx.grades {
-        if keep.contains(k) {
+        if keep_var(k) {
             out.grades.insert(k.clone(), *v);
         }
     }
     for v in &ctx.alive {
-        if keep.contains(v) {
+        if keep_var(v) {
             out.alive.insert(v.clone());
         }
     }
     for (k, v) in &ctx.sorts {
-        if keep.contains(k) {
+        if keep_var(k) {
             out.sorts.insert(k.clone(), *v);
         }
     }
@@ -704,17 +708,17 @@ fn project_goto(ctx: &Summary, args: &[Arg]) -> Summary {
     // summary (it is only read for final error reporting).
     out.sort_conflicts = ctx.sort_conflicts.clone();
     for (k, v) in &ctx.types {
-        if keep.contains(k) {
+        if keep_var(k) {
             out.types.insert(k.clone(), v.clone());
         }
     }
     for (k, v) in &ctx.arrays {
-        if keep.contains(k) {
+        if keep_var(k) {
             out.arrays.insert(k.clone(), v.clone());
         }
     }
     for (k, v) in &ctx.tags {
-        if keep.contains(k) {
+        if keep_var(k) {
             out.tags.insert(k.clone(), v.clone());
         }
     }
@@ -1125,6 +1129,11 @@ fn apply_call(
     }
     for (arg, (pname, pkind, psort)) in args.iter().zip(&sig.params) {
         match arg {
+            Arg::All => {
+                return Err(format!(
+                    "{what}: '*' (whole scope) is only valid in a goto, not a call"
+                ));
+            }
             Arg::Lit(v) => {
                 let have = match v {
                     Value::Label(_) => VarKind::Label,
@@ -1221,7 +1230,8 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
     let fns = &program.fns;
     match op {
         Op::Goto(_, args) => {
-            // §9.7: goto args must be vars defined in the current state scope
+            // §9.7: goto args must be vars defined in the current state scope,
+            // or the single `*` (Arg::All) which passes the whole scope.
             for a in args {
                 match a {
                     Arg::Lit(_) => {
@@ -1234,6 +1244,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                             ));
                         }
                     }
+                    Arg::All => {} // whole scope — nothing to check var-by-var
                 }
             }
             Ok(())
@@ -3036,6 +3047,27 @@ state 'work {
             disjoint.is_ok(),
             "distinct fractional literals must be exclusive: {disjoint:?}"
         );
+    }
+
+    #[test]
+    fn goto_star_passes_the_whole_scope_statically() {
+        // §9.7: `goto(work, *)` carries every var of 'start into 'work, so
+        // reading n and h in 'work type-checks (contrast with bad-scope-read).
+        check_src(
+            r#"state 'start {
+  rule start {
+    n = 1; alloc(h, v); h.v = 2; goto(work, *)
+  }
+}
+
+state 'work {
+  rule work {
+    m = 0; m += n; r = 0; r += h.v; goto(end, m, r)
+  }
+}
+"#,
+        )
+        .expect("goto(*) passes the whole scope — must check");
     }
 
     #[test]

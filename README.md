@@ -65,8 +65,9 @@ States may also be gated by **named paths** — `path 'gate = 'start -> 'mid => 
 then `state 'fin [on 'gate]` (mid dominates fin and is its only direct
 predecessor; no path to fin visits err), checked statically over the goto CFG
 (§9.6). **Variables are state-scoped (§9.7)**: `goto('work, n, h)` carries only
-`n` and `h` into `'work` — `goto('work)` alone passes nothing. A successful run
-prints every variable grouped by state (`state.name = value`; handles as
+`n` and `h` into `'work` — `goto('work)` alone passes nothing, and
+`goto('work, *)` is sugar for passing the whole current scope. A successful
+run prints every variable grouped by state (`state.name = value`; handles as
 `own(obj N)` / `ref(obj N)` / `null`).
 Full reference in
 [language reference](docs/language-reference.md).
@@ -88,7 +89,8 @@ bytecode IR over an interned (`u32`-id) dense heap (`src/bytecode.rs`,
 check, semantics and error output unchanged. **One variable, one sort (§9.8)**:
 reassigning a var to a different sort, or joining two paths that give the same
 var different sorts, is a compile error (the numeric family int/float is
-exempt). 77 unit tests + 6-case suite + 37 examples.
+exempt). `goto('state, *)` sugar passes the whole current scope. 79 unit
+tests + 6-case suite + 39 examples.
 Not yet done: machine-checked (Rocq) proof of the core calculus, SMT-inferred loop
 invariants, I/O, concurrency, resizable arrays (fixed-size `[T; n]` with `int`
 indices and matcher-enforced bounds exist), cycle GC. See §10 of the idea doc and
@@ -100,11 +102,13 @@ indices and matcher-enforced bounds exist), cycle GC. See §10 of the idea doc a
 - **v0.2.3** (2026-12-21) — on top of v0.2.2: **state-scoped variables (§9.7)** —
   `goto('state, x, y)` carries only the listed vars into the target state
   (own handles move, values copy; `goto('state)` passes nothing; literal goto
-  args are parse errors) — and **one variable, one sort (§9.8)** — reassigning a
+  args are parse errors; `goto('state, *)` passes the whole scope) — and
+  **one variable, one sort (§9.8)** — reassigning a
   var to a different sort, or a join where the same var arrives with two
   different sorts, is a compile error (int/float compatible). New negative
   examples: `bad-scope-var.lb`, `bad-scope-goto-arg.lb`, `bad-scope-read.lb`,
-  `bad-sort-reassign.lb`, `bad-sort-join.lb`. 77 tests, 37 examples.
+  `bad-sort-reassign.lb`, `bad-sort-join.lb`; `goto('state, *)` sugar passes
+  the whole scope (`goto-star.lb`, `bad-goto-star-mix.lb`). 79 tests, 39 examples.
 - **v0.2.1** (2026-12-16) — **breaking**: `fn f = label` is an error; functions
   are independent declarations with typed parameters, returns and `dst = call(...)`
   / `call *cb(...)`. Also adds fixed-size `int`-indexed arrays `[T; n]` with

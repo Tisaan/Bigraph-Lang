@@ -83,11 +83,13 @@ pub enum Ins {
     AddVar(u32, u32),             // v, src
 }
 
-/// Interned call argument.
+/// Interned call argument. `All` is goto-only sugar (`goto('state, *)`):
+/// pass the whole current scope.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ArgI {
     Var(u32),
     Lit(Value),
+    All,
 }
 
 /// Interned index.
@@ -192,6 +194,7 @@ fn lower_args(args: &[Arg], low: &mut Lower) -> Vec<ArgI> {
         .map(|a| match a {
             Arg::Var(v) => ArgI::Var(low.var(v)),
             Arg::Lit(v) => ArgI::Lit(v.clone()),
+            Arg::All => ArgI::All,
         })
         .collect()
 }
@@ -207,6 +210,7 @@ fn lower_op(op: &Op, low: &mut Lower) -> Ins {
                 .map(|a| match a {
                     Arg::Var(v) => ArgI::Var(low.var(v)),
                     Arg::Lit(v) => ArgI::Lit(v.clone()),
+                    Arg::All => ArgI::All, // unreachable: parser emits All only in goto
                 })
                 .collect(),
             dst: dst.as_ref().map(|d| low.var(d)),
@@ -218,6 +222,7 @@ fn lower_op(op: &Op, low: &mut Lower) -> Ins {
                 .map(|a| match a {
                     Arg::Var(v) => ArgI::Var(low.var(v)),
                     Arg::Lit(v) => ArgI::Lit(v.clone()),
+                    Arg::All => ArgI::All, // unreachable: parser emits All only in goto
                 })
                 .collect(),
             dst: dst.as_ref().map(|d| low.var(d)),
@@ -364,6 +369,7 @@ pub fn op_to_ast(i: &Ins) -> Op {
                 .map(|a| match a {
                     ArgI::Var(v) => Arg::Var(sym::name(*v)),
                     ArgI::Lit(v) => Arg::Lit(v.clone()),
+                    ArgI::All => Arg::All,
                 })
                 .collect(),
         ),
@@ -375,6 +381,7 @@ pub fn op_to_ast(i: &Ins) -> Op {
                 .map(|a| match a {
                     ArgI::Var(v) => Arg::Var(sym::name(*v)),
                     ArgI::Lit(v) => Arg::Lit(v.clone()),
+                    ArgI::All => Arg::All,
                 })
                 .collect(),
             dst: dst.map(sym::name),
@@ -386,6 +393,7 @@ pub fn op_to_ast(i: &Ins) -> Op {
                 .map(|a| match a {
                     ArgI::Var(v) => Arg::Var(sym::name(*v)),
                     ArgI::Lit(v) => Arg::Lit(v.clone()),
+                    ArgI::All => Arg::All,
                 })
                 .collect(),
             dst: dst.map(sym::name),
