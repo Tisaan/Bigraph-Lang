@@ -326,6 +326,35 @@ and `@` must match the signature exactly (arity, kinds, sorts); `*` must cover
 all declared params (extras tolerated). Passing a string where `int` is
 declared is a compile error at the `goto` (`examples/bad-state-signature.lb`).
 
+## Step 9b — declaration-only variables (§9.10)
+
+A plain assignment introduces *and* values a variable in one step. `var x: T`
+splits the two — it declares `x` with a kind/sort but **no value yet**:
+
+```text
+
+state 'start {
+  rule start {
+    var x: int;        // declare only — x has sort int but no value
+    x = 5;             // now x is assigned
+    acc = 0; acc += x; // legal: assigned on this path
+    goto(end, acc)
+  }
+
+}
+```
+
+`T` accepts the same types as fn parameters (`int|float|string|bool|sym|label|
+fn|own|ref|const`); one declaration per variable. The checker enforces
+**definite assignment** on every path: reading an unassigned declared var,
+passing one across a state boundary (`goto(work, x)`, `*`, `@`), or letting
+the program halt with one unassigned, is a compile error. A var assigned on
+only one `if` branch is still unassigned after the join; a `while` loop may
+run zero times. See `examples/var-decl.lb` (accepted, acc = 6) and
+`bad-var-unassigned.lb` / `bad-var-branch.lb` / `bad-var-goto.lb` /
+`bad-var-redeclare.lb` (rejected). `var` is a runtime no-op — the static
+checker is authoritative.
+
 ## Step 10 — subtyping
 
 ```text

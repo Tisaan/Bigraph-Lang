@@ -1,0 +1,16 @@
+// NEGATIVE (compile-time, §9.10): x is assigned on only ONE branch of the
+// if — the else path leaves it unassigned, so after the join x is still
+// possibly-unassigned and reading it (`acc += x`) is a compile error.
+// Fix: assign x in both branches.
+
+state 'start {
+  rule start {
+    var x: int;
+    n = 1;
+    if (n > 0) { x = 5 } else { acc = 0 };
+    acc = 0;
+    acc += x;
+    goto(end, acc)
+  }
+
+}

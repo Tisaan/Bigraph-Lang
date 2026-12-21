@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.2.5 — 2026-12-21
+
+On top of 0.2.4 (§9.9 uniform callable surface + state entry signatures):
+
+- **§9.10 declaration-only variables**: `var x: T` declares `x` with a
+  kind/sort but no value yet. `T` is the same type set as fn parameters
+  (`int | float | string | bool | sym | label | fn | own | ref | const`).
+  One declaration per variable — a second `var x: …` in the same rule is a
+  compile error. The declared sort is enforced by §9.8 as usual.
+- **Definite-assignment check** (static, must-analysis): a declared var must
+  be assigned on *every* path before it is read (`acc += x`, `drop(x)`, call
+  args, …), before it crosses a state boundary (`goto('s, x)`, `goto('s, *)`,
+  `goto('s, @)`), and before the program halts. At joins the unassigned set
+  joins by **union** — a var assigned on only one `if` branch stays
+  unassigned after the join, and a `while` loop may run zero times. Reads and
+  cross-state gotos of unassigned vars are compile errors.
+- AST/bytecode: `Op::Declare(name, VarKind, Option<Sort>)` /
+  `Ins::Declare(u32, VarKind, Option<Sort>)`; the runner treats it as a no-op
+  (the checker is authoritative). Backward compatible: plain assignments still
+  introduce+value a var in one step.
+- New examples: `var-decl.lb` (positive), `bad-var-unassigned.lb`,
+  `bad-var-branch.lb`, `bad-var-goto.lb`, `bad-var-redeclare.lb` (negative).
+  New tests: parser (`var x: T` → `Op::Declare`, all type keywords), checker
+  (unassigned read / one-branch / zero-trip-loop / re-declare / sort-mismatch /
+  cross-goto / `*` / drop-before-assign rejected; both-branches and own+alloc
+  accepted), runner (var-decl program runs, acc correct). 104 unit tests.
+- Docs: §9.10 in the language reference (syntax, definite-assignment rules,
+  ops-table row, example index, checker-notes join rule), README quick tour +
+  status + releases, tutorial step, guides checklist, safety-model note.
+- Gates: fmt, clippy -D warnings, 104 tests, 6-case suite (debug + release),
+  50 examples (17 positive exit 0, 33 `bad-*` exit 1), links OK.
+
 ## 0.2.4 — 2026-12-21
 
 On top of 0.2.3 (state-scoped variables + `goto(*)`/`goto(@)` sugar):

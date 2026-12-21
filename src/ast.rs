@@ -593,6 +593,11 @@ pub enum Op {
     /// §9.9: `y = move x` where x is a value (const) var — a copy, not an
     /// ownership move. Produced by `call builtin move` on value vars.
     Copy(String, String), // y := x (value copy)
+    /// §9.10 (v0.2.5): `var x: T` — declaration-only variable. The var enters
+    /// the current scope with a declared kind/sort but **no value**; it must be
+    /// assigned by some op before any read (definite-assignment check in the
+    /// checker). No runtime effect.
+    Declare(String, VarKind, Option<Sort>),
     MoveField(String, String, String), // y := move x.f.g — move out of a pointer field path
     Drop(String),
     Set(String, Value),

@@ -153,6 +153,26 @@ state 'mid(n: int, acc: int) {
 See `examples/state-signature.lb` (accepted, acc = 6) and
 `examples/bad-state-signature.lb` (string passed where `int` is declared).
 
+### 3d. Declaration-only variables (§9.10)
+
+`var x: T` declares a variable with a kind/sort but no value
+(`T` = fn-param types: `int|float|string|bool|sym|label|fn|own|ref|const`).
+One declaration per variable. The checker enforces **definite assignment**:
+assign the var on *every* path before reading it, before passing it across a
+state boundary (`goto('s, x)` / `*` / `@`), and before halting. At joins the
+unassigned set unions — one `if` branch assigning is not enough, and a
+`while` may run zero times. `var` is a runtime no-op; the checker is
+authoritative.
+
+```
+var x: int;
+x = 5;        // required before any read of x
+acc = 0; acc += x;
+```
+
+See `examples/var-decl.lb` (accepted) and `examples/bad-var-unassigned.lb`,
+`bad-var-branch.lb`, `bad-var-goto.lb`, `bad-var-redeclare.lb` (rejected).
+
 ## 4. Error handling without exceptions
 
 Model errors as a value + a guarded handler (with priority if needed):
@@ -299,6 +319,16 @@ drop rule are unchanged. `goto`/`ret`/`call` stay special instructions.
 (`examples/bad-builtin-kind.lb`). Full example: `examples/call-builtin.lb`
 (acc = 42).
 
+**§9.10 — declaration-only variables.** `var x: T` declares `x` with a
+kind/sort but no value (one declaration per var; T = fn-param types). The
+checker enforces definite assignment on every path: assign before any read,
+before a cross-state `goto` (`x`, `*`, `@`), and before halting. At joins the
+unassigned set unions, so one `if` branch is not enough and a `while` may run
+zero times. `var` is a runtime no-op — the static checker is authoritative.
+See `examples/var-decl.lb`, `examples/bad-var-unassigned.lb`,
+`examples/bad-var-branch.lb`, `examples/bad-var-goto.lb`,
+`examples/bad-var-redeclare.lb`.
+
 ## 9. Control flow with `if` / `while` sugar
 
 ```text
@@ -332,6 +362,9 @@ a `while` is optional (inferred). See `examples/sugar-if-while.lb`.
    type for `@T` fields.
 5. `call`/`goto *x`/`call *x` targets exist and hold the right kind (fn /
    label / builtin — `x = fn f` or `x = builtin drop` first).
+6. Every `var x: T` is assigned on every path before it is read, passed
+   across a state boundary, or left unassigned at halt (§9.10) — one `if`
+   branch or a maybe-zero-trip `while` body does not count.
 6. Every `path`/`on` assertion holds over the goto CFG (§9.6).
 7. Every cross-state `goto('s, …)` lists only variables defined in the source
    state, and the target state only reads variables it received (§9.7) — or

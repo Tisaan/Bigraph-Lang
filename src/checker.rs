@@ -51,6 +51,17 @@ pub struct Summary {
     /// means "no tag known / not an ADT object" = ⊤). Used for field
     /// resolution on ADT values and static match exhaustiveness.
     pub tags: HashMap<String, HashSet<String>>,
+    /// §9.10: variables that were *declared* (`var x: T`) but not yet
+    /// assigned a value on this path. Definite assignment is a MUST analysis:
+    /// a var is unassigned at a join if it is unassigned on ANY incoming
+    /// path, so the join is the UNION of the two sets. Removed when an
+    /// assigning op (Set/Alloc/…) runs.
+    pub unassigned: HashSet<String>,
+    /// §9.10: vars declared by a `var v: T` op during the current rule-body
+    /// evaluation (body-local, NOT propagated through joins — cleared when a
+    /// rule body starts from its incoming summary). Used to reject a second
+    /// `var v: T` for the same var within one rule body.
+    pub declared: HashSet<String>,
     pub heap: Heap,
 }
 
@@ -65,6 +76,54 @@ impl Summary {
         // re-seen through a join) — keep the richer/first kind.
         self.kinds.entry(name.to_string()).or_insert(kind);
         n
+    }
+
+    /// §9.10: register `v` as assigned (it now has a value) — removes it
+    /// from the unassigned set.
+    fn mark_assigned(&mut self, v: &str) {
+        self.unassigned.remove(v);
+    }
+
+    /// §9.10: introduce a declared var (`var x: T`) if not already present.
+    /// Returns true when this call introduced it. Declaration does not count
+    /// as an assignment — the var stays in `unassigned`.
+    fn declare(&mut self, v: &str, kind: VarKind, sort: Option<Sort>) -> bool {
+        let fresh = !self.vals.contains_key(v);
+        if fresh {
+            self.declared.insert(v.to_string());
+            let n = self.var_num(v, kind);
+            self.kinds.insert(v.to_string(), kind);
+            match kind {
+                VarKind::Own | VarKind::Ref => {
+                    // declared handle starts null: grade 0, not alive
+                    self.grades.insert(v.to_string(), 0);
+                }
+                VarKind::Const | VarKind::Label | VarKind::Fn | VarKind::Builtin => {
+                    self.heap.frame_mut().consts.insert(n);
+                }
+            }
+            if let Some(s) = sort {
+                let _ = self.set_sort(v, s);
+            }
+            self.unassigned.insert(v.to_string());
+        }
+        fresh
+    }
+
+    /// §9.10: a read of `v` requires it to be declared (kind known) AND
+    /// assigned on this path.
+    fn require_assigned(&self, v: &str) -> Result<(), String> {
+        if !self.kinds.contains_key(v) {
+            return Err(format!(
+                "'{v}' is not defined in this scope — assign or declare it first"
+            ));
+        }
+        if self.unassigned.contains(v) {
+            return Err(format!(
+                "'{v}' is declared but never assigned on this path — assign it before reading (var {v}: … requires an initialization)"
+            ));
+        }
+        Ok(())
     }
 
     /// §9.8: assign `new` as the sort of var `v`. If the var already holds a
@@ -287,6 +346,10 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
         for ri in rule_idxs {
             let r = &program.rules[ri];
             let mut ctx = in_sum.clone();
+            // §9.10: `declared` is body-local — each rule-body evaluation
+            // starts with no declarations, so a `var v: T` re-seen on a later
+            // fixpoint iteration is not mistaken for a re-declaration.
+            ctx.declared.clear();
             // Path-sensitive refinement: an `x is C` guard in the rule's guard
             // narrows x's possible ADT tags for this rule's body.
             refine_ctors(&mut ctx, &r.guard);
@@ -361,6 +424,19 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
                 // was ENTERED with — that is the incoming summary (in_sum),
                 // not the post-body ctx (which may have added new vars).
                 let same_as_entry = args.iter().any(|a| matches!(a, Arg::SameAsEntry));
+                // §9.10: a cross-state goto (not same-scope) must not carry an
+                // unassigned declared var — it has no value to pass. (The
+                // explicit-arg and `*` cases are checked in check_op above;
+                // `@` is checked against the incoming summary here.)
+                if !same_scope
+                    && same_as_entry
+                    && let Some(v) = in_sum.unassigned.iter().next()
+                {
+                    errors.push(format!(
+                        "rule {} (at {label}): goto('{}', @) forwards the entry interface but '{v}' is declared and never assigned (§9.10)",
+                        r.name, target
+                    ));
+                }
                 let projected = if same_scope {
                     ctx.clone()
                 } else if same_as_entry {
@@ -373,11 +449,17 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
                 // default — otherwise even agreeing sorts/kinds would be
                 // destroyed by the join. Only subsequent inflows join.
                 let first = !summaries.contains_key(&target);
-                let merged = if first {
+                let mut merged = if first {
                     projected
                 } else {
                     join(summaries.get(&target).unwrap(), &projected)
                 };
+                // §9.10: `unassigned` joins by UNION inside join() (must
+                // analysis), so every incoming edge's post-body summary is
+                // accounted for — including same-scope loop back-edges and
+                // if-joins; no extra first-seed handling is needed.
+                // `declared` is body-local: never stored in a label summary.
+                merged.declared.clear();
                 if std::env::var("LB_TRACE").is_ok()
                     && (!merged.sorts.is_empty() || !ctx.sorts.is_empty())
                 {
@@ -437,6 +519,25 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
         errors.push(format!(
             "variable '{v}' receives different sorts on different paths into a state — one variable holds one sort (§9.8); give each path its own variable and pass it explicitly via goto('state, v)"
         ));
+    }
+
+    // §9.10 backstop: reads and cross-state gotos are already checked at
+    // their op sites; the remaining hole is a rule that declares a var and
+    // then halts (goto end) without ever reading or passing it. With the
+    // union join, a var still in `unassigned` at a halt label was never
+    // assigned on some path that reaches the halt.
+    for halt in ["end", "done"] {
+        if let Some(s) = summaries.get(halt)
+            && !s.unassigned.is_empty()
+        {
+            let mut left: Vec<&String> = s.unassigned.iter().collect();
+            left.sort();
+            for v in left {
+                errors.push(format!(
+                    "variable '{v}' is declared (var {v}: …) but never assigned on some path that halts (§9.10)"
+                ));
+            }
+        }
     }
 
     // §9.9: the goto-signature check runs inside the fixpoint loop, so the
@@ -847,6 +948,14 @@ fn project_goto(ctx: &Summary, args: &[Arg]) -> Summary {
             out.tags.insert(k.clone(), v.clone());
         }
     }
+    // §9.10: carry the unassigned set through the interface — a declared var
+    // passed through a goto stays unassigned in the target scope until it is
+    // assigned there.
+    for v in &ctx.unassigned {
+        if keep_var(v) {
+            out.unassigned.insert(v.clone());
+        }
+    }
     // The abstract heap is not projected port-by-port (its var ids belong to
     // the source scope); downstream checks that need heap structure re-derive
     // it from kinds/grades/alive. Keep an empty heap — sound because every
@@ -957,6 +1066,14 @@ fn join(a: &Summary, b: &Summary) -> Summary {
         .filter(|(k, v)| b.lit.get(*k) == Some(v))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    // §9.10: definite assignment is a MUST analysis — a var is unassigned at
+    // a join if it is unassigned on ANY incoming path, so the join is the
+    // UNION (intersection would be unsound: it would treat "assigned on one
+    // branch" as assigned after the if/loop).
+    out.unassigned = a.unassigned.union(&b.unassigned).cloned().collect();
+    // `declared` is body-local (see Summary::declared) — never propagated
+    // through a join: the next rule body re-declares what it needs.
+    out.declared = HashSet::new();
     // heap: true lattice join — union the link partitions (a port linked on
     // both sides ends up in the union link), keep objects by id, and keep
     // only field/var values that agree on both sides (else ⊤).
@@ -1154,7 +1271,10 @@ fn verify_inv(ctx: &mut Summary, inv: &[InvConstraint], rule: &str, errors: &mut
     for c in inv {
         match c {
             InvConstraint::Kind(v, k) => {
-                if let Some(have) = ctx.kinds.get(v)
+                // §9.10: a var still unassigned on this path has no kind to
+                // contradict yet — the Declare op sets it.
+                if !ctx.unassigned.contains(v)
+                    && let Some(have) = ctx.kinds.get(v)
                     && have != k
                 {
                     errors.push(format!(
@@ -1298,6 +1418,9 @@ fn apply_call(
                 }
             }
             Arg::Var(a) => {
+                ctx.require_assigned(a).map_err(|_| {
+                    format!("{what}: argument '{a}' is never assigned on this path")
+                })?;
                 let have = ctx.kinds.get(a).copied().ok_or_else(|| {
                     format!("{what}: argument '{a}' is never assigned on this path")
                 })?;
@@ -1356,6 +1479,7 @@ fn apply_call(
                 } else {
                     ctx.sorts.remove(d);
                 }
+                ctx.mark_assigned(d);
             }
             None => {
                 return Err(format!(
@@ -1370,9 +1494,33 @@ fn apply_call(
 fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Result<(), String> {
     let fns = &program.fns;
     match op {
-        Op::Goto(_, args) => {
+        // §9.10: `var x: T` — declare without assigning. The var enters the
+        // scope with the declared kind/sort but stays in `unassigned` until
+        // some assigning op runs. Re-declaring the same var in the same rule
+        // body is an error. Across fixpoint iterations the rule body is
+        // re-evaluated from the incoming summary (`declared` is body-local and
+        // starts empty), so the check is stable — no idempotency hack needed.
+        Op::Declare(v, kind, sort) => {
+            if ctx.declared.contains(v) {
+                return Err(format!(
+                    "var {v}: declared twice in rule at '{label}' — one declaration per variable (§9.10)"
+                ));
+            }
+            if ctx.vals.contains_key(v) && !ctx.unassigned.contains(v) {
+                return Err(format!(
+                    "var {v}: already holds a value in state '{label}' — one declaration per variable (§9.10)"
+                ));
+            }
+            ctx.declare(v, *kind, *sort);
+            Ok(())
+        }
+        Op::Goto(target, args) => {
             // §9.7: goto args must be vars defined in the current state scope,
             // or the single `*` (Arg::All) which passes the whole scope.
+            // §9.10: across a state boundary, no declared-but-unassigned var may
+            // cross (it has no value to pass); same-scope gotos keep the var
+            // in scope, where reads will still require assignment.
+            let cross = program.scope_owner(target) != program.scope_owner(label);
             for a in args {
                 match a {
                     Arg::Lit(_) => {
@@ -1384,9 +1532,20 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                                 "goto passes '{v}' but '{v}' is not defined in state '{label}' — variables are state-scoped (§9.7): list only vars that exist here"
                             ));
                         }
+                        if cross && ctx.unassigned.contains(v) {
+                            return Err(format!(
+                                "goto passes '{v}' but '{v}' is declared and never assigned in state '{label}' (§9.10) — assign it first"
+                            ));
+                        }
                     }
-                    Arg::All => {}         // whole scope — nothing to check var-by-var
-                    Arg::SameAsEntry => {} // same interface as entry — keep all
+                    Arg::All if cross => {
+                        if let Some(v) = ctx.unassigned.iter().next() {
+                            return Err(format!(
+                                "goto('{target}', *): passes the whole scope but '{v}' is declared and never assigned in state '{label}' (§9.10) — assign it first"
+                            ));
+                        }
+                    }
+                    Arg::All | Arg::SameAsEntry => {} // same scope: no boundary crossed
                 }
             }
             Ok(())
@@ -1564,6 +1723,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             ctx.tags.remove(v);
             ctx.grades.insert(v.clone(), 1);
             ctx.alive.insert(v.clone());
+            ctx.mark_assigned(v);
             Ok(())
         }
         Op::AllocTyped(v, tname) => {
@@ -1589,6 +1749,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                 ctx.arrays.remove(v);
                 ctx.grades.insert(v.clone(), 1);
                 ctx.alive.insert(v.clone());
+                ctx.mark_assigned(v);
                 return Ok(());
             }
             let Some(td) = program.type_decl(tname) else {
@@ -1656,6 +1817,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             ctx.tags.remove(v);
             ctx.grades.insert(v.clone(), 1);
             ctx.alive.insert(v.clone());
+            ctx.mark_assigned(v);
             Ok(())
         }
         Op::AllocTypedCtor(v, ctor) => {
@@ -1684,6 +1846,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             ctx.arrays.remove(v);
             ctx.grades.insert(v.clone(), 1);
             ctx.alive.insert(v.clone());
+            ctx.mark_assigned(v);
             Ok(())
         }
         Op::AllocArray(v, sort) => {
@@ -1699,14 +1862,17 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             ctx.tags.remove(v);
             ctx.grades.insert(v.clone(), 1);
             ctx.alive.insert(v.clone());
+            ctx.mark_assigned(v);
             Ok(())
         }
         Op::ArrayLen { dst, arr } => {
+            ctx.require_assigned(arr)?;
             let len = ctx
                 .arrays
                 .get(arr)
                 .map(|(_, n)| *n)
                 .ok_or_else(|| format!("len({arr}): {arr} is not an array"))?;
+            ctx.mark_assigned(dst);
             let n = ctx.var_num(dst, VarKind::Const);
             let value = Value::Int(len as i64);
             ctx.heap.set_value(n, value.clone());
@@ -1715,12 +1881,23 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             Ok(())
         }
         Op::ArrayRead { dst, arr, idx } => {
+            ctx.require_assigned(arr)?;
             let (elem, len) = ctx
                 .arrays
                 .get(arr)
                 .cloned()
                 .ok_or_else(|| format!("{arr}[i]: {arr} is not an array"))?;
             check_array_index(ctx, idx, len)?;
+            // a statically-int index var proves it was assigned an int
+            // (its sort comes from an assignment), so only reject when the
+            // var is still unassigned (§9.10 applies to declared vars)
+            if let Index::Var(iv) = idx
+                && ctx.unassigned.contains(iv)
+            {
+                return Err(format!(
+                    "array index '{iv}' is declared but never assigned on this path (§9.10)"
+                ));
+            }
             if ctx.grade_of_var(arr) == 0 {
                 return Err(format!("{arr}[i]: {arr} is null — allocate it first"));
             }
@@ -1729,19 +1906,30 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                     ctx.var_num(dst, VarKind::Ref); // pointer element yields a ref
                 }
                 fs => {
+                    ctx.var_num(dst, VarKind::Const);
                     ctx.set_sort(dst, elem_sort(&fs))?;
                     ctx.lit.remove(dst);
                 }
             }
+            ctx.mark_assigned(dst);
             Ok(())
         }
         Op::ArrayWrite { arr, idx, src } => {
+            ctx.require_assigned(arr)?;
             let (elem, len) = ctx
                 .arrays
                 .get(arr)
                 .cloned()
                 .ok_or_else(|| format!("{arr}[i] = {src}: {arr} is not an array"))?;
             check_array_index(ctx, idx, len)?;
+            if let Index::Var(iv) = idx
+                && ctx.unassigned.contains(iv)
+            {
+                return Err(format!(
+                    "array index '{iv}' is declared but never assigned on this path (§9.10)"
+                ));
+            }
+            ctx.require_assigned(src)?;
             if ctx.grade_of_var(arr) == 0 {
                 return Err(format!("{arr}[i] = {src}: {arr} is null"));
             }
@@ -1782,12 +1970,20 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             Ok(())
         }
         Op::ArrayWriteLit { arr, idx, val } => {
+            ctx.require_assigned(arr)?;
             let (elem, len) = ctx
                 .arrays
                 .get(arr)
                 .cloned()
                 .ok_or_else(|| format!("{arr}[i] = {val:?}: {arr} is not an array"))?;
             check_array_index(ctx, idx, len)?;
+            if let Index::Var(iv) = idx
+                && ctx.unassigned.contains(iv)
+            {
+                return Err(format!(
+                    "array index '{iv}' is declared but never assigned on this path (§9.10)"
+                ));
+            }
             match elem {
                 FieldSort::Ptr(_) => {
                     return Err(format!(
@@ -1807,12 +2003,20 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             Ok(())
         }
         Op::ArrayWriteNull { arr, idx } => {
+            ctx.require_assigned(arr)?;
             let (elem, len) = ctx
                 .arrays
                 .get(arr)
                 .cloned()
                 .ok_or_else(|| format!("{arr}[i] = null: {arr} is not an array"))?;
             check_array_index(ctx, idx, len)?;
+            if let Index::Var(iv) = idx
+                && ctx.unassigned.contains(iv)
+            {
+                return Err(format!(
+                    "array index '{iv}' is declared but never assigned on this path (§9.10)"
+                ));
+            }
             if !matches!(elem, FieldSort::Ptr(_)) {
                 return Err(format!(
                     "{arr}[i] = null: element is data sort {}, not a pointer",
@@ -1822,6 +2026,8 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             Ok(())
         }
         Op::Borrow(y, x) => {
+            ctx.require_assigned(x)?;
+            ctx.mark_assigned(y);
             let xn = ctx.var_num(x, VarKind::Own);
             if ctx.heap.link_of(&Port::Own(xn)).is_none() && ctx.grade_of_var(x) == 0 {
                 return Err(format!(
@@ -1845,6 +2051,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             Ok(())
         }
         Op::Drop(x) => {
+            ctx.require_assigned(x)?;
             // lattice check: grade must be exactly 1 AND alive on all paths
             let grade = ctx.grade_of_var(x);
             if grade != 1 {
@@ -1881,6 +2088,8 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             Ok(())
         }
         Op::Read(dst, src, field) => {
+            ctx.require_assigned(src)?;
+            ctx.mark_assigned(dst);
             let sn = ctx.var_num(src, VarKind::Own);
             if !ctx.heap.target_alive(sn, "own") && ctx.grade_of_var(src) == 0 {
                 return Err(format!(
@@ -1943,6 +2152,8 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             Ok(())
         }
         Op::Write(dst, field, src) => {
+            ctx.require_assigned(dst)?;
+            ctx.require_assigned(src)?;
             let dn = ctx.var_num(dst, VarKind::Own);
             if ctx.grade_of_var(dst) == 0 {
                 return Err(format!(
@@ -2027,6 +2238,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             Ok(())
         }
         Op::WriteLit(dst, field, val) => {
+            ctx.require_assigned(dst)?;
             let dn = ctx.var_num(dst, VarKind::Own);
             let grade = ctx.grade_of_var(dst);
             if grade == 0 {
@@ -2063,6 +2275,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             Ok(())
         }
         Op::WriteNull(dst, field) => {
+            ctx.require_assigned(dst)?;
             let dn = ctx.var_num(dst, VarKind::Own);
             if ctx.grade_of_var(dst) == 0 {
                 return Err(format!(
@@ -2097,6 +2310,8 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
         }
         Op::Copy(dst, src) => {
             // §9.9: value copy — read src's literal/sort into dst
+            ctx.require_assigned(src)?;
+            ctx.mark_assigned(dst);
             let n = ctx.var_num(src, VarKind::Const);
             let d = ctx.var_num(dst, VarKind::Const);
             if let Some(v) = ctx.heap.get_value(n).cloned() {
@@ -2109,6 +2324,8 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             Ok(())
         }
         Op::Move(dst, src) => {
+            ctx.require_assigned(src)?;
+            ctx.mark_assigned(dst);
             let sn = ctx.var_num(src, VarKind::Own);
             let dn = ctx.var_num(dst, VarKind::Own);
             ctx.heap.rewire_own(sn, dn);
@@ -2126,6 +2343,8 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
         }
         Op::MoveField(dst, src, path) => {
             // h = move h.next — move ownership along a pointer field.
+            ctx.require_assigned(src)?;
+            ctx.mark_assigned(dst);
             let sn = ctx.var_num(src, VarKind::Own);
             if ctx.grade_of_var(src) == 0 {
                 return Err(format!(
@@ -2215,9 +2434,12 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             ctx.heap.set_value(n, val.clone());
             ctx.lit.insert(v.clone(), val.clone());
             ctx.set_sort(v, Sort::of_value(val))?;
+            ctx.mark_assigned(v);
             Ok(())
         }
         Op::Add(v, val) => {
+            ctx.require_assigned(v)?;
+            ctx.mark_assigned(v);
             let n = ctx.var_num(v, VarKind::Const);
             // Precise when the addend is a literal: int + int stays int at
             // runtime, so returned/argument values keep their declared sort.
@@ -2246,6 +2468,9 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             Ok(())
         }
         Op::AddVar(v, src) => {
+            ctx.require_assigned(v)?;
+            ctx.require_assigned(src)?;
+            ctx.mark_assigned(v);
             let n = ctx.var_num(v, VarKind::Const);
             // sort of the result: join of v's sort and src's sort, kept numeric
             let ss = ctx
@@ -2288,6 +2513,9 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             Ok(())
         }
         Op::AddFieldConst(v, src, field) => {
+            ctx.require_assigned(v)?;
+            ctx.require_assigned(src)?;
+            ctx.mark_assigned(v);
             let n = ctx.var_num(v, VarKind::Const);
             ctx.set_sort(v, Sort::Num)?;
             let sn = ctx.var_num(src, VarKind::Own);
@@ -2312,11 +2540,50 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             }
             Ok(())
         }
-        Op::If { .. } | Op::While { .. } => {
-            Err("internal: if/while sugar op reached the checker (desugar first)".into())
+        // §9.10: if/while/match are pure sugar, but a hand-built AST (or a
+        // desugarer bug) may still carry them here — check the sub-ops
+        // inline instead of rejecting, so definite assignment is still
+        // enforced inside the branches.
+        Op::If { then, els, .. } => {
+            // both branches see the same incoming ctx; check them on clones,
+            // then join: §9.10 definite assignment is a must analysis, so the
+            // post-if unassigned set is the UNION of the two branch outcomes
+            // (a var assigned on only one branch is still unassigned after).
+            let mut tctx = ctx.clone();
+            for op in then.iter() {
+                check_op(&mut tctx, op, program, label)?;
+            }
+            let mut ectx = ctx.clone();
+            for op in els.iter() {
+                check_op(&mut ectx, op, program, label)?;
+            }
+            *ctx = join(&tctx, &ectx);
+            Ok(())
         }
-        Op::Match { .. } => {
-            Err("internal: match sugar op reached the checker (desugar first)".into())
+        Op::While { body, .. } => {
+            // loop may run zero times: after the loop, a var is assigned only
+            // if assigned in the incoming ctx (body may not have run) — so
+            // check the body on a clone for read errors, but keep ctx's
+            // unassigned set unchanged for the post-loop state.
+            let mut bctx = ctx.clone();
+            for op in body.iter() {
+                check_op(&mut bctx, op, program, label)?;
+            }
+            Ok(())
+        }
+        Op::Match { arms, .. } => {
+            // exactly one arm runs; post-match state is the join (union for
+            // §9.10 unassigned) of all arm outcomes.
+            let mut acc_ctx = ctx.clone();
+            for (_, body) in arms {
+                let mut bctx = ctx.clone();
+                for op in body.iter() {
+                    check_op(&mut bctx, op, program, label)?;
+                }
+                acc_ctx = join(&acc_ctx, &bctx);
+            }
+            *ctx = acc_ctx;
+            Ok(())
         }
     }
 }
@@ -3630,5 +3897,238 @@ state 'mid(n: int, acc: int) {
 "#,
         );
         assert!(bad.is_err(), "drop on a const var must be rejected");
+    }
+
+    // ---- §9.10: declaration-only variables (var x: T) ----
+
+    #[test]
+    fn var_decl_assigned_then_read_is_accepted() {
+        check_src(
+            r#"state 'start {
+  rule start {
+    var x: int;
+    x = 5;
+    acc = 0;
+    acc += x;
+    goto(end, acc)
+  }
+}
+"#,
+        )
+        .expect("declared + assigned + read must pass");
+    }
+
+    #[test]
+    fn var_decl_read_before_assignment_is_rejected() {
+        let err = check_src(
+            r#"state 'start {
+  rule start {
+    var x: int;
+    acc = 0;
+    acc += x;
+    goto(end, acc)
+  }
+}
+"#,
+        )
+        .expect_err("reading an unassigned declared var must be rejected");
+        assert!(
+            err.iter()
+                .any(|e| e.contains("never assigned on this path")),
+            "expected a definite-assignment error, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn var_decl_assigned_on_both_branches_is_accepted() {
+        check_src(
+            r#"state 'start {
+  rule start {
+    var x: int;
+    n = 1;
+    if (n > 0) { x = 5 } else { x = 6 };
+    acc = 0;
+    acc += x;
+    goto(end, acc)
+  }
+}
+"#,
+        )
+        .expect("assigned on both branches must pass");
+    }
+
+    #[test]
+    fn var_decl_assigned_on_one_branch_only_is_rejected() {
+        let err = check_src(
+            r#"state 'start {
+  rule start {
+    var x: int;
+    n = 1;
+    if (n > 0) { x = 5 } else { acc = 0 };
+    acc = 0;
+    acc += x;
+    goto(end, acc)
+  }
+}
+"#,
+        )
+        .expect_err("assigned on only one branch must be rejected after the join");
+        assert!(
+            err.iter()
+                .any(|e| e.contains("never assigned on this path")),
+            "expected a definite-assignment error, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn var_decl_assigned_in_loop_maybe_zero_times_is_rejected() {
+        let err = check_src(
+            r#"state 'start {
+  rule start {
+    var x: int;
+    n = 0;
+    while (n > 0) { x = 5; n += -1 };
+    acc = 0;
+    acc += x;
+    goto(end, acc)
+  }
+}
+"#,
+        )
+        .expect_err("a while loop may run zero times — post-loop read must be rejected");
+        assert!(
+            err.iter()
+                .any(|e| e.contains("never assigned on this path")),
+            "expected a definite-assignment error, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn var_decl_redeclared_in_same_rule_is_rejected() {
+        let err = check_src(
+            r#"state 'start {
+  rule start {
+    var x: int;
+    var x: int;
+    x = 1;
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect_err("double declaration must be rejected");
+        assert!(
+            err.iter()
+                .any(|e| e.contains("declared twice") || e.contains("one declaration per variable")),
+            "expected a re-declaration error, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn var_decl_sort_mismatch_on_assignment_is_rejected() {
+        let err = check_src(
+            r#"state 'start {
+  rule start {
+    var x: int;
+    x = "oops";
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect_err("assigning a string to an int-declared var must be rejected (§9.8)");
+        assert!(
+            err.iter()
+                .any(|e| e.contains("one variable holds one sort") || e.contains("sort")),
+            "expected a sort error, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn var_decl_cross_state_goto_with_unassigned_var_is_rejected() {
+        let err = check_src(
+            r#"state 'start {
+  rule start {
+    var x: int;
+    goto(work, x)
+  }
+}
+
+state 'work {
+  rule work {
+    goto(end)
+  }
+}
+"#,
+        )
+        .expect_err("cross-state goto passing an unassigned var must be rejected");
+        assert!(
+            err.iter().any(|e| e.contains("never assigned")),
+            "expected a §9.10 goto error, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn var_decl_cross_state_goto_star_with_unassigned_var_is_rejected() {
+        let err = check_src(
+            r#"state 'start {
+  rule start {
+    var x: int;
+    n = 1;
+    goto(work, *)
+  }
+}
+
+state 'work {
+  rule work {
+    goto(end)
+  }
+}
+"#,
+        )
+        .expect_err("goto * must not carry an unassigned declared var across states");
+        assert!(
+            err.iter().any(|e| e.contains("passes the whole scope")),
+            "expected a §9.10 star-goto error, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn var_decl_drop_before_assignment_is_rejected() {
+        let err = check_src(
+            r#"state 'start {
+  rule start {
+    var h: own;
+    drop(h);
+    goto(end)
+  }
+}
+"#,
+        )
+        .expect_err("dropping an unassigned own var must be rejected");
+        assert!(
+            err.iter()
+                .any(|e| e.contains("never assigned on this path")),
+            "expected a definite-assignment error, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn var_decl_own_assigned_then_dropped_is_accepted() {
+        check_src(
+            r#"type cell = { val: int }
+
+state 'start {
+  rule start {
+    var h: own;
+    alloc(h, cell);
+    acc = 7;
+    drop(h);
+    goto(end, acc)
+  }
+}
+"#,
+        )
+        .expect("declare own + alloc + drop must pass");
     }
 }

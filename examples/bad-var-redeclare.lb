@@ -1,0 +1,13 @@
+// NEGATIVE (compile-time, §9.10): one declaration per variable — declaring
+// `var x: int` twice in the same rule is a compile error.
+// Fix: declare x once.
+
+state 'start {
+  rule start {
+    var x: int;
+    var x: int;
+    x = 1;
+    goto(end, x)
+  }
+
+}

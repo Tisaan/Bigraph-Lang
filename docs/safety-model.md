@@ -171,7 +171,19 @@ every `goto('mid, …)` is then checked against it (exact for explicit lists
 and `@`; `*` requires the declared params, extras tolerated), so a mismatched
 interface is a compile error rather than a scope violation discovered later.
 
-## 9. Priorities and exclusivity (§9.5)
+## 9. Declaration-only variables and definite assignment (§9.10)
+
+`var x: T` declares `x` with a kind/sort but **no value**. The static checker
+runs a **definite-assignment must-analysis** over the label fixpoint: a
+declared var must be assigned on *every* path before it is read, before it
+crosses a state boundary (`goto('s, x)` / `*` / `@`), and before the program
+halts with it unassigned. At joins the unassigned set unions — a var assigned
+on only one `if` branch, or only inside a `while` body that may run zero
+times, is still unassigned afterwards. This closes the "read of a null /
+uninitialized handle" hole at compile time: the runtime never sees an
+unassigned declared var (the `Declare` instruction itself is a no-op).
+
+## 10. Priorities and exclusivity (§9.5)
 
 Several rules may guard the same state. To keep execution
 deterministic, guards on one state must be **mutually exclusive** — proven by
@@ -180,7 +192,7 @@ z3 (`guard_i ∧ guard_j` unsat) — **or** disambiguated by an explicit
 guard fires and exclusivity is only required within the same priority level
 (that's how catch-all rules coexist with specific handlers).
 
-## 10. What is *not* guaranteed (v1 limits)
+## 11. What is *not* guaranteed (v1 limits)
 
 - No I/O, no concurrency, no resizable arrays (fixed `[T; n]` with `int`
   indices and matcher-enforced bounds is supported), no cycle GC

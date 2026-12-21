@@ -1,0 +1,19 @@
+// POSITIVE (§9.10): `var x: T` declares a variable with a kind/sort but no
+// value yet. It must be assigned on every path before it is read or passed
+// across a state boundary — here both branches assign x, so the read after
+// the if is legal. Declare itself is a runtime no-op; acc ends at 5 + 1 = 6.
+
+state 'start {
+  rule start {
+    var x: int;
+    var total: int;
+    n = 1;
+    if (n > 0) { x = 5 } else { x = 0 };
+    total = 0;
+    total += x;
+    total += 1;
+    acc = total;
+    goto(end, acc)
+  }
+
+}

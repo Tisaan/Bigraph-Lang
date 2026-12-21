@@ -130,6 +130,8 @@ fn lex(src: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
                     "on" => Some("on"),
                     "use" => Some("use"),
                     "builtin" => Some("builtin"),
+                    // §9.10: `var x: T` — declaration-only variable (no value yet).
+                    "var" => Some("var"),
                     _ => None,
                 };
                 match s.as_str() {
@@ -1455,6 +1457,16 @@ impl Parser {
                     Ok(Op::Goto(l, Vec::new()))
                 }
             }
+            Tok::Kw("var") => {
+                // §9.10: `var x: T` — declaration-only variable. `T` is a
+                // value sort, a handle kind, `label` or `fn` (same set as fn
+                // parameter types).
+                self.next();
+                let v = self.ident()?;
+                self.eat_punct(':')?;
+                let (kind, sort) = self.parse_fn_type()?;
+                Ok(Op::Declare(v, kind, sort))
+            }
             Tok::Kw("call") => {
                 self.next();
                 let (indirect, name, args) = self.parse_call_tail()?;
@@ -2148,5 +2160,59 @@ mod tests {
                 |op| matches!(op, Op::Alloc2(v, fs) if v == "h" && fs == &vec!["v".to_string()])
             )
         );
+    }
+
+    #[test]
+    fn var_declaration_parses_to_declare_op() {
+        // §9.10: `var x: int` parses to Op::Declare with kind const + sort int.
+        let p = parse(
+            r#"state 'start {
+  rule start {
+    var x: int;
+    x = 1;
+    goto(end, x)
+  }
+
+}
+"#,
+        )
+        .expect("var decl must parse");
+        let ops = &p.rules[0].effect;
+        assert!(
+            ops.iter().any(|op| matches!(
+                op,
+                Op::Declare(v, VarKind::Const, Some(Sort::Int)) if v == "x"
+            )),
+            "expected Op::Declare(\"x\", Const, Some(Int)), got: {ops:?}"
+        );
+    }
+
+    #[test]
+    fn var_declaration_accepts_all_fn_param_kinds() {
+        // §9.10: the type position accepts the same set as fn params.
+        for (src_sort, kind, sort) in [
+            ("int", VarKind::Const, Some(Sort::Int)),
+            ("float", VarKind::Const, Some(Sort::Float)),
+            ("string", VarKind::Const, Some(Sort::Str)),
+            ("bool", VarKind::Const, Some(Sort::Bool)),
+            ("sym", VarKind::Const, Some(Sort::Sym)),
+            ("label", VarKind::Label, Some(Sort::Label)),
+            ("fn", VarKind::Fn, Some(Sort::Fn)),
+            ("own", VarKind::Own, None),
+            ("ref", VarKind::Ref, None),
+            ("const", VarKind::Const, None),
+        ] {
+            let p = parse(&format!(
+                "state 'start {{ rule start {{ var x: {src_sort}; goto(end) }} }}\n"
+            ))
+            .unwrap_or_else(|e| panic!("var x: {src_sort} must parse: {e}"));
+            assert!(
+                p.rules[0].effect.iter().any(
+                    |op| matches!(op, Op::Declare(v, k, s) if v == "x" && *k == kind && *s == sort)
+                ),
+                "var x: {src_sort} → wrong Declare, got: {:?}",
+                p.rules[0].effect
+            );
+        }
     }
 }

@@ -154,6 +154,52 @@ non-callable `call *x`).
 **`goto`, `ret` and `call` stay special control-flow instructions** — they are
 not built-ins.
 
+### §9.10 — declaration-only variables (`var x: T`)
+
+A plain assignment (`x = 1`, `alloc(h, T)`, …) both *introduces* and *values*
+a variable in one step. `var x: T` separates the two: it **declares** `x` with
+a kind/sort but **no value yet**.
+
+```lb
+state 'start {
+  rule start {
+    var x: int;        // declare: x exists, kind const, sort int — but no value
+    var h: own;        // declare an owning handle (starts null)
+    x = 5;             // NOW x is assigned
+    acc = 0; acc += x; // reading x is legal — it was assigned on this path
+    alloc(h, cell);    // NOW h is assigned
+    drop(h);
+    goto(end, acc)
+  }
+}
+```
+
+`T` is the same type set as fn parameters: `int | float | string | bool | sym
+| label | fn | own | ref | const`. **One declaration per variable** — a second
+`var x: …` in the same rule is a compile error. The declared sort is enforced
+by §9.8 as usual: `var x: int; x = "oops"` is rejected (one variable, one
+sort).
+
+**Definite assignment (must-analysis).** A declared var must be assigned on
+*every* path before it is used:
+
+- **Read** (`acc += x`, `x.f = …`, `drop(x)`, `call f(x)`, …): compile error
+  if `x` is still unassigned on the current path —
+  `'x' is declared but never assigned on this path — assign it before reading`.
+- **Join** (`if`/`while`/`match` exit): a var assigned on only one branch is
+  still unassigned after the join; a `while` loop may run zero times, so a
+  var assigned only inside the body is unassigned after it.
+- **Cross-state boundary**: `goto('s, x)`, `goto('s, *)` and `goto('s, @)`
+  reject any declared-but-unassigned var in the interface — it has no value
+  to pass. Same-scope (sugar-internal) gotos keep the var in scope, where
+  reads still require assignment.
+- **Halt**: a var still unassigned on a path that reaches `end`/`done` is
+  reported as a backstop.
+
+`var x: T` is a **runtime no-op** — the static checker is authoritative; the
+bytecode keeps a `Declare` instruction only for round-tripping, and the runner
+ignores it.
+
 ### Arrays
 
 `alloc(a, [int; 4])` allocates a fixed-size array. Indices must be
@@ -332,6 +378,7 @@ A variable may hold **only one sort** in its whole scope:
 | `move(y, x)` — `y = move x` | move the owning handle |
 | `y = move x.f.g` | move ownership out of a pointer-field path (list walk: `h = move h.next`) |
 | `drop(x)` | free — **only legal when the link is exactly `{own(x), selfOf}`** |
+| `var x: T` | **declare** a variable with kind/sort but no value (§9.10); must be assigned on every path before any read or cross-state goto — a runtime no-op, the checker is authoritative |
 | `x = lit` | assign a value: `42`, `2.5`, `"str"`, `true`, `'sym`, `@label`, `fn name`, `builtin name`, `null` |
 | `x = src` | **copy** a value var (`Op::Copy`) — not an ownership move; moves use `move` |
 | `x += n` | numeric add |
@@ -417,6 +464,7 @@ explicit `inv:` overrides the inference.
 | `examples/goto-at.lb` | **§9.7 sugar**: `goto(mid2, @)` forwards the same entry interface the current state was entered with |
 | `examples/call-builtin.lb` | **§9.9**: built-ins callable via `call builtin name(…)` and as first-class values (`op = builtin drop; call *op(h)`); acc = 42 |
 | `examples/state-signature.lb` | **§9.9**: `state 'mid(n: int, acc: int)` entry-interface signature checked at every `goto('mid, …)`; acc = 6 |
+| `examples/var-decl.lb` | **§9.10**: `var x: int` declaration-only variables; assigned on both branches before the read; acc = 6 |
 | `examples/bad-drop-borrow.lb` | **rejected**: drop with live borrow (static + runtime) |
 | `examples/bad-double-drop.lb` | **rejected**: double free (static + runtime) |
 | `examples/bad-join-grade.lb` | **rejected statically**: a `borrow` on one incoming path raises the joined link grade to ω, so `drop` after the join is refused |
@@ -446,6 +494,10 @@ explicit `inv:` overrides the inference.
 | `examples/bad-sort-join.lb` | **rejected statically (§9.8)**: `s` arrives at the join as string on one path, int on the other — sort conflict |
 | `examples/bad-state-signature.lb` | **rejected statically (§9.9)**: `goto` passes a string where the state signature declares `int` |
 | `examples/bad-builtin-kind.lb` | **rejected statically (§9.9)**: `call *x` where `x` holds an int, not a callable |
+| `examples/bad-var-unassigned.lb` | **rejected statically (§9.10)**: reading a `var`-declared var before assigning it |
+| `examples/bad-var-branch.lb` | **rejected statically (§9.10)**: var assigned on only one `if` branch — still unassigned after the join |
+| `examples/bad-var-goto.lb` | **rejected statically (§9.10)**: cross-state `goto(work, x)` passes a declared-but-unassigned var |
+| `examples/bad-var-redeclare.lb` | **rejected statically (§9.10)**: `var x: int` declared twice in the same rule |
 
 ## Architecture
 
@@ -499,6 +551,10 @@ state gets an abstract summary; rules are transfer functions; summaries
 - literal values (`lit`): join keeps the value only if equal on both sides, else ⊤;
 - var kinds: join = meet (`own` survives only if own on both sides);
 - static sorts (`sorts`) and var→type-name (`types`): keep only if equal on both sides, else ⊤;
+- §9.10 definite-assignment (`unassigned`): **must-analysis** — join = **union**
+  (a declared var is unassigned at a join if unassigned on *any* incoming
+  path), so a var assigned on only one `if` branch stays unassigned after
+  the join, and a `while` body's assignment does not count after the loop;
 - the **abstract heap itself is joined** (`Heap::join_heaps`): link partitions union (union-find over ports), objects union by id, field/var values keep-if-equal. The first inflow into a label seeds (bottom), later inflows join.
 
 `drop(x)` then requires grade(x) = 1 **and** x alive — so `bad-join-grade.lb`

@@ -1,0 +1,18 @@
+// NEGATIVE (compile-time, §9.10): a cross-state `goto(work, x)` passes x
+// across a state boundary, but x is declared and never assigned in 'start —
+// it has no value to pass. Fix: assign x first (or drop it from the args).
+
+state 'start {
+  rule start {
+    var x: int;
+    goto(work, x)
+  }
+
+}
+
+state 'work {
+  rule work {
+    goto(end)
+  }
+
+}

@@ -264,7 +264,8 @@ fn effect_writes(effects: &[Op], vars: &mut HashSet<String>, fields: &mut HashSe
             | Op::AllocTyped(v, _)
             | Op::AllocTypedCtor(v, _)
             | Op::Drop(v)
-            | Op::Borrow(v, _) => {
+            | Op::Borrow(v, _)
+            | Op::Declare(v, _, _) => {
                 vars.insert(v.clone());
             }
             Op::Write(dst, f, _) | Op::WriteLit(dst, f, _) | Op::WriteNull(dst, f) => {
@@ -421,6 +422,7 @@ fn transfer(program: &Program, effects: &[Op], facts: &mut Facts) -> Transfer {
             | Op::Write(_, _, _)
             | Op::WriteLit(_, _, _)
             | Op::WriteNull(_, _)
+            | Op::Declare(_, _, _)
             | Op::If { .. }
             | Op::While { .. }
             | Op::Match { .. } => {}

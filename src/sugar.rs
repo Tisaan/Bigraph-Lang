@@ -646,7 +646,11 @@ pub fn desugar(program: &Program) -> Program {
         for rr in &rules {
             for op in &rr.effect {
                 if let Op::Goto(l, _) = op
-                    && !l.starts_with("__")
+                    // §9.10: record the owner for EVERY sugar-internal goto
+                    // target (labels starting with `__`), not only non-`__`
+                    // ones — the checker's scope_owner() falls back to the
+                    // label itself when it is missing, which wrongly marks
+                    // same-state sugar labels as cross-state gotos.
                     && !state_labels.contains(l)
                     && !label_owner.iter().any(|(n, _)| n == l)
                 {
@@ -781,26 +785,80 @@ fn infer_inv(mut p: Program) -> Program {
                 Op::Alloc2(v, _)
                 | Op::AllocTyped(v, _)
                 | Op::AllocTypedCtor(v, _)
-                | Op::Drop(v) => push_kind(&mut inv, &mut seen, v, VarKind::Own),
-                Op::Move(_, s) => push_kind(&mut inv, &mut seen, s, VarKind::Own),
+                | Op::Drop(v) => {
+                    // §9.10: skip vars that are declared with `var v: own` in
+                    // this rule — the Declare op introduces them.
+                    if !r
+                        .effect
+                        .iter()
+                        .any(|op| matches!(op, Op::Declare(d, _, _) if d == v))
+                    {
+                        push_kind(&mut inv, &mut seen, v, VarKind::Own)
+                    }
+                }
+                Op::Move(_, s) => {
+                    if !r
+                        .effect
+                        .iter()
+                        .any(|op| matches!(op, Op::Declare(d, _, _) if d == s))
+                    {
+                        push_kind(&mut inv, &mut seen, s, VarKind::Own)
+                    }
+                }
                 Op::Read(_, s, _) | Op::Write(s, _, _) | Op::WriteNull(s, _) => {
-                    push_kind(&mut inv, &mut seen, s, VarKind::Own)
+                    if !r
+                        .effect
+                        .iter()
+                        .any(|op| matches!(op, Op::Declare(d, _, _) if d == s))
+                    {
+                        push_kind(&mut inv, &mut seen, s, VarKind::Own)
+                    }
                 }
                 Op::Borrow(y, x) => {
-                    push_kind(&mut inv, &mut seen, y, VarKind::Ref);
-                    push_kind(&mut inv, &mut seen, x, VarKind::Own);
+                    let declared = |v: &String| {
+                        r.effect
+                            .iter()
+                            .any(|op| matches!(op, Op::Declare(d, _, _) if d == v))
+                    };
+                    if !declared(y) {
+                        push_kind(&mut inv, &mut seen, y, VarKind::Ref);
+                    }
+                    if !declared(x) {
+                        push_kind(&mut inv, &mut seen, x, VarKind::Own);
+                    }
                 }
                 Op::Set(v, val) => {
-                    let k = match val {
-                        Value::Label(_) => VarKind::Label,
-                        Value::Fn(_) => VarKind::Fn,
-                        _ => VarKind::Const,
-                    };
-                    push_kind(&mut inv, &mut seen, v, k);
+                    // §9.10: a Set on a declared var is its assignment — do
+                    // not also record a kind constraint for it in inv:
+                    // seed_inv would pre-introduce the var and make the
+                    // Declare op look like a re-declaration.
+                    let declared = r
+                        .effect
+                        .iter()
+                        .any(|op| matches!(op, Op::Declare(d, _, _) if d == v));
+                    if !declared {
+                        let k = match val {
+                            Value::Label(_) => VarKind::Label,
+                            Value::Fn(_) => VarKind::Fn,
+                            _ => VarKind::Const,
+                        };
+                        push_kind(&mut inv, &mut seen, v, k);
+                    }
                 }
                 Op::Add(v, _) | Op::AddFieldConst(v, _, _) | Op::AddVar(v, _) => {
-                    push_kind(&mut inv, &mut seen, v, VarKind::Const)
+                    // §9.10: skip declared vars (see Op::Set above)
+                    if !r
+                        .effect
+                        .iter()
+                        .any(|op| matches!(op, Op::Declare(d, _, _) if d == v))
+                    {
+                        push_kind(&mut inv, &mut seen, v, VarKind::Const)
+                    }
                 }
+                // §9.10: `var x: T` introduces the var itself in the checker
+                // — do NOT add it to inv: (seed_inv would pre-introduce it
+                // and the Declare op would then look like a re-declaration).
+                Op::Declare(_, _, _) => {}
                 _ => {}
             }
         }

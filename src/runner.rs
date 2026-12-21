@@ -1254,6 +1254,9 @@ impl Runner {
                 let n = self.var_num(*v);
                 self.heap.set_value(n, val.clone());
             }
+            // §9.10: `var x: T` has no runtime effect — the checker already
+            // verified the declaration and its later assignment statically.
+            Ins::Declare(_, _, _) => {}
             Ins::Add(v, val) => {
                 let n = self.var_num(*v);
                 let vn = sym::name(*v);
@@ -1997,5 +2000,46 @@ state 'mid(n: int, acc: int) {
 "#,
         );
         assert!(res.expect("runs").starts_with("halted at"), "must halt");
+    }
+
+    #[test]
+    fn var_decl_program_runs_and_produces_correct_acc() {
+        // §9.10: `var x: T` is a runtime no-op; once assigned, the var behaves
+        // like a normal one.
+        let acc = run_acc(
+            r#"state 'start {
+  rule start {
+    var x: int;
+    var total: int;
+    x = 5;
+    total = 0;
+    total += x;
+    total += 1;
+    acc = total;
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(6), "var-decl program must compute 6");
+    }
+
+    #[test]
+    fn var_decl_own_handle_runs_and_drops() {
+        let acc = run_acc(
+            r#"type cell = { val: int }
+
+state 'start {
+  rule start {
+    var h: own;
+    alloc(h, cell);
+    acc = 7;
+    drop(h);
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(7));
     }
 }

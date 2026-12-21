@@ -77,7 +77,11 @@ pub enum Ins {
     Move(u32, u32),            // dst, src
     /// §9.9: value copy `dst = move src` on a const var (from builtin move).
     Copy(u32, u32), // dst, src
-    MoveField(u32, u32, u32),  // dst, src, path id
+    /// §9.10: `var x: T` — declaration-only; no runtime effect (the checker
+    /// tracks assignment statically). Kept in the IR so traces/diagnostics
+    /// show it.
+    Declare(u32, VarKind, Option<Sort>),
+    MoveField(u32, u32, u32), // dst, src, path id
     Drop(u32),
     Set(u32, Value),
     Add(u32, Value),
@@ -275,6 +279,7 @@ fn lower_op(op: &Op, low: &mut Lower) -> Ins {
         Op::WriteNull(dst, f) => Ins::WriteNull(low.var(dst), low.path(f)),
         Op::Move(dst, src) => Ins::Move(low.var(dst), low.var(src)),
         Op::Copy(dst, src) => Ins::Copy(low.var(dst), low.var(src)),
+        Op::Declare(v, kind, sort) => Ins::Declare(low.var(v), *kind, *sort),
         Op::MoveField(dst, src, path) => Ins::MoveField(low.var(dst), low.var(src), low.path(path)),
         Op::Drop(x) => Ins::Drop(low.var(x)),
         Op::Set(v, val) => Ins::Set(low.var(v), val.clone()),
@@ -451,6 +456,7 @@ pub fn op_to_ast(i: &Ins) -> Op {
         Ins::WriteNull(d, p) => Op::WriteNull(sym::name(*d), sym::name(*p)),
         Ins::Move(d, s) => Op::Move(sym::name(*d), sym::name(*s)),
         Ins::Copy(d, s) => Op::Copy(sym::name(*d), sym::name(*s)),
+        Ins::Declare(v, kind, sort) => Op::Declare(sym::name(*v), *kind, *sort),
         Ins::MoveField(d, s, p) => Op::MoveField(sym::name(*d), sym::name(*s), sym::name(*p)),
         Ins::Drop(x) => Op::Drop(sym::name(*x)),
         Ins::Set(v, val) => Op::Set(sym::name(*v), val.clone()),

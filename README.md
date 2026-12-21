@@ -68,6 +68,9 @@ state 'sum {
   `call builtin write(h, 'v, 42)`, `v = call builtin read(h, 'v)`,
   `call builtin drop(h)` — and first-class values: `op = builtin drop; call *op(h)`.
   The old dedicated syntax (`alloc(h, v)`, `drop(h)`, …) remains as sugar.
+- **Declaration-only variables (§9.10)**: `var x: int` declares `x` with a
+  kind/sort but no value; it must be assigned on every path before any read
+  or cross-state `goto` (definite-assignment check, compile-time).
 - **Functions** are independent of rules: `fn f(p: int) -> int { …; ret v }` with
   `dst = call(f, args)` or `dst = call *cb (args)` where `cb = fn f`. Labels are
   first-class too: `cont = @after; goto *cont`.
@@ -82,20 +85,21 @@ Full reference in the [language reference](docs/language-reference.md).
 
 ## Status
 
-Prototype at **v0.2.4**: static + dynamic checking agree on the test suite (safe
+Prototype at **v0.2.5**: static + dynamic checking agree on the test suite (safe
 programs run; drop-with-borrow and double-drop are rejected on both layers).
 Custom types with nominal subtyping (`type D = B { … }`), ADTs/sum types
 (`type Shape = Circle { r: int } | Point`), fixed-size `int`-indexed arrays
 `[T; n]`, first-class functions/labels, explicit state priorities, named paths
-(§9.6), state-scoped variables (§9.7), one-variable-one-sort (§9.8), and the
+(§9.6), state-scoped variables (§9.7), one-variable-one-sort (§9.8), the
 §9.9 uniform callable surface (built-ins via `call builtin name(…)`, first-class
-`builtin name` values, state entry signatures) are implemented. The runner
-executes a flat bytecode IR over an interned (`u32`-id) dense heap
+`builtin name` values, state entry signatures), and §9.10 declaration-only
+variables (`var x: T` with definite-assignment checking) are implemented. The
+runner executes a flat bytecode IR over an interned (`u32`-id) dense heap
 (`src/bytecode.rs`, `src/sym.rs`): no per-step string/clone allocation, O(1)
 exact-link `drop` check, semantics and error output unchanged. Comptime dispatch
 specialization (`src/compile.rs`) prunes statically false guards and dispatches
-directly when one candidate remains. **89 unit tests + 6-case suite + 45 examples**
-(16 positive exit 0, 29 `bad-*` exit 1).
+directly when one candidate remains. **104 unit tests + 6-case suite + 50 examples**
+(17 positive exit 0, 33 `bad-*` exit 1).
 
 Not yet done: machine-checked (Rocq) proof of the core calculus, SMT-inferred loop
 invariants, I/O, concurrency, resizable arrays, cycle GC. See §10 of the idea doc
@@ -103,6 +107,15 @@ and `docs/language-reference.md` → Known v1 limitations.
 
 ## Releases
 
+- **v0.2.5** (2026-12-21) — **§9.10 declaration-only variables**: `var x: T`
+  declares a variable with a kind/sort but no value (T = the fn-param type set:
+  `int|float|string|bool|sym|label|fn|own|ref|const`); one declaration per
+  variable. Definite-assignment check (must-analysis, union at joins): a
+  declared var must be assigned on every path before any read, before a
+  cross-state `goto` (`x`, `*` or `@`), and before the program halts.
+  `Declare` is a runtime no-op — the checker is authoritative. New examples:
+  `var-decl.lb`, `bad-var-unassigned.lb`, `bad-var-branch.lb`, `bad-var-goto.lb`,
+  `bad-var-redeclare.lb`. 104 tests, 50 examples.
 - **v0.2.4** (2026-12-21) — **§9.9 uniform callable surface**: the function-like
   instructions (`alloc`, `borrow`, `move`, `drop`, `len`, …) are also built-in
   functions callable via `call builtin name(args)` / `dst = call builtin name(args)`,

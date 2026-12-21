@@ -1,0 +1,13 @@
+// NEGATIVE (compile-time, §9.10): `var x: int` declares x but never assigns
+// it on this path — reading x (`acc += x`) before assignment is a compile
+// error. Fix: `x = …` before the read.
+
+state 'start {
+  rule start {
+    var x: int;
+    acc = 0;
+    acc += x;
+    goto(end, acc)
+  }
+
+}
