@@ -345,8 +345,14 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
                     continue;
                 }
                 let same_scope = program.scope_owner(&target) == cur_owner;
+                // §9.7: `goto('t, @)` forwards the interface the current state
+                // was ENTERED with — that is the incoming summary (in_sum),
+                // not the post-body ctx (which may have added new vars).
+                let same_as_entry = args.iter().any(|a| matches!(a, Arg::SameAsEntry));
                 let projected = if same_scope {
                     ctx.clone()
+                } else if same_as_entry {
+                    in_sum.clone()
                 } else {
                     project_goto(&ctx, args)
                 };
@@ -663,13 +669,15 @@ fn goto_targets(ops: &[Op]) -> Vec<String> {
 /// that are passed (its per-var entries are filtered the same way).
 fn project_goto(ctx: &Summary, args: &[Arg]) -> Summary {
     // §9.7: `goto('state, *)` (Arg::All) passes the whole current scope.
+    // (Arg::SameAsEntry is handled by the caller via in_sum, since the
+    // entry interface is the incoming summary, not the post-body ctx.)
     let all = args.iter().any(|a| matches!(a, Arg::All));
     let keep: HashSet<&String> = args
         .iter()
         .filter_map(|a| match a {
             Arg::Var(v) => Some(v),
             Arg::Lit(_) => None, // rejected by check_op
-            Arg::All => None,
+            Arg::All | Arg::SameAsEntry => None,
         })
         .collect();
     let mut out = Summary::default();
@@ -1134,6 +1142,11 @@ fn apply_call(
                     "{what}: '*' (whole scope) is only valid in a goto, not a call"
                 ));
             }
+            Arg::SameAsEntry => {
+                return Err(format!(
+                    "{what}: '@' (same entry interface) is only valid in a goto, not a call"
+                ));
+            }
             Arg::Lit(v) => {
                 let have = match v {
                     Value::Label(_) => VarKind::Label,
@@ -1244,7 +1257,8 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                             ));
                         }
                     }
-                    Arg::All => {} // whole scope — nothing to check var-by-var
+                    Arg::All => {}         // whole scope — nothing to check var-by-var
+                    Arg::SameAsEntry => {} // same interface as entry — keep all
                 }
             }
             Ok(())
@@ -3068,6 +3082,59 @@ state 'work {
 "#,
         )
         .expect("goto(*) passes the whole scope — must check");
+    }
+
+    #[test]
+    fn goto_at_forwards_only_the_entry_interface_statically() {
+        // §9.7: `goto(next, @)` in 'mid forwards exactly the vars 'mid was
+        // entered with (n, acc) — NOT junk, which 'start also has. So reading
+        // n/acc in 'next type-checks, but reading junk does not.
+        check_src(
+            r#"state 'start {
+  rule start {
+    n = 1; acc = 0; junk = 9; goto(mid, n, acc)
+  }
+}
+
+state 'mid {
+  rule mid {
+    acc += n; goto(next, @)
+  }
+}
+
+state 'next {
+  rule next {
+    m = 0; m += n; m += acc; goto(end, m)
+  }
+}
+"#,
+        )
+        .expect("goto(@) forwards the entry interface (n, acc) — must check");
+
+        let bad = check_src(
+            r#"state 'start {
+  rule start {
+    n = 1; acc = 0; junk = 9; goto(mid, n, acc)
+  }
+}
+
+state 'mid {
+  rule mid {
+    acc += n; goto(next, @)
+  }
+}
+
+state 'next {
+  rule next {
+    m = 0; m += junk; goto(end, m)
+  }
+}
+"#,
+        );
+        assert!(
+            bad.is_err(),
+            "junk was not passed into 'mid, so @ must not forward it to 'next"
+        );
     }
 
     #[test]

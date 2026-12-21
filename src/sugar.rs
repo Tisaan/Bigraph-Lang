@@ -305,6 +305,14 @@ pub fn desugar(program: &Program) -> Program {
     // it came from, so desugared `__if_*`/`__while_*` labels share the scope
     // of their enclosing user state.
     let mut label_owner: Vec<(String, String)> = Vec::new();
+    // §9.7: the set of user state labels (every rule's at() state). A goto
+    // target that is itself a state label owns its own scope — it must NOT
+    // be recorded as owned by the goto's source state.
+    let state_labels: std::collections::HashSet<String> = program
+        .rules
+        .iter()
+        .filter_map(|r| crate::bytecode::guard_at_label(&r.guard).map(|s| s.to_string()))
+        .collect();
     // One counter shared by rules and fns so generated labels never collide.
     let mut ctr = 0u32;
     // `alloc(x, Name)` is a typed alloc only if Name is a declared type or an
@@ -384,9 +392,12 @@ pub fn desugar(program: &Program) -> Program {
         // §9.7: sugar *dispatch* labels (e.g. `__while_1`, `__match_1`) appear
         // as goto targets but are never emitted as rules — record their owner
         // too, so a goto to them resolves the enclosing state's scope.
+        // User state labels are skipped: they own their own scope.
         for rr in &rules {
             for op in &rr.effect {
                 if let Op::Goto(l, _) = op
+                    && !l.starts_with("__")
+                    && !state_labels.contains(l)
                     && !label_owner.iter().any(|(n, _)| n == l)
                 {
                     label_owner.push((l.clone(), owner.clone()));
@@ -449,6 +460,8 @@ pub fn desugar(program: &Program) -> Program {
                 }
             }
         }
+        // (fn bodies only goto their own `__fn_*` sugar labels or `ret` — no
+        // user state labels — so no state_labels filter is needed here.)
         out.extend(renamed);
         match_sites.extend(
             sites

@@ -1,0 +1,17 @@
+// NEGATIVE (parse error, §9.7): `@` forwards the same entry interface, so
+// it must stand alone like `*` — `goto(work, @, n)` is rejected at parse
+// time. Use either `goto(work, @)` or `goto(work, n, …)`.
+
+state 'start {
+  rule start {
+    n = 1; goto(work, @, n)
+  }
+
+}
+
+state 'work {
+  rule work {
+    goto(end)
+  }
+
+}

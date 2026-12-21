@@ -1,0 +1,33 @@
+// POSITIVE (§9.7 sugar): `goto('state, @)` forwards the SAME entry interface
+// the current state was entered with — no need to re-list the variables.
+// 'start enters 'mid with (n, acc); 'mid's loop back-edge and its exit both
+// use @, so mid2 receives exactly (n, acc) — junk is NOT forwarded.
+// acc ends at 3+2+1 = 6.
+
+state 'start {
+  rule start {
+    n = 3; acc = 0; junk = 99;
+    goto(mid, n, acc)
+  }
+
+}
+
+state 'mid {
+  rule loop {
+    when (n > 0) =>
+    acc += n; n += -1; goto(mid, @)
+  }
+
+  rule fin {
+    when (n <= 0) =>
+    goto(mid2, @)
+  }
+
+}
+
+state 'mid2 {
+  rule m2 {
+    m = 0; m += acc; goto(end, m)
+  }
+
+}

@@ -39,6 +39,14 @@ pub struct Runner {
     /// only carries the vars listed in its entry interface into the target
     /// state's scope.
     pub vars: HashMap<(usize, u32, u32), u32>,
+    /// §9.7: (frame_depth, scope-owner state label id) -> the interned var
+    /// ids that were passed INTO that scope (its entry interface). Used by
+    /// `goto('state, @)` to forward the same interface onward. The entry
+    /// state 'start has an empty interface.
+    pub entry_iface: HashMap<(usize, u32), Vec<u32>>,
+    /// §9.7: the scope owner of the state the runner is currently in
+    /// (updated on every cross-state goto; same-scope gotos keep it).
+    cur_scope: Option<u32>,
     pub steps: usize,
     /// (frame depth, label id, interned rule name) whose selection is pinned
     /// across its ops. Comptime analysis proved no guard input changes
@@ -53,6 +61,8 @@ impl Runner {
             pc: (sym::intern(entry), 0),
             scope_owner: HashMap::new(),
             vars: HashMap::new(),
+            entry_iface: HashMap::new(),
+            cur_scope: None,
             steps: 0,
             active: None,
         }
@@ -66,6 +76,14 @@ impl Runner {
         let name = sym::name(label_id);
         if name == "end" || name == "done" {
             return label_id;
+        }
+        // §9.7: sugar dispatch labels (`__while_1`, `__if_6`, …) have no
+        // label_owner entry of their own — they belong to the enclosing
+        // user state, tracked by cur_scope.
+        if name.starts_with("__")
+            && let Some(cur) = self.cur_scope
+        {
+            return cur;
         }
         self.scope_owner
             .get(&label_id)
@@ -87,6 +105,15 @@ impl Runner {
         if let Some(&n) = self.vars.get(&(depth, scope, sid)) {
             return n;
         }
+        // §9.7: fall back to the current scope (cur_scope) — guard atoms are
+        // evaluated while the pc sits on a dispatch label, but the vars live
+        // in the enclosing state's scope tracked by cur_scope. Look up only:
+        // do NOT create the var in the dispatch label's scope.
+        if let Some(cur) = self.cur_scope
+            && let Some(&n) = self.vars.get(&(depth, cur, sid))
+        {
+            return n;
+        }
         let n = self.heap.fresh();
         self.vars.insert((depth, scope, sid), n);
         n
@@ -105,14 +132,20 @@ impl Runner {
     /// `if`/`while`/`match` bodies and loops.
     fn enter_state(&mut self, target: u32, args: &[ArgI]) -> Result<(u32, usize), String> {
         let depth = self.heap.frames.len() - 1;
-        let src_scope = self.scope_of(self.pc.0);
         let dst_scope = self.scope_of(target);
+        // §9.7: the source scope is the state the vars live in — tracked in
+        // cur_scope (set at run start and after every successful goto),
+        // because after a goto the pc already points at the target label.
+        let src_scope = self.cur_scope.unwrap_or_else(|| self.scope_of(self.pc.0));
         if src_scope == dst_scope {
             return Ok((target, 0)); // same state scope: nothing to transfer
         }
+
         // §9.7: `goto('state, *)` (ArgI::All) expands to every var in the
-        // current scope — collect their ids up front (the loop below removes
-        // entries from self.vars, so we can't iterate it directly).
+        // current scope; `goto('state, @)` (ArgI::SameAsEntry) expands to the
+        // entry interface of the current scope. Collect ids up front (the
+        // loop below removes entries from self.vars, so we can't iterate it
+        // directly).
         let args: Vec<ArgI> = if args.iter().any(|a| matches!(a, ArgI::All)) {
             let mut all: Vec<u32> = self
                 .vars
@@ -122,15 +155,33 @@ impl Runner {
                 .collect();
             all.sort(); // deterministic transfer order
             all.into_iter().map(ArgI::Var).collect()
+        } else if args.iter().any(|a| matches!(a, ArgI::SameAsEntry)) {
+            let mut iface = self
+                .entry_iface
+                .get(&(depth, src_scope))
+                .cloned()
+                .unwrap_or_default();
+            iface.sort();
+            iface.into_iter().map(ArgI::Var).collect()
         } else {
             args.to_vec()
         };
+        // remember the interface the target scope is entered with (used by a
+        // later `goto(…, @)` inside the target state)
+        let passed: Vec<u32> = args
+            .iter()
+            .filter_map(|a| match a {
+                ArgI::Var(v) => Some(*v),
+                _ => None,
+            })
+            .collect();
+        self.entry_iface.insert((depth, dst_scope), passed);
         for a in &args {
             match a {
                 ArgI::Lit(_) => {
                     return Err("goto args must be variables, not literals (§9.7)".into());
                 }
-                ArgI::All => unreachable!("expanded above"),
+                ArgI::All | ArgI::SameAsEntry => unreachable!("expanded above"),
                 ArgI::Var(v) => {
                     let vn = sym::name(*v);
                     let Some(&from) = self.vars.get(&(depth, src_scope, *v)) else {
@@ -175,6 +226,7 @@ impl Runner {
                 }
             }
         }
+        self.cur_scope = Some(dst_scope); // transfer done — now in the target
         Ok((target, 0))
     }
 
@@ -266,6 +318,11 @@ impl Runner {
             .iter()
             .map(|(l, o)| (sym::intern(l), sym::intern(o)))
             .collect();
+        // §9.7: the entry state 'start begins with an empty interface —
+        // `goto('s, @)` in 'start would forward nothing.
+        let entry_scope = self.scope_of(self.pc.0);
+        self.cur_scope = Some(entry_scope);
+        self.entry_iface.insert((0, entry_scope), Vec::new());
         self.run_bc(&bc, &index, &plan, max_steps)
     }
 
@@ -278,6 +335,13 @@ impl Runner {
     ) -> Result<String, String> {
         let trace = std::env::var("LB_TRACE").is_ok();
         self.active = None; // re-established when a rule is selected at op #0
+        // §9.7: entering a fresh run starts in the entry state's scope with an
+        // empty entry interface.
+        if self.cur_scope.is_none() {
+            let s = self.scope_of(self.pc.0);
+            self.cur_scope = Some(s);
+            self.entry_iface.entry((0, s)).or_default();
+        }
 
         // Re-keyed dispatch tables (interned label id -> data), built once.
         let fixed: HashMap<u32, usize> = plan
@@ -595,15 +659,17 @@ impl Runner {
             ));
         }
         // Caller var ids must be resolved before the frame push changes depth.
-        // §9.7: keyed by (caller depth, caller's current scope, var name).
+        // §9.7: keyed by (caller depth, caller's current scope, var name) —
+        // cur_scope, not scope_of(pc): inside a fn body the pc is a `__fn_*`
+        // sugar label but the vars live in the caller's state scope.
         let caller_depth = self.heap.frames.len() - 1;
-        let caller_scope = self.scope_of(self.pc.0);
+        let caller_scope = self.cur_scope.unwrap_or_else(|| self.scope_of(self.pc.0));
         let caller_ids: Vec<Option<u32>> = args
             .iter()
             .map(|a| match a {
                 ArgI::Var(v) => self.vars.get(&(caller_depth, caller_scope, *v)).copied(),
                 ArgI::Lit(_) => None,
-                ArgI::All => None, // unreachable: parser emits All only in goto
+                ArgI::All | ArgI::SameAsEntry => None, // parser emits these only in goto
             })
             .collect();
         let params: Vec<(String, VarKind)> = decl
@@ -654,9 +720,15 @@ impl Runner {
                     }
                 },
                 (ArgI::Var(_), None) => unreachable!(),
-                (ArgI::All, _) => unreachable!("parser emits All only in goto"),
+                (ArgI::All | ArgI::SameAsEntry, _) => {
+                    unreachable!("parser emits All/@ only in goto")
+                }
             }
         }
+        // §9.7: inside the fn frame the scope is the fn's reserved label —
+        // cur_scope must follow the frame change so var lookups (e.g. `ret
+        // h.val`) resolve in the fn scope, not the caller's state scope.
+        self.cur_scope = Some(fn_scope);
         *next_pc = (sym::intern(&fn_label(fname)), 0);
         Ok(())
     }
@@ -765,7 +837,12 @@ impl Runner {
             self.heap.set_value(d, v);
         }
         match ret {
-            Some((l, i)) => *next_pc = (l, i),
+            // §9.7: returning to the caller restores the caller's scope and
+            // its remembered entry interface.
+            Some((l, i)) => {
+                self.cur_scope = Some(self.scope_of(l));
+                *next_pc = (l, i)
+            }
             None => *next_pc = (sym::intern("end"), 0),
         }
         Ok(())
@@ -1467,6 +1544,52 @@ state 'start {
 "#,
         );
         assert_eq!(acc, Value::Int(3));
+    }
+
+    #[test]
+    fn goto_at_forwards_the_entry_interface_at_runtime() {
+        // §9.7: 'start enters 'mid with (n, acc); 'mid forwards @ onward, so
+        // 'next sees exactly n and acc — junk is NOT forwarded. acc = 3+2+1.
+        let (res, r) = run_src(
+            r#"state 'start {
+  rule start {
+    n = 3; acc = 0; junk = 99; goto(mid, n, acc)
+  }
+}
+
+state 'mid {
+  rule loop {
+    when (n > 0) =>
+    acc += n; n += -1; goto(mid, @)
+  }
+
+  rule fin {
+    when (n <= 0) =>
+    goto(next, @)
+  }
+}
+
+state 'next {
+  rule next {
+    m = 0; m += acc; goto(end, m)
+  }
+}
+"#,
+        );
+        assert!(res.expect("runs").starts_with("halted at"), "must halt");
+        // m ended in 'end's scope; next must have seen acc but not junk
+        let next_scope = sym::intern("next");
+        let depth = 0;
+        let has = |name: &str| {
+            let sid = sym::intern(name);
+            r.vars.contains_key(&(depth, next_scope, sid))
+        };
+        assert!(has("acc"), "@ forwarded acc into 'next");
+        assert!(has("n"), "@ forwarded n into 'next");
+        assert!(
+            !has("junk"),
+            "@ must NOT forward junk (not in the entry interface)"
+        );
     }
 
     #[test]

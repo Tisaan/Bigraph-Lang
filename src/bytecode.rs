@@ -84,12 +84,14 @@ pub enum Ins {
 }
 
 /// Interned call argument. `All` is goto-only sugar (`goto('state, *)`):
-/// pass the whole current scope.
+/// pass the whole current scope. `SameAsEntry` (`goto('state, @)`) forwards
+/// the same entry interface the current state was entered with.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ArgI {
     Var(u32),
     Lit(Value),
     All,
+    SameAsEntry,
 }
 
 /// Interned index.
@@ -195,6 +197,7 @@ fn lower_args(args: &[Arg], low: &mut Lower) -> Vec<ArgI> {
             Arg::Var(v) => ArgI::Var(low.var(v)),
             Arg::Lit(v) => ArgI::Lit(v.clone()),
             Arg::All => ArgI::All,
+            Arg::SameAsEntry => ArgI::SameAsEntry,
         })
         .collect()
 }
@@ -211,6 +214,7 @@ fn lower_op(op: &Op, low: &mut Lower) -> Ins {
                     Arg::Var(v) => ArgI::Var(low.var(v)),
                     Arg::Lit(v) => ArgI::Lit(v.clone()),
                     Arg::All => ArgI::All, // unreachable: parser emits All only in goto
+                    Arg::SameAsEntry => ArgI::SameAsEntry, // likewise
                 })
                 .collect(),
             dst: dst.as_ref().map(|d| low.var(d)),
@@ -223,6 +227,7 @@ fn lower_op(op: &Op, low: &mut Lower) -> Ins {
                     Arg::Var(v) => ArgI::Var(low.var(v)),
                     Arg::Lit(v) => ArgI::Lit(v.clone()),
                     Arg::All => ArgI::All, // unreachable: parser emits All only in goto
+                    Arg::SameAsEntry => ArgI::SameAsEntry, // likewise
                 })
                 .collect(),
             dst: dst.as_ref().map(|d| low.var(d)),
@@ -370,6 +375,7 @@ pub fn op_to_ast(i: &Ins) -> Op {
                     ArgI::Var(v) => Arg::Var(sym::name(*v)),
                     ArgI::Lit(v) => Arg::Lit(v.clone()),
                     ArgI::All => Arg::All,
+                    ArgI::SameAsEntry => Arg::SameAsEntry,
                 })
                 .collect(),
         ),
@@ -382,6 +388,7 @@ pub fn op_to_ast(i: &Ins) -> Op {
                     ArgI::Var(v) => Arg::Var(sym::name(*v)),
                     ArgI::Lit(v) => Arg::Lit(v.clone()),
                     ArgI::All => Arg::All,
+                    ArgI::SameAsEntry => Arg::SameAsEntry,
                 })
                 .collect(),
             dst: dst.map(sym::name),
@@ -394,6 +401,7 @@ pub fn op_to_ast(i: &Ins) -> Op {
                     ArgI::Var(v) => Arg::Var(sym::name(*v)),
                     ArgI::Lit(v) => Arg::Lit(v.clone()),
                     ArgI::All => Arg::All,
+                    ArgI::SameAsEntry => Arg::SameAsEntry,
                 })
                 .collect(),
             dst: dst.map(sym::name),

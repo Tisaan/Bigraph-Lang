@@ -119,6 +119,7 @@ another state carries only the variables it lists — its entry interface:
 goto(work)          // nothing crosses; 'work starts with an empty scope
 goto(work, n, h)    // n and h cross into 'work
 goto(work, *)       // sugar: the whole current scope crosses
+goto(work, @)       // sugar: the same entry interface this state was entered with crosses onward
 ```
 
 - Goto arguments must be **variables** (literals are a parse error) and must

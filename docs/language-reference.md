@@ -187,6 +187,7 @@ the variables it lists — its *entry interface*:
 goto(work)            // empty interface: no variables cross into 'work
 goto(work, n, h)      // 'n and 'h cross; everything else from the source state does not exist in 'work
 goto(work, *)         // sugar: pass the WHOLE current scope (cannot be mixed with named vars)
+goto(work, @)         // sugar: pass the SAME entry interface this state was entered with (cannot be mixed with named vars)
 ```
 
 - `goto('label)` alone passes **nothing** — the target state starts with an
@@ -195,6 +196,12 @@ goto(work, *)         // sugar: pass the WHOLE current scope (cannot be mixed wi
   error (`goto arguments must be variables (or * for the whole scope), got …`).
 - `goto('state, *)` is sugar for "pass everything": it must stand alone —
   `goto(work, *, n)` is a parse error (`goto('state, *) must stand alone`).
+- `goto('state, @)` is sugar for "forward the same entry interface onward":
+  it expands at run time to exactly the variables the *current* state was
+  entered with. It must stand alone — `goto(work, @, n)` is a parse error
+  (`goto('state, @) must stand alone`). Use it to chain states without
+  re-listing the interface each hop (`goto(next, @)`). Note `@name` is still
+  a label value; only a bare `@` is the sugar.
 - A passed variable must be **defined in the source state** — passing an
   undefined var is a compile error (`goto passes 'ghost' but 'ghost' is not
   defined in state 'start …`).
@@ -234,7 +241,7 @@ A variable may hold **only one sort** in its whole scope:
 
 | op | meaning |
 |---|---|
-| `goto lbl` / `goto(lbl)` / `goto *x` | jump (direct, or indirect through a label var); `goto(lbl, x, y)` lists the vars that cross into the target state, `goto(lbl, *)` passes the whole scope (§9.7) |
+| `goto lbl` / `goto(lbl)` / `goto *x` | jump (direct, or indirect through a label var); `goto(lbl, x, y)` lists the vars that cross into the target state, `goto(lbl, *)` passes the whole scope, `goto(lbl, @)` forwards the same entry interface (§9.7) |
 | `call(f, args)` / `dst = call(f, args)` | call a declared fn with arguments; the result binds to `dst` |
 | `call *x(args)` / `dst = call *x(args)` | call a **first-class fn** held in var `x` (`cb = fn helper`); checked against the fn value's signature |
 | `ret` / `ret v` | return from the function, optionally binding `v` in the caller's `dst` |
@@ -347,6 +354,8 @@ explicit `inv:` overrides the inference.
 | `examples/bad-sort-join.lb` | **rejected statically (§9.8)**: `s` arrives at the join as string on one path, int on the other — sort conflict |
 | `examples/goto-star.lb` | **§9.7 sugar**: `goto(loop, *)` passes the whole current scope into the target state |
 | `examples/bad-goto-star-mix.lb` | **parse error (§9.7)**: `goto(work, *, n)` — `*` must stand alone |
+| `examples/goto-at.lb` | **§9.7 sugar**: `goto(mid2, @)` forwards the same entry interface the current state was entered with |
+| `examples/bad-goto-at-mix.lb` | **parse error (§9.7)**: `goto(work, @, n)` — `@` must stand alone |
 
 ## Architecture
 

@@ -89,8 +89,9 @@ bytecode IR over an interned (`u32`-id) dense heap (`src/bytecode.rs`,
 check, semantics and error output unchanged. **One variable, one sort (§9.8)**:
 reassigning a var to a different sort, or joining two paths that give the same
 var different sorts, is a compile error (the numeric family int/float is
-exempt). `goto('state, *)` sugar passes the whole current scope. 79 unit
-tests + 6-case suite + 39 examples.
+exempt). `goto('state, *)` sugar passes the whole current scope;
+`goto('state, @)` sugar forwards the same entry interface the current state
+was entered with. 82 unit tests + 6-case suite + 41 examples.
 Not yet done: machine-checked (Rocq) proof of the core calculus, SMT-inferred loop
 invariants, I/O, concurrency, resizable arrays (fixed-size `[T; n]` with `int`
 indices and matcher-enforced bounds exist), cycle GC. See §10 of the idea doc and

@@ -448,11 +448,14 @@ pub enum Index {
 
 /// A call argument: a variable of the caller's frame or a literal value.
 /// `All` is goto-only sugar (`goto('state, *)`): pass the whole current scope.
+/// `SameAsEntry` is goto-only sugar (`goto('state, @)`): forward the same
+/// entry interface the current state was entered with.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Arg {
     Var(String),
     Lit(Value),
     All,
+    SameAsEntry,
 }
 
 /// Value returned by `ret`: a variable of the current frame, a field path

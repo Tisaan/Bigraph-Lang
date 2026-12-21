@@ -11,6 +11,9 @@ enum Tok {
     Bool(bool),
     Sym(String),
     Label(String),
+    /// §9.7: bare `@` (goto('state, @)) — forward the same entry interface
+    /// this state was entered with.
+    AtCtx,
     Kw(&'static str),
     Punct(char),
     Eof,
@@ -26,6 +29,7 @@ fn tok_desc(t: &Tok) -> String {
         Tok::Bool(b) => format!("{b}"),
         Tok::Sym(s) => format!("symbol '{s}'"),
         Tok::Label(l) => format!("label @{l}"),
+        Tok::AtCtx => "'@'".to_string(),
         Tok::Kw(k) => format!("keyword '{k}'"),
         Tok::Punct('>') => "'=>'".to_string(),
         Tok::Punct('Q') => "'=='".to_string(),
@@ -294,10 +298,12 @@ fn lex(src: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
                     }
                 }
                 if s.is_empty() {
-                    return Err(format!(
-                        "{}: '@' must be followed by a label name",
-                        loc(off)
-                    ));
+                    // §9.7: bare '@' in a goto arg means "the same interface
+                    // this state was entered with" (Tok::AtCtx); elsewhere it
+                    // is still an error.
+                    toks.push(Tok::AtCtx);
+                    offs.push(off);
+                    continue;
                 }
                 toks.push(Tok::Label(s));
                 offs.push(off);
@@ -1289,6 +1295,15 @@ impl Parser {
                                     }
                                     args.push(Arg::All);
                                 }
+                                Tok::AtCtx => {
+                                    if !args.is_empty() || matches!(self.peek(), Tok::Punct(',')) {
+                                        return Err(self.err_at(
+                                            &loc,
+                                            "goto('state, @) must stand alone — @ already forwards the same entry interface, cannot mix with named vars",
+                                        ));
+                                    }
+                                    args.push(Arg::SameAsEntry);
+                                }
                                 t => {
                                     return Err(self.err_at(
                                         &loc,
@@ -1819,6 +1834,35 @@ mod tests {
         // literals are still rejected
         assert!(
             parse("state 'start {\n  rule start {\n    n = 1; goto(work, 1)\n  }\n\n}\n").is_err()
+        );
+    }
+
+    #[test]
+    fn goto_at_parses_as_same_as_entry_and_must_stand_alone() {
+        // §9.7: `goto('work, @)` → Arg::SameAsEntry
+        let p =
+            parse("state 'start {\n  rule start {\n    n = 1; goto(work, @)\n  }\n\n}\n").unwrap();
+        assert!(matches!(
+            p.rules[0].effect.last(),
+            Some(Op::Goto(l, args)) if l == "work" && args == &vec![Arg::SameAsEntry]
+        ));
+        // `@` mixed with a named var is a parse error (either position)
+        assert!(
+            parse("state 'start {\n  rule start {\n    n = 1; goto(work, @, n)\n  }\n\n}\n")
+                .is_err()
+        );
+        assert!(
+            parse("state 'start {\n  rule start {\n    n = 1; goto(work, n, @)\n  }\n\n}\n")
+                .is_err()
+        );
+        // `@label` values still parse as labels (not SameAsEntry)
+        let p = parse("state 'start {\n  rule start {\n    cont = @after; goto *cont\n  }\n\n}\n")
+            .unwrap();
+        assert!(
+            p.rules[0]
+                .effect
+                .iter()
+                .any(|op| matches!(op, Op::Set(v, Value::Label(l)) if v == "cont" && l == "after"))
         );
     }
 

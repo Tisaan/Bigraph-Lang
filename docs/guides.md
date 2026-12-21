@@ -283,7 +283,8 @@ a `while` is optional (inferred). See `examples/sugar-if-while.lb`.
 6. Every `path`/`on` assertion holds over the goto CFG (§9.6).
 7. Every cross-state `goto('s, …)` lists only variables defined in the source
    state, and the target state only reads variables it received (§9.7) — or
-   use `goto('s, *)` to pass the whole current scope (it must stand alone).
+   use `goto('s, *)` to pass the whole current scope, or `goto('s, @)` to
+   forward the same entry interface (both must stand alone).
 8. Every variable holds one sort in its whole scope: no reassignment to a
    different sort, and no join where the same var arrives with two different
    sorts (§9.8). The numeric family (int/float) is exempt.

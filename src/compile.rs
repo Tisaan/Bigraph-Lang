@@ -332,14 +332,17 @@ fn transfer(program: &Program, effects: &[Op], facts: &mut Facts) -> Transfer {
                 out.targets.push(l.clone());
                 // §9.7: entering a state clears literal facts except the passed
                 // vars — `*` (Arg::All) keeps everything.
-                if args.iter().any(|a| matches!(a, Arg::All)) {
-                    // whole scope passes: keep all literal facts
+                if args
+                    .iter()
+                    .any(|a| matches!(a, Arg::All | Arg::SameAsEntry))
+                {
+                    // whole scope / same-as-entry passes: keep all literal facts
                 } else {
                     let keep: std::collections::HashSet<&String> = args
                         .iter()
                         .filter_map(|a| match a {
                             Arg::Var(v) => Some(v),
-                            Arg::Lit(_) | Arg::All => None,
+                            Arg::Lit(_) | Arg::All | Arg::SameAsEntry => None,
                         })
                         .collect();
                     facts.lit.retain(|k, _| keep.contains(k));
