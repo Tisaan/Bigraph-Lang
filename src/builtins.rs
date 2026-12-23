@@ -23,6 +23,7 @@
 //! | `n = len(a)`              | `n = call(len, a)`                     |
 //! | `a[i] = v` / `v = a[i]`  | `call(array_write, …)` / `call(array_read, …)` |
 //! | `x += n` / `x += y`       | `x = call(add, x, n)` / `call(add, x, y)` |
+//! | higher-order array ops    | `call builtin array_filter(a, pred)`, `array_find(a, pred)`, `array_sort(a, cmp)`, `array_count(a)` |
 
 use crate::ast::{FnSig, Sort, VarKind};
 
@@ -40,6 +41,10 @@ pub enum Builtin {
     Len,
     ArrayRead,
     ArrayWrite,
+    ArrayFilter,
+    ArrayFind,
+    ArraySort,
+    ArrayCount,
     Add,
 }
 
@@ -57,6 +62,10 @@ impl Builtin {
             Builtin::Len => "len",
             Builtin::ArrayRead => "array_read",
             Builtin::ArrayWrite => "array_write",
+            Builtin::ArrayFilter => "array_filter",
+            Builtin::ArrayFind => "array_find",
+            Builtin::ArraySort => "array_sort",
+            Builtin::ArrayCount => "array_count",
             Builtin::Add => "add",
         }
     }
@@ -74,6 +83,10 @@ impl Builtin {
             "len" => Builtin::Len,
             "array_read" => Builtin::ArrayRead,
             "array_write" => Builtin::ArrayWrite,
+            "array_filter" => Builtin::ArrayFilter,
+            "array_find" => Builtin::ArrayFind,
+            "array_sort" => Builtin::ArraySort,
+            "array_count" => Builtin::ArrayCount,
             "add" => Builtin::Add,
             _ => return None,
         })
@@ -138,6 +151,33 @@ impl Builtin {
                 params: vec![p("arr", VarKind::Own, None), c("idx"), c("src")],
                 ret: None,
             },
+            // Higher-order array operations (v0.2.4): the callback is a
+            // declared `fn` value. The array handle is borrowed (not consumed).
+            Builtin::ArrayFilter => FnSig {
+                params: vec![
+                    p("arr", VarKind::Own, None),
+                    p("pred", VarKind::Fn, Some(Sort::Fn)),
+                ],
+                ret: Some((VarKind::Own, None)),
+            },
+            Builtin::ArrayFind => FnSig {
+                params: vec![
+                    p("arr", VarKind::Own, None),
+                    p("pred", VarKind::Fn, Some(Sort::Fn)),
+                ],
+                ret: Some((VarKind::Const, Some(Sort::Top))),
+            },
+            Builtin::ArraySort => FnSig {
+                params: vec![
+                    p("arr", VarKind::Own, None),
+                    p("cmp", VarKind::Fn, Some(Sort::Fn)),
+                ],
+                ret: Some((VarKind::Own, None)),
+            },
+            Builtin::ArrayCount => FnSig {
+                params: vec![p("arr", VarKind::Own, None)],
+                ret: Some((VarKind::Const, Some(Sort::Int))),
+            },
             // add(dst, rhs): dst is a numeric const var, rhs a value or var
             Builtin::Add => FnSig {
                 params: vec![p("dst", VarKind::Const, Some(Sort::Num)), c("rhs")],
@@ -160,6 +200,10 @@ pub const ALL: &[Builtin] = &[
     Builtin::Len,
     Builtin::ArrayRead,
     Builtin::ArrayWrite,
+    Builtin::ArrayFilter,
+    Builtin::ArrayFind,
+    Builtin::ArraySort,
+    Builtin::ArrayCount,
     Builtin::Add,
 ];
 
@@ -192,5 +236,17 @@ mod tests {
         assert!(lookup("goto").is_none(), "goto stays a special instruction");
         assert!(lookup("ret").is_none());
         assert!(lookup("call").is_none());
+    }
+
+    #[test]
+    fn higher_order_array_builtins_are_registered() {
+        for name in ["array_filter", "array_find", "array_sort", "array_count"] {
+            let b = lookup(name).unwrap_or_else(|| panic!("{name} must be registered"));
+            assert_eq!(b.name(), name);
+            assert!(ALL.contains(&b));
+            let sig = b.sig();
+            assert_eq!(sig.params[0].0, "arr");
+            assert_eq!(sig.params[0].1, VarKind::Own);
+        }
     }
 }

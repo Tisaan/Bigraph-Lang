@@ -458,6 +458,8 @@ pub enum Guard {
     NotNull(String),
     /// numeric guard, discharged to SMT (z3) — §8.7
     Cmp(String, CmpOp, Value),
+    /// var-to-var numeric guard (`a < b`, `a >= b`), also SMT-discharged
+    CmpVar(String, CmpOp, String),
     /// literal equality / inequality (any D sort)
     Eq(String, Value),
     Ne(String, Value),
@@ -584,6 +586,29 @@ pub enum Op {
         dst: String,
         arr: String,
     }, // n = len(a)
+    /// Higher-order fixed-size array operations (v0.2.4): `pred` is a `fn`
+    /// value `(T) -> int|bool`, `cmp` is a `fn` value `(T, T) -> int`.
+    /// `filter`/`sort` return a NEW `[T; n]` array; `find` returns an element
+    /// or `null`; `count` returns the number of non-null slots.
+    ArrayFilter {
+        dst: String,
+        arr: String,
+        pred: String,
+    },
+    ArrayFind {
+        dst: String,
+        arr: String,
+        pred: String,
+    },
+    ArraySort {
+        dst: String,
+        arr: String,
+        cmp: String,
+    },
+    ArrayCount {
+        dst: String,
+        arr: String,
+    },
     Borrow(String, String),          // y := &x
     Read(String, String, String),    // y := x.field
     Write(String, String, String), // x.field := y (data field, or pointer field if the type says @T)
@@ -610,7 +635,7 @@ pub enum Op {
         then: Vec<Op>,
         els: Vec<Op>,
     },
-    /// Sugar: `while [inv: ...] (cond) { body }` → self-referential rule.
+    /// Sugar: `while [constraints] (cond) { body }` → self-referential rule.
     While {
         cond: Box<Guard>,
         body: Vec<Op>,

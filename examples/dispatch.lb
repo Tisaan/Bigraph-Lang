@@ -8,7 +8,7 @@ state 'start {
 }
 
 state 'work {
-  rule work [ inv: mode:const, x:const, y:const, s:const, b:const ] {
+  rule work [ mode:const, x:const, y:const, s:const, b:const ] {
     when (mode == 'fast) && (b == true) && (x > 0) =>
     acc = 0; acc += 1; goto(fin, y, s)
   }

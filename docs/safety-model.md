@@ -166,6 +166,12 @@ A built-in is also a first-class value (`op = builtin drop; call *op(h)`),
 checked against the registry signature; `goto`/`ret`/`call` stay special
 control-flow instructions.
 
+Higher-order array built-ins (`array_filter`, `array_find`, `array_sort`,
+`array_count`) borrow the source array and take a declared `fn` callback; the
+checker verifies the callback's kind, arity, parameter sorts and return sort
+before the runner ever invokes it in a nested frame, and `filter`/`sort`
+allocate a new fixed-size array rather than mutating the source.
+
 A state may declare its entry interface (`state 'mid(n: int, acc: int)`);
 every `goto('mid, …)` is then checked against it (exact for explicit lists
 and `@`; `*` requires the declared params, extras tolerated), so a mismatched

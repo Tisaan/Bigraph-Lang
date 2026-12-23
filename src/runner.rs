@@ -26,6 +26,18 @@ use crate::opt::ProgramIndex;
 use crate::sym;
 use std::collections::{HashMap, HashSet};
 
+/// Interned dispatch tables derived from `CompiledPlan` + `Bytecode` once
+/// per run; cached on the runner so higher-order built-ins can invoke user
+/// `fn` values synchronously via the same step logic.
+#[derive(Clone)]
+struct BytecodeTables {
+    fixed: HashMap<u32, usize>,
+    live: HashMap<u32, Vec<usize>>,
+    dispatch: HashMap<u32, Vec<usize>>,
+    pinned: HashSet<(u32, u32)>,
+    repl: HashMap<(u32, usize, usize), Ins>,
+}
+
 pub struct Runner {
     pub heap: Heap,
     /// Logical program counter: (interned label id, op index within the
@@ -52,6 +64,11 @@ pub struct Runner {
     /// across its ops. Comptime analysis proved no guard input changes
     /// during the rule body.
     active: Option<(usize, u32, u32)>,
+    /// Cached bytecode / dispatch tables / step limit for synchronous nested
+    /// fn calls from higher-order array built-ins (§9.10 / v0.2.4).
+    cached_bc: Option<Bytecode>,
+    cached_tables: Option<BytecodeTables>,
+    max_steps: usize,
 }
 
 impl Runner {
@@ -65,6 +82,9 @@ impl Runner {
             cur_scope: None,
             steps: 0,
             active: None,
+            cached_bc: None,
+            cached_tables: None,
+            max_steps: 10_000,
         }
     }
 
@@ -344,188 +364,211 @@ impl Runner {
         }
 
         // Re-keyed dispatch tables (interned label id -> data), built once.
-        let fixed: HashMap<u32, usize> = plan
-            .fixed_all()
-            .iter()
-            .map(|(l, &r)| (sym::intern(l), r))
-            .collect();
-        let live: HashMap<u32, Vec<usize>> = plan
-            .live_all()
-            .iter()
-            .map(|(l, v)| (sym::intern(l), v.clone()))
-            .collect();
-        let dispatch: HashMap<u32, Vec<usize>> = plan
-            .dispatch_all()
-            .iter()
-            .map(|(l, v)| (sym::intern(l), v.clone()))
-            .collect();
-        let pinned: HashSet<(u32, u32)> = plan
-            .pinned_all()
-            .iter()
-            .map(|(l, r)| (sym::intern(l), sym::intern(r)))
-            .collect();
-        // (label id, block idx, op idx) -> replacement ins for statically
-        // resolved indirect control flow.
-        let repl: HashMap<(u32, usize, usize), Ins> = plan
-            .repl_all()
-            .iter()
-            .filter_map(|((l, r, op), o)| {
-                let &bi = bc.block_index.get(r)?;
-                Some(((sym::intern(l), bi, *op), bytecode::lower_op_shim(o)))
-            })
-            .collect();
+        let tables = BytecodeTables {
+            fixed: plan
+                .fixed_all()
+                .iter()
+                .map(|(l, &r)| (sym::intern(l), r))
+                .collect(),
+            live: plan
+                .live_all()
+                .iter()
+                .map(|(l, v)| (sym::intern(l), v.clone()))
+                .collect(),
+            dispatch: plan
+                .dispatch_all()
+                .iter()
+                .map(|(l, v)| (sym::intern(l), v.clone()))
+                .collect(),
+            pinned: plan
+                .pinned_all()
+                .iter()
+                .map(|(l, r)| (sym::intern(l), sym::intern(r)))
+                .collect(),
+            // (label id, block idx, op idx) -> replacement ins for statically
+            // resolved indirect control flow.
+            repl: plan
+                .repl_all()
+                .iter()
+                .filter_map(|((l, r, op), o)| {
+                    let &bi = bc.block_index.get(r)?;
+                    Some(((sym::intern(l), bi, *op), bytecode::lower_op_shim(o)))
+                })
+                .collect(),
+        };
+        // Cache for synchronous nested fn calls from higher-order built-ins.
+        self.cached_bc = Some(bc.clone());
+        self.cached_tables = Some(tables.clone());
+        self.max_steps = max_steps;
 
         loop {
-            if self.steps >= max_steps {
-                let (label, opidx) = self.pc;
-                return Err(format!(
-                    "step limit exceeded after {max_steps} steps at pc=({},{}) — possible non-termination",
-                    sym::name(label),
-                    opidx
-                ));
+            if let Some(msg) = self.step_bc(bc, index, &tables, max_steps, trace)? {
+                return Ok(msg);
             }
-            self.steps += 1;
-            let (label, opidx) = self.pc;
-            let label_str = sym::name(label);
-            if bc.end_labels.contains(&label) {
-                return Ok(format!("halted at {label_str}"));
-            }
-            // block index of the rule selected at this label (or pinned)
-            let depth = self.heap.frames.len() - 1;
-            let pinned_bi = if opidx > 0 {
-                match &self.active {
-                    Some((d, l, r)) if *d == depth && *l == label => {
-                        bc.block_index.get(&sym::name(*r)).copied()
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            let bi: usize = if let Some(b) = pinned_bi {
-                b
-            } else if let Some(&ri) = fixed.get(&label) {
-                ri
-            } else {
-                let candidates: &[usize] = live
-                    .get(&label)
-                    .map(Vec::as_slice)
-                    .unwrap_or_else(|| bc.by_label.get(&label).map(Vec::as_slice).unwrap_or(&[]));
-                if candidates.is_empty() {
-                    let mut known: Vec<String> = Vec::new();
-                    for b in &bc.blocks {
-                        let n = sym::name(b.label);
-                        if !known.contains(&n) {
-                            known.push(n);
-                        }
-                    }
-                    return Err(format!(
-                        "no rule guards at({label_str}) — stuck at pc=({label_str},{opidx}); labels with rules: {}",
-                        if known.is_empty() {
-                            "(none)".to_string()
-                        } else {
-                            known.join(", ")
-                        }
-                    ));
-                }
-                if trace && self.steps < 6 {
-                    eprintln!(
-                        "pc=({label_str},{opidx}) candidates={:?} fixed={:?}",
-                        candidates
-                            .iter()
-                            .map(|&i| (&bc.blocks[i].name, format!("{:?}", bc.blocks[i].guard)))
-                            .collect::<Vec<_>>(),
-                        fixed.get(&label)
-                    );
-                }
-                // Firing order is precomputed at comptime. Evaluate guards in
-                // that order, stopping at the first true one; shared atoms
-                // within one guard are cached.
-                let order: Vec<usize> = match dispatch.get(&label) {
-                    Some(o) => o
-                        .iter()
-                        .copied()
-                        .filter(|ri| candidates.contains(ri))
-                        .collect(),
-                    None => {
-                        let mut v = candidates.to_vec();
-                        v.sort_by_key(|&i| index.priority_of(&label_str, &bc.blocks[i].name));
-                        v
-                    }
-                };
-                let mut chosen = None;
-                for ri in order {
-                    let b = &bc.blocks[ri];
-                    let mut cache: Vec<Option<bool>> = Vec::new();
-                    if self.eval_guard_pool(index, &b.guard, b.guard.len() - 1, &mut cache, label) {
-                        chosen = Some(ri);
-                        break;
-                    }
-                }
-                match chosen {
-                    Some(c) => c,
-                    None => {
-                        if trace {
-                            for &ci in candidates {
-                                let b = &bc.blocks[ci];
-                                let mut cache: Vec<Option<bool>> = Vec::new();
-                                eprintln!(
-                                    "  candidate {} guard={:?} eval={}",
-                                    b.name,
-                                    b.guard,
-                                    self.eval_guard_pool(
-                                        index,
-                                        &b.guard,
-                                        b.guard.len() - 1,
-                                        &mut cache,
-                                        label
-                                    )
-                                );
-                            }
-                        }
-                        return Ok(format!(
-                            "halted at {label_str} (no guard true among {} candidate rule(s))",
-                            candidates.len()
-                        ));
-                    }
-                }
-            };
-            let block = &bc.blocks[bi];
-            let rule_name = block.name.clone();
-            let rule_name_id = sym::intern(&rule_name);
-            if opidx == 0 && pinned.contains(&(label, rule_name_id)) {
-                self.active = Some((depth, label, rule_name_id));
-            }
-            if opidx >= block.code.len() {
-                // rule exhausted: advance to the rule's final goto target, or halt
-                if !block.code.is_empty()
-                    && let Ins::Goto(t, args) = &bc.ins[block.code.end - 1]
-                {
-                    self.pc = self.enter_state(*t, args)?;
-                } else {
-                    return Ok(format!("halted at {label_str} (rule end)"));
-                }
-                continue;
-            }
-            // A statically resolved `goto *x` / `call *x` runs as a direct op.
-            let op: Ins = match repl.get(&(label, bi, opidx)) {
-                Some(o) => o.clone(),
-                None => bc.ins[block.code.start + opidx].clone(),
-            };
-            let op_dbg = bytecode::op_to_ast(&op);
-            if trace {
-                eprintln!("step {}: {} op#{opidx} {op_dbg:?}", self.steps, rule_name);
-            }
-            // execute one op; control-flow ops set the pc themselves.
-            // Errors are annotated with the pc and op for traceability.
-            let mut next_pc = (label, opidx + 1);
-            if let Err(e) = self.exec_ins(&op, bc, index, rule_name_id, &mut next_pc) {
-                return Err(format!(
-                    "at pc=({label_str},{opidx}) in rule '{rule_name}' op {op_dbg:?}: {e}"
-                ));
-            }
-            self.pc = next_pc;
         }
+    }
+
+    /// Execute one bytecode step. Returns `Ok(Some(msg))` when the program
+    /// halts; `Ok(None)` to continue. Shared by `run_bc` and `call_fn_sync`.
+    fn step_bc(
+        &mut self,
+        bc: &Bytecode,
+        index: &ProgramIndex,
+        tables: &BytecodeTables,
+        max_steps: usize,
+        trace: bool,
+    ) -> Result<Option<String>, String> {
+        if self.steps >= max_steps {
+            let (label, opidx) = self.pc;
+            return Err(format!(
+                "step limit exceeded after {max_steps} steps at pc=({},{}) — possible non-termination",
+                sym::name(label),
+                opidx
+            ));
+        }
+        self.steps += 1;
+        let (label, opidx) = self.pc;
+        let label_str = sym::name(label);
+        if bc.end_labels.contains(&label) {
+            return Ok(Some(format!("halted at {label_str}")));
+        }
+        // block index of the rule selected at this label (or pinned)
+        let depth = self.heap.frames.len() - 1;
+        let pinned_bi = if opidx > 0 {
+            match &self.active {
+                Some((d, l, r)) if *d == depth && *l == label => {
+                    bc.block_index.get(&sym::name(*r)).copied()
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let bi: usize = if let Some(b) = pinned_bi {
+            b
+        } else if let Some(&ri) = tables.fixed.get(&label) {
+            ri
+        } else {
+            let candidates: &[usize] = tables
+                .live
+                .get(&label)
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| bc.by_label.get(&label).map(Vec::as_slice).unwrap_or(&[]));
+            if candidates.is_empty() {
+                let mut known: Vec<String> = Vec::new();
+                for b in &bc.blocks {
+                    let n = sym::name(b.label);
+                    if !known.contains(&n) {
+                        known.push(n);
+                    }
+                }
+                return Err(format!(
+                    "no rule guards at({label_str}) — stuck at pc=({label_str},{opidx}); labels with rules: {}",
+                    if known.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        known.join(", ")
+                    }
+                ));
+            }
+            if trace && self.steps < 6 {
+                eprintln!(
+                    "pc=({label_str},{opidx}) candidates={:?} fixed={:?}",
+                    candidates
+                        .iter()
+                        .map(|&i| (&bc.blocks[i].name, format!("{:?}", bc.blocks[i].guard)))
+                        .collect::<Vec<_>>(),
+                    tables.fixed.get(&label)
+                );
+            }
+            // Firing order is precomputed at comptime. Evaluate guards in
+            // that order, stopping at the first true one; shared atoms
+            // within one guard are cached.
+            let order: Vec<usize> = match tables.dispatch.get(&label) {
+                Some(o) => o
+                    .iter()
+                    .copied()
+                    .filter(|ri| candidates.contains(ri))
+                    .collect(),
+                None => {
+                    let mut v = candidates.to_vec();
+                    v.sort_by_key(|&i| index.priority_of(&label_str, &bc.blocks[i].name));
+                    v
+                }
+            };
+            let mut chosen = None;
+            for ri in order {
+                let b = &bc.blocks[ri];
+                let mut cache: Vec<Option<bool>> = Vec::new();
+                if self.eval_guard_pool(index, &b.guard, b.guard.len() - 1, &mut cache, label) {
+                    chosen = Some(ri);
+                    break;
+                }
+            }
+            match chosen {
+                Some(c) => c,
+                None => {
+                    if trace {
+                        for &ci in candidates {
+                            let b = &bc.blocks[ci];
+                            let mut cache: Vec<Option<bool>> = Vec::new();
+                            eprintln!(
+                                "  candidate {} guard={:?} eval={}",
+                                b.name,
+                                b.guard,
+                                self.eval_guard_pool(
+                                    index,
+                                    &b.guard,
+                                    b.guard.len() - 1,
+                                    &mut cache,
+                                    label
+                                )
+                            );
+                        }
+                    }
+                    return Ok(Some(format!(
+                        "halted at {label_str} (no guard true among {} candidate rule(s))",
+                        candidates.len()
+                    )));
+                }
+            }
+        };
+        let block = &bc.blocks[bi];
+        let rule_name = block.name.clone();
+        let rule_name_id = sym::intern(&rule_name);
+        if opidx == 0 && tables.pinned.contains(&(label, rule_name_id)) {
+            self.active = Some((depth, label, rule_name_id));
+        }
+        if opidx >= block.code.len() {
+            // rule exhausted: advance to the rule's final goto target, or halt
+            if !block.code.is_empty()
+                && let Ins::Goto(t, args) = &bc.ins[block.code.end - 1]
+            {
+                self.pc = self.enter_state(*t, args)?;
+            } else {
+                return Ok(Some(format!("halted at {label_str} (rule end)")));
+            }
+            return Ok(None);
+        }
+        // A statically resolved `goto *x` / `call *x` runs as a direct op.
+        let op: Ins = match tables.repl.get(&(label, bi, opidx)) {
+            Some(o) => o.clone(),
+            None => bc.ins[block.code.start + opidx].clone(),
+        };
+        let op_dbg = bytecode::op_to_ast(&op);
+        if trace {
+            eprintln!("step {}: {} op#{opidx} {op_dbg:?}", self.steps, rule_name);
+        }
+        // execute one op; control-flow ops set the pc themselves.
+        // Errors are annotated with the pc and op for traceability.
+        let mut next_pc = (label, opidx + 1);
+        if let Err(e) = self.exec_ins(&op, bc, index, rule_name_id, &mut next_pc) {
+            return Err(format!(
+                "at pc=({label_str},{opidx}) in rule '{rule_name}' op {op_dbg:?}: {e}"
+            ));
+        }
+        self.pc = next_pc;
+        Ok(None)
     }
 
     /// Evaluate a postfix guard pool (root = last element), caching atoms
@@ -565,6 +608,26 @@ impl Runner {
                     CmpOp::Le => cur <= n,
                     CmpOp::Gt => cur > n,
                     CmpOp::Ge => cur >= n,
+                }
+            }
+            Atom::CmpVar(v, op, w) => {
+                let vn = self.var_num_at(label, *v);
+                let wn = self.var_num_at(label, *w);
+                let a = self
+                    .heap
+                    .get_value(vn)
+                    .and_then(|x| x.as_num())
+                    .unwrap_or(0.0);
+                let b = self
+                    .heap
+                    .get_value(wn)
+                    .and_then(|x| x.as_num())
+                    .unwrap_or(0.0);
+                match op {
+                    CmpOp::Lt => a < b,
+                    CmpOp::Le => a <= b,
+                    CmpOp::Gt => a > b,
+                    CmpOp::Ge => a >= b,
                 }
             }
             Atom::Eq(v, val) => {
@@ -848,6 +911,142 @@ impl Runner {
         Ok(())
     }
 
+    /// §9.10 (v0.2.4): invoke a declared `fn` value synchronously from a
+    /// higher-order array built-in. Pushes a frame, steps the bytecode until
+    /// `ret` pops it, and returns the value bound to a temporary caller var.
+    fn call_fn_sync(
+        &mut self,
+        fname: &str,
+        vals: &[Value],
+        index: &ProgramIndex,
+    ) -> Result<Value, String> {
+        let decl = index
+            .fn_decl(fname)
+            .ok_or_else(|| format!("callback fn '{fname}' is not declared"))?;
+        if decl.sig.params.len() != vals.len() {
+            return Err(format!(
+                "callback fn '{fname}' expects {} arg(s), got {}",
+                decl.sig.params.len(),
+                vals.len()
+            ));
+        }
+        for (i, (p, k, psort)) in decl.sig.params.iter().enumerate() {
+            if matches!(k, VarKind::Own | VarKind::Ref) {
+                return Err(format!(
+                    "callback fn '{fname}' parameter '{p}' must be a value (const), not a handle"
+                ));
+            }
+            if let Some(want) = psort {
+                let got = Sort::of_value(&vals[i]);
+                if *want != Sort::Top && !crate::checker::sort_fits(*want, got) {
+                    return Err(format!(
+                        "callback fn '{fname}' parameter '{p}' expects {}, got {}",
+                        want.name(),
+                        got.name()
+                    ));
+                }
+            }
+        }
+        let saved_pc = self.pc;
+        let saved_scope = self.cur_scope;
+        let saved_active = self.active;
+        let saved_depth = self.heap.frames.len();
+        let ret_label = saved_scope.unwrap_or_else(|| self.scope_of(saved_pc.0));
+        let tmp_sid = sym::intern("__higher_order_ret");
+        let args: Vec<ArgI> = vals.iter().map(|v| ArgI::Lit(v.clone())).collect();
+        let mut unused_pc = (ret_label, saved_pc.1 + 1);
+        self.do_call(
+            fname,
+            &args,
+            &Some(tmp_sid),
+            ret_label,
+            &mut unused_pc,
+            index,
+        )?;
+        // `do_call` only writes through `next_pc`; the nested step loop reads
+        // `self.pc`, so move it to the callee entry (and clear pinned state).
+        self.pc = unused_pc;
+        self.active = None;
+        let bc = self
+            .cached_bc
+            .clone()
+            .ok_or("internal: bytecode not cached for higher-order builtin")?;
+        let tables = self
+            .cached_tables
+            .clone()
+            .ok_or("internal: dispatch tables not cached for higher-order builtin")?;
+        let trace = std::env::var("LB_TRACE").is_ok();
+        while self.heap.frames.len() > saved_depth {
+            if self
+                .step_bc(&bc, index, &tables, self.max_steps, trace)?
+                .is_some()
+            {
+                return Err(format!("callback fn '{fname}' halted without ret"));
+            }
+        }
+        self.pc = saved_pc;
+        self.cur_scope = saved_scope;
+        self.active = saved_active;
+        let tmp_key = self
+            .vars
+            .keys()
+            .find(|(d, _, s)| *d == saved_depth - 1 && *s == tmp_sid)
+            .copied()
+            .ok_or_else(|| format!("callback fn '{fname}' returned no value"))?;
+        let tmp_var = self.vars.remove(&tmp_key).unwrap();
+        // If the callback's declared return type is a value, `do_ret` bound it.
+        if let Some((_, Some(_))) = decl.sig.ret {
+            self.heap
+                .get_value(tmp_var)
+                .cloned()
+                .ok_or_else(|| format!("callback fn '{fname}' returned no value"))
+        } else {
+            Ok(Value::Null)
+        }
+    }
+
+    /// Resolve a callback var holding `Value::Fn(fname)` to its fn name.
+    fn array_cb_name(&mut self, cb: u32) -> Result<String, String> {
+        let n = self.var_num(cb);
+        let vn = sym::name(cb);
+        match self.heap.get_value(n) {
+            Some(Value::Fn(f)) => Ok(f.clone()),
+            Some(other) => Err(format!(
+                "callback '{vn}' holds {other:?}, not a fn value — assign '{vn} = fn name' first"
+            )),
+            None => Err(format!("callback '{vn}' has no value")),
+        }
+    }
+
+    /// Read the non-null value elements of a fixed-size array.
+    fn array_values(&mut self, arr: u32) -> Result<(FieldSort, usize, Vec<Option<Value>>), String> {
+        let n = self.var_num(arr);
+        let an = sym::name(arr);
+        let (elem, len) = self
+            .heap
+            .obj_of_var(n)
+            .and_then(|id| self.heap.objs.get(&id))
+            .and_then(|o| o.array.clone())
+            .ok_or_else(|| format!("higher-order array op: '{an}' is not an array"))?;
+        let mut vals = Vec::with_capacity(len);
+        for i in 0..len {
+            vals.push(self.heap.array_get(n, i as i64)?.cloned());
+        }
+        Ok((elem, len, vals))
+    }
+
+    /// Truthiness of a predicate result: int/float nonzero or bool true.
+    fn truthy(v: &Value, what: &str) -> Result<bool, String> {
+        match v {
+            Value::Bool(b) => Ok(*b),
+            Value::Int(i) => Ok(*i != 0),
+            Value::Float(f) => Ok(*f != 0.0),
+            other => Err(format!(
+                "{what}: predicate must return int or bool, got {other:?}"
+            )),
+        }
+    }
+
     fn array_index(&mut self, idx: &IndexI) -> Result<i64, String> {
         match idx {
             IndexI::Lit(i) => Ok(*i),
@@ -1006,6 +1205,85 @@ impl Runner {
                     .ok_or_else(|| format!("len({an}): {an} is not an array"))?;
                 let d = self.var_num(*dst);
                 self.heap.set_value(d, Value::Int(len as i64));
+            }
+            Ins::ArrayFilter(dst, arr, pred) => {
+                let (elem, len, vals) = self.array_values(*arr)?;
+                let fname = self.array_cb_name(*pred)?;
+                let mut kept = Vec::new();
+                for v in vals.into_iter().flatten() {
+                    let r = self.call_fn_sync(&fname, std::slice::from_ref(&v), index)?;
+                    if Self::truthy(&r, "array_filter")? {
+                        kept.push(v);
+                    }
+                }
+                let d = self.var_num(*dst);
+                self.heap.alloc_array(d, elem, len);
+                for (i, v) in kept.into_iter().enumerate() {
+                    self.heap.array_set(d, i as i64, v)?;
+                }
+            }
+            Ins::ArrayFind(dst, arr, pred) => {
+                let (_, _, vals) = self.array_values(*arr)?;
+                let fname = self.array_cb_name(*pred)?;
+                let mut found = Value::Null;
+                for v in vals.into_iter().flatten() {
+                    let r = self.call_fn_sync(&fname, std::slice::from_ref(&v), index)?;
+                    if Self::truthy(&r, "array_find")? {
+                        found = v;
+                        break;
+                    }
+                }
+                let d = self.var_num(*dst);
+                self.heap.set_value(d, found);
+            }
+            Ins::ArraySort(dst, arr, cmp) => {
+                let (elem, len, vals) = self.array_values(*arr)?;
+                let fname = self.array_cb_name(*cmp)?;
+                let mut items: Vec<Value> = vals.into_iter().flatten().collect();
+                let mut err = None;
+                items.sort_by(|a, b| {
+                    if err.is_some() {
+                        return std::cmp::Ordering::Equal;
+                    }
+                    match self.call_fn_sync(&fname, &[a.clone(), b.clone()], index) {
+                        Ok(Value::Int(i)) => {
+                            if i < 0 {
+                                std::cmp::Ordering::Less
+                            } else if i > 0 {
+                                std::cmp::Ordering::Greater
+                            } else {
+                                std::cmp::Ordering::Equal
+                            }
+                        }
+                        Ok(Value::Float(f)) if f < 0.0 => std::cmp::Ordering::Less,
+                        Ok(Value::Float(f)) if f > 0.0 => std::cmp::Ordering::Greater,
+                        Ok(Value::Float(_)) => std::cmp::Ordering::Equal,
+                        Ok(other) => {
+                            err = Some(format!(
+                                "array_sort: comparator '{fname}' must return int, got {other:?}"
+                            ));
+                            std::cmp::Ordering::Equal
+                        }
+                        Err(e) => {
+                            err = Some(e);
+                            std::cmp::Ordering::Equal
+                        }
+                    }
+                });
+                if let Some(e) = err {
+                    return Err(e);
+                }
+                let d = self.var_num(*dst);
+                self.heap.alloc_array(d, elem, len);
+                for (i, v) in items.into_iter().enumerate() {
+                    self.heap.array_set(d, i as i64, v)?;
+                }
+            }
+            Ins::ArrayCount(dst, arr) => {
+                let (_, _, vals) = self.array_values(*arr)?;
+                let count = vals.into_iter().flatten().count();
+                let d = self.var_num(*dst);
+                self.heap.set_value(d, Value::Int(count as i64));
             }
             Ins::ArrayRead { dst, arr, idx } => {
                 let i = self.array_index(idx)?;
@@ -2041,5 +2319,61 @@ state 'start {
 "#,
         );
         assert_eq!(acc, Value::Int(7));
+    }
+
+    #[test]
+    fn array_higher_order_builtins_filter_find_sort_count() {
+        let acc = run_acc(
+            r#"fn is_big(x: int) -> int { if (x > 3) { ret 1 }; ret 0 }
+fn gt_zero(x: int) -> int { if (x > 0) { ret 1 }; ret 0 }
+fn cmp_asc(a: int, b: int) -> int {
+  if (a < b) { ret -1 };
+  if (a > b) { ret 1 };
+  ret 0
+}
+
+state 'start {
+  rule start {
+    alloc(a, [int; 5]);
+    a[0] = 7; a[1] = 2; a[2] = 9; a[3] = 1; a[4] = 5;
+    f = fn is_big;
+    out = call builtin array_filter(a, f);
+    n = call builtin array_count(out);       // 3
+    g = fn gt_zero;
+    found = call builtin array_find(a, g);   // 7
+    c = fn cmp_asc;
+    sorted = call builtin array_sort(a, c);  // 1,2,5,7,9
+    acc = sorted[0];
+    last = sorted[4];
+    acc += last; acc += n; acc += found;     // 1 + 9 + 3 + 7 = 20
+    drop(a); drop(out); drop(sorted);
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(20));
+    }
+
+    #[test]
+    fn array_higher_order_builtin_as_first_class_value() {
+        let acc = run_acc(
+            r#"fn pos(x: int) -> bool { if (x > 0) { ret true }; ret false }
+
+state 'start {
+  rule start {
+    alloc(a, [int; 3]);
+    a[0] = 1; a[1] = -2; a[2] = 3;
+    p = fn pos;
+    bf = builtin array_filter;
+    out = call *bf(a, p);
+    acc = call builtin array_count(out);     // 2
+    drop(a); drop(out);
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(2));
     }
 }

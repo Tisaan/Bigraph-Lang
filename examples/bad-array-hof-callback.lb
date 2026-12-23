@@ -1,0 +1,14 @@
+// NEGATIVE (compile-time, v0.2.4): a higher-order array built-in's callback
+// must be a declared `fn` value (`p = fn name`), not a plain int var.
+
+state 'start {
+  rule start {
+    alloc(a, [int; 2]);
+    a[0] = 1;
+    p = 42;
+    out = call builtin array_filter(a, p);
+    drop(a); drop(out);
+    goto(end)
+  }
+
+}

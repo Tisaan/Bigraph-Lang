@@ -218,9 +218,9 @@ fn guard_truth_in(g: &Guard, label: &str, facts: &Facts) -> Option<bool> {
                 CmpOp::Ge => cur >= rhs,
             })
         }),
-        // Nullness and field paths are dynamic state, not literal facts.
-        // Neither is the ADT tag (heap metadata, not a scalar literal).
-        Guard::IsNull(_) | Guard::NotNull(_) | Guard::IsCtor(_, _) => None,
+        // Var-to-var comparisons depend on two runtime values (and nullness /
+        // ADT tags are heap state), so no static truth is available.
+        Guard::CmpVar(_, _, _) | Guard::IsNull(_) | Guard::NotNull(_) | Guard::IsCtor(_, _) => None,
     }
 }
 
@@ -235,6 +235,10 @@ fn guard_reads(g: &Guard, vars: &mut HashSet<String>, fields: &mut HashSet<Strin
         Guard::Not(inner) => guard_reads(inner, vars, fields),
         Guard::Eq(v, _) | Guard::Ne(v, _) | Guard::Cmp(v, _, _) | Guard::IsCtor(v, _) => {
             vars.insert(v.clone());
+        }
+        Guard::CmpVar(v, _, w) => {
+            vars.insert(v.clone());
+            vars.insert(w.clone());
         }
         Guard::IsNull(p) | Guard::NotNull(p) => {
             vars.insert(p.split('.').next().unwrap_or(p).to_string());
@@ -265,7 +269,11 @@ fn effect_writes(effects: &[Op], vars: &mut HashSet<String>, fields: &mut HashSe
             | Op::AllocTypedCtor(v, _)
             | Op::Drop(v)
             | Op::Borrow(v, _)
-            | Op::Declare(v, _, _) => {
+            | Op::Declare(v, _, _)
+            | Op::ArrayFilter { dst: v, .. }
+            | Op::ArrayFind { dst: v, .. }
+            | Op::ArraySort { dst: v, .. }
+            | Op::ArrayCount { dst: v, .. } => {
                 vars.insert(v.clone());
             }
             Op::Write(dst, f, _) | Op::WriteLit(dst, f, _) | Op::WriteNull(dst, f) => {
@@ -411,7 +419,12 @@ fn transfer(program: &Program, effects: &[Op], facts: &mut Facts) -> Transfer {
             | Op::Drop(v) => {
                 facts.lit.remove(v);
             }
-            Op::ArrayLen { dst, .. } | Op::ArrayRead { dst, .. } => {
+            Op::ArrayLen { dst, .. }
+            | Op::ArrayRead { dst, .. }
+            | Op::ArrayFilter { dst, .. }
+            | Op::ArrayFind { dst, .. }
+            | Op::ArraySort { dst, .. }
+            | Op::ArrayCount { dst, .. } => {
                 facts.lit.remove(dst);
             }
             Op::ArrayWrite { .. } | Op::ArrayWriteLit { .. } | Op::ArrayWriteNull { .. } => {}

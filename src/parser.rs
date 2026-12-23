@@ -1039,7 +1039,27 @@ impl Parser {
         Ok(fields)
     }
 
-    /// A rule inside a state body: `rule name [inv: …] { [when (cond) =>] ops }`.
+    /// `[constraints]` or legacy `[inv: constraints]` — at this position the
+    /// bracket can only be an invariant declaration, so `inv:` is redundant.
+    fn parse_inv_bracket(&mut self) -> PResult<Vec<InvConstraint>> {
+        self.eat_punct('[')?;
+        // Backward compat: accept the old `inv:` prefix when followed by a
+        // constraint list `v:kind, …` (and not by a constraint on a var whose
+        // name happens to be `inv`, e.g. `[inv:const]`).
+        let has_prefix = matches!(self.peek(), Tok::Kw("inv"))
+            && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(':')))
+            && matches!(self.toks.get(self.pos + 2), Some(Tok::Ident(_)))
+            && matches!(self.toks.get(self.pos + 3), Some(Tok::Punct(':')));
+        if has_prefix {
+            self.next(); // inv
+            self.next(); // :
+        }
+        let c = self.parse_inv_list()?;
+        self.eat_punct(']')?;
+        Ok(c)
+    }
+
+    /// A rule inside a state body: `rule name [constraints] { [when (cond) =>] ops }`.
     /// Its state label is the enclosing state; there is no `at()` in the guard.
     fn parse_rule(&mut self, state: &str) -> PResult<Rule> {
         self.eat_kw("rule")?;
@@ -1058,12 +1078,7 @@ impl Parser {
             ));
         }
         let inv = if matches!(self.peek(), Tok::Punct('[')) {
-            self.next();
-            self.eat_kw("inv")?;
-            self.eat_punct(':')?;
-            let c = self.parse_inv_list()?;
-            self.eat_punct(']')?;
-            Some(c)
+            Some(self.parse_inv_bracket()?)
         } else {
             None
         };
@@ -1277,15 +1292,6 @@ impl Parser {
                     _ => Guard::Ne(head, self.parse_value()?),
                 },
                 Tok::Punct(op @ ('<' | '>' | 'L' | 'G')) => {
-                    let v = self.parse_value()?;
-                    if v.as_num().is_none() {
-                        return Err(self.err_at(
-                            &loc,
-                            format!(
-                                "comparison rhs must be a number, got {v:?} in condition on '{head}'"
-                            ),
-                        ));
-                    }
                     let cmp = match op {
                         '<' => CmpOp::Lt,
                         'L' => CmpOp::Le,
@@ -1293,7 +1299,23 @@ impl Parser {
                         'G' => CmpOp::Ge,
                         _ => unreachable!(),
                     };
-                    Guard::Cmp(head, cmp, v)
+                    // Numeric comparisons accept either a literal RHS or
+                    // another var (`a < b` — needed by sort comparators).
+                    if matches!(self.peek(), Tok::Ident(_)) {
+                        let rhs = self.ident()?;
+                        Guard::CmpVar(head, cmp, rhs)
+                    } else {
+                        let v = self.parse_value()?;
+                        if v.as_num().is_none() {
+                            return Err(self.err_at(
+                                &loc,
+                                format!(
+                                    "comparison rhs must be a number or var, got {v:?} in condition on '{head}'"
+                                ),
+                            ));
+                        }
+                        Guard::Cmp(head, cmp, v)
+                    }
                 }
                 t => {
                     return Err(self.err_at(
@@ -1376,12 +1398,7 @@ impl Parser {
             Tok::Kw("while") => {
                 self.next();
                 let inv = if matches!(self.peek(), Tok::Punct('[')) {
-                    self.next();
-                    self.eat_kw("inv")?;
-                    self.eat_punct(':')?;
-                    let c = self.parse_inv_list()?;
-                    self.eat_punct(']')?;
-                    Some(c)
+                    Some(self.parse_inv_bracket()?)
                 } else {
                     None
                 };
@@ -2214,5 +2231,64 @@ mod tests {
                 p.rules[0].effect
             );
         }
+    }
+
+    #[test]
+    fn invariant_bracket_omits_inv_prefix() {
+        // The `inv:` prefix is redundant inside `[...]` — both rule and while
+        // accept `[h:own, h:1, acc:const]` directly, while the legacy `[inv: …]`
+        // form still parses for backward compatibility.
+        let new = parse(
+            r#"state 'start {
+  rule start [h:own, h:1, acc:const] {
+    while [h:own, h:1, acc:const] (h != null) { acc += 1 }
+  }
+}
+"#,
+        )
+        .expect("bracket without inv: must parse");
+        let old = parse(
+            r#"state 'start {
+  rule start [inv: h:own, h:1, acc:const] {
+    while [inv: h:own, h:1, acc:const] (h != null) { acc += 1 }
+  }
+}
+"#,
+        )
+        .expect("legacy [inv: …] must still parse");
+        assert_eq!(new.rules[0].inv, old.rules[0].inv);
+        assert!(
+            new.rules[0]
+                .effect
+                .iter()
+                .any(|op| matches!(op, Op::While { inv: Some(_), .. })),
+            "while bracket must parse into Op::While.inv"
+        );
+    }
+
+    #[test]
+    fn var_var_numeric_comparison_parses() {
+        // Comparator callbacks need `a < b` conditions.
+        let p = parse(
+            r#"fn cmp(a: int, b: int) -> int {
+  if (a < b) { ret -1 };
+  if (a >= b) { ret 1 };
+  ret 0
+}
+
+state 'start {
+  rule start {
+    a = 1; b = 2; if (a < b) { acc = 1 } else { acc = 2 }; goto(end, acc)
+  }
+
+}
+"#,
+        )
+        .expect("var-to-var comparisons must parse");
+        assert!(
+            format!("{:?}", p.rules).contains("CmpVar"),
+            "expected Guard::CmpVar in parsed guards, got: {:?}",
+            p.rules
+        );
     }
 }

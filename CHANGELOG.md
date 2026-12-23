@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.2.4 — 2026-12-23 (retagged)
+
+The `v0.2.4` tag was force-moved to this release (superseding the earlier
+0.2.4 commit; includes all of 0.2.5 below):
+
+- **Higher-order array built-ins** (v0.2.4): `array_filter(a, pred)`,
+  `array_find(a, pred)`, `array_sort(a, cmp)` and `array_count(a)` take declared
+  `fn` values as callbacks over fixed-size arrays `[T; n]` (data elements).
+  `filter` and `sort` return a **new** `[T; n]` array (the source is borrowed,
+  not consumed); `filter` packs kept elements from index 0 and leaves trailing
+  slots empty (`null`), which `array_count` counts. `find` returns the first
+  truthy element or `null`. Callbacks can also be supplied via first-class
+  built-in values (`bf = builtin array_filter; out = call *bf(a, pred)`).
+- **Callback checking**: the checker verifies the callback var holds a `fn`
+  value and, when the fn name is known, checks arity, parameter sorts against
+  the array element sort, and the return sort (`int|bool` predicate, `int`
+  comparator). The runner invokes callbacks in their own frame per element /
+  comparison; §9.10 definite assignment guards the array/callback args too.
+- **Var-to-var numeric guards**: `a < b`, `a <= b`, `a > b`, `a >= b` (SMT
+  discharged, with `Not` flipping) so comparator fns can compare two arguments.
+- **Invariant syntax cleanup**: `inv:` is no longer needed inside `[…]` —
+  `rule r [h:own, h:1]` and `while [h:own, h:1] (cond) {…}` are canonical;
+  legacy `[inv: …]` is still accepted for compatibility. Loop invariants
+  themselves remain optional (inferred from the incoming flow).
+- New examples: `array-hof.lb` (positive), `bad-array-hof-callback.lb`,
+  `bad-array-hof-signature.lb` (negative). New tests: 10 (parser 3, checker 7,
+  runner 2, builtins 1 minus overlaps) → 114 total, 53 examples
+  (18 positive exit 0, 35 `bad-*` exit 1).
+- Docs: higher-order array built-ins + var-to-var guards in the language
+  reference (grammar, guard table, ops table, example index), README tour /
+  status / releases, guides, safety model, tutorial.
+
 ## 0.2.5 — 2026-12-21
 
 On top of 0.2.4 (§9.9 uniform callable surface + state entry signatures):

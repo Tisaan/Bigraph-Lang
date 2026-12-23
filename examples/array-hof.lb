@@ -1,0 +1,45 @@
+// POSITIVE (v0.2.4): higher-order built-in array operations taking declared
+// `fn` values — `array_filter`, `array_find`, `array_sort`, `array_count`.
+// `filter`/`sort` return a NEW fixed-size array of the same [int; 5] shape;
+// trailing slots of the shorter filter result are left empty (null).
+// Guards also support var-to-var numeric comparisons (`a < b`) so comparator
+// fns can compare two arguments. acc = 1 + 9 + 3 + 7 = 20.
+
+fn is_big(x: int) -> int {
+  if (x > 3) { ret 1 };
+  ret 0
+}
+fn gt_zero(x: int) -> int {
+  if (x > 0) { ret 1 };
+  ret 0
+}
+fn cmp_asc(a: int, b: int) -> int {
+  if (a < b) { ret -1 };
+  if (a > b) { ret 1 };
+  ret 0
+}
+
+state 'start {
+  rule start {
+    alloc(a, [int; 5]);
+    a[0] = 7; a[1] = 2; a[2] = 9; a[3] = 1; a[4] = 5;
+
+    f = fn is_big;
+    out = call builtin array_filter(a, f);
+    n = call builtin array_count(out);       // 3 (7, 9, 5)
+
+    g = fn gt_zero;
+    found = call builtin array_find(a, g);   // 7
+
+    c = fn cmp_asc;
+    sorted = call builtin array_sort(a, c);  // 1, 2, 5, 7, 9
+    acc = sorted[0];
+    last = sorted[4];
+    acc += last;
+    acc += n;
+    acc += found;
+    drop(a); drop(out); drop(sorted);
+    goto(end, acc)
+  }
+
+}

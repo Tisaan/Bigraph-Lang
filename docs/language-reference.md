@@ -27,7 +27,7 @@ and the [safety model](safety-model.md) in this directory.
 Z3 is taken from the Python `z3-solver` wheel (`pip install z3-solver`); `build.sh` wires
 headers + dylib automatically. Rust via `rustup`.
 
-## The language (v1 surface syntax, v0.2.4)
+## The language (v1 surface syntax, v0.2.5)
 
 A program is a list of **type declarations**, **fn declarations**, **named paths**, and **states**:
 
@@ -41,7 +41,7 @@ fn helper(n: int) -> int {              // independent of states; ret optional a
 path 'gate = 'start -> 'mid => 'fin !'err   // named path: dominance, direct pred, exclusion (§9.6)
 
 state 'name [on 'gate] {                // attach named paths in the header
-  rule r1 [inv: x:own, h:1, ...] {      // inv: optional (inferred if omitted)
+  rule r1 [x:own, h:1, ...] {           // invariant optional (inferred if omitted)
     when (x > 0) && (h != null) =>      // conditions: parenthesized atoms, && joined
     op; op
   }
@@ -154,6 +154,25 @@ non-callable `call *x`).
 **`goto`, `ret` and `call` stay special control-flow instructions** — they are
 not built-ins.
 
+#### Higher-order array built-ins
+
+Four built-ins take **declared `fn` values** as callbacks over fixed-size
+arrays `[T; n]` (data elements only):
+
+| call | callback | result |
+|---|---|---|
+| `out = call builtin array_filter(a, pred)` | `fn(T) -> int\|bool` (truthy = keep) | a **new** `[T; n]` array with kept elements packed from index 0; trailing slots left empty (`null`); the source `a` is borrowed, not consumed |
+| `v = call builtin array_find(a, pred)` | `fn(T) -> int\|bool` | the first truthy element, or `null` |
+| `out = call builtin array_sort(a, cmp)` | `fn(T, T) -> int` (negative: first before second) | a **new** `[T; n]` array sorted ascending; empty slots last |
+| `n = call builtin array_count(a)` | — | number of non-empty slots in `a` (pairs with `array_filter`) |
+
+Callback kinds, arity, parameter sorts and return sort are checked statically
+when the fn name is known; the runner invokes the callback in its own frame
+for each element/comparison. `call *bf(a, pred)` with `bf = builtin array_filter`
+works identically. Numeric guards accept var-to-var comparisons (`a < b`,
+`a >= b`) so comparator fns can compare their two arguments — see
+`examples/array-hof.lb`.
+
 ### §9.10 — declaration-only variables (`var x: T`)
 
 A plain assignment (`x = 1`, `alloc(h, T)`, …) both *introduces* and *values*
@@ -236,19 +255,20 @@ of `c` declares `r` with a compatible sort. **Width subtyping**: a pointer field
 shows an unrelated type being rejected); product `extends` depth subtyping is
 unchanged.
 
-### Inferred `inv:`
+### Inferred invariants
 
-If a rule omits `inv:`, the desugarer infers it from op usage —
+If a rule omits its `[…]` invariant, the desugarer infers it from op usage —
 `alloc`/`drop`/`move`/`read`/`write` on `x` → `x:own`; `borrow(y,x)` → `y:ref, x:own`;
 `x = lit` → `x:const` (or `x:label` for `@lit`); and every own var is `1` (linear) unless
-some rule in the program borrows it. Explicit `inv:` still wins when present.
+some rule in the program borrows it. An explicit `[…]` still wins when present.
 
 ### Guards
 
 | syntax | meaning |
 |---|---|
 | `x == null` / `x != null` | `x` is null / not null (also `x.field`) |
-| `x < n`, `x <= n`, `x > n`, `x >= n` | numeric comparison (z3-checked) |
+| `x < n`, `x <= n`, `x > n`, `x >= n` | numeric comparison against a literal (z3-checked) |
+| `a < b`, `a <= b`, `a > b`, `a >= b` | var-to-var numeric comparison (z3-checked; e.g. sort comparators) |
 | `x == lit` / `x != lit` | equality with a literal of any sort (`=` alone is assignment in effects) |
 | `x is Ctor` | ADT variant test (`alloc(x, Ctor)` tagged `x`; z3 tag atoms are pairwise exclusive) |
 
@@ -366,7 +386,7 @@ A variable may hold **only one sort** in its whole scope:
 | `goto lbl` / `goto(lbl)` / `goto *x` | jump (direct, or indirect through a label var); `goto(lbl, x, y)` lists the vars that cross into the target state, `goto(lbl, *)` passes the whole scope, `goto(lbl, @)` forwards the same entry interface (§9.7); the target's entry signature, if declared, is checked (§9.9) |
 | `call(f, args)` / `dst = call(f, args)` | call a declared fn with arguments; the result binds to `dst` |
 | `call *x(args)` / `dst = call *x(args)` | call a **first-class callable** held in var `x` — a fn value (`cb = fn helper`) or a built-in value (`op = builtin drop`); checked against the value's signature (§9.9) |
-| `call builtin name(args)` / `dst = call builtin name(args)` | call a **built-in function** (`alloc`, `borrow`, `read`, `write`, `write_null`, `move`, `move_field`, `drop`, `len`, `array_read`, `array_write`, `add`) (§9.9); lowers to the same op as the dedicated syntax |
+| `call builtin name(args)` / `dst = call builtin name(args)` | call a **built-in function** (`alloc`, `borrow`, `read`, `write`, `write_null`, `move`, `move_field`, `drop`, `len`, `array_read`, `array_write`, `array_filter`, `array_find`, `array_sort`, `array_count`, `add`) (§9.9); lowers to the same op as the dedicated syntax |
 | `ret` / `ret v` | return from the function, optionally binding `v` in the caller's `dst` |
 | `alloc(x, f1, f2, …)` | allocate an anonymous-shape object, `x` becomes the owning handle — sugar for `x = call builtin alloc("f1,f2, …")` |
 | `alloc(x, T)` | allocate an object of **custom type `T`** (declared with `type T = { f: sort, … }`) |
@@ -388,7 +408,7 @@ A variable may hold **only one sort** in its whole scope:
 | `v = a[i]` / `a[i] = v` / `a[i] = null` | array read/write (int indices, matcher-enforced bounds) |
 | `match x { C { … } \| _ { … } }` | **sugar** — desugars to `x is C` guarded dispatch rules; checked exhaustive statically |
 | `if (cond) { … } else { … }` | **sugar** — desugars to guarded dispatch rules |
-| `while [inv: …] (cond) { … }` | **sugar** — desugars to a self-referential rule; `inv:` optional |
+| `while [constraints] (cond) { … }` | **sugar** — desugars to a self-referential rule; the `[…]` invariant is optional (and can be omitted entirely — inferred), legacy `[inv: …]` still accepted |
 
 `if`/`while` are pure syntax: `sugar.rs` expands them into plain rules with fresh
 labels before checking/running, so the semantics is unchanged by construction.
@@ -434,17 +454,23 @@ fields are real link-graph edges: `h.next = t` joins
 work — and the §2 exact-link drop rule refuses to free an object while a
 `Field` port still points at it (`examples/bad-ptr-drop.lb`).
 
-### Invariants (`inv:`)
+### Invariants (`[constraints]`)
 
-`inv:` annotations on a rule declare the pattern that must hold when the rule's
+`[constraints]` on a rule declare the pattern that must hold when the rule's
 label is reached — for loop rules this is the loop invariant, and it is what lets
 `drop(h)` type-check: `h:1` says the head link is *linear* (grade 1), i.e. no borrow
-is alive. In v1 they are **optional**: omitted ones are inferred (see above), and an
-explicit `inv:` overrides the inference.
+is alive. The `inv:` prefix used to be written inside the brackets
+(`[inv: h:own, h:1]`) and is redundant here — `[h:own, h:1]` is the canonical
+form, while the legacy prefix is still accepted. In v1 invariants are **optional**:
+omitted ones are inferred (see above), and an explicit `[…]` overrides the
+inference. With the inter-rule fixpoint plus §9.10 `var x: T` declarations, a
+`while` usually needs no invariant annotation at all — `while (cond) { … }` is
+enough even when the body handles `own` values and the loop is followed by
+`drop(h)`.
 
 ## Examples
 
-45 files: 16 positive (exit 0) and 29 `bad-*` negative tests (exit 1).
+53 files: 18 positive (exit 0) and 35 `bad-*` negative tests (exit 1).
 
 | file | what it shows |
 |---|---|
@@ -465,6 +491,7 @@ explicit `inv:` overrides the inference.
 | `examples/call-builtin.lb` | **§9.9**: built-ins callable via `call builtin name(…)` and as first-class values (`op = builtin drop; call *op(h)`); acc = 42 |
 | `examples/state-signature.lb` | **§9.9**: `state 'mid(n: int, acc: int)` entry-interface signature checked at every `goto('mid, …)`; acc = 6 |
 | `examples/var-decl.lb` | **§9.10**: `var x: int` declaration-only variables; assigned on both branches before the read; acc = 6 |
+| `examples/array-hof.lb` | **higher-order array built-ins**: `array_filter` / `array_find` / `array_sort` / `array_count` with `fn` callbacks + var-to-var guards (`a < b`); acc = 20 |
 | `examples/bad-drop-borrow.lb` | **rejected**: drop with live borrow (static + runtime) |
 | `examples/bad-double-drop.lb` | **rejected**: double free (static + runtime) |
 | `examples/bad-join-grade.lb` | **rejected statically**: a `borrow` on one incoming path raises the joined link grade to ω, so `drop` after the join is refused |
@@ -498,6 +525,8 @@ explicit `inv:` overrides the inference.
 | `examples/bad-var-branch.lb` | **rejected statically (§9.10)**: var assigned on only one `if` branch — still unassigned after the join |
 | `examples/bad-var-goto.lb` | **rejected statically (§9.10)**: cross-state `goto(work, x)` passes a declared-but-unassigned var |
 | `examples/bad-var-redeclare.lb` | **rejected statically (§9.10)**: `var x: int` declared twice in the same rule |
+| `examples/bad-array-hof-callback.lb` | **rejected statically**: higher-order array built-in callback is an int, not a `fn` value |
+| `examples/bad-array-hof-signature.lb` | **rejected statically**: callback `fn` signature mismatches the operation's arity |
 
 ## Architecture
 
@@ -559,8 +588,9 @@ state gets an abstract summary; rules are transfer functions; summaries
 
 `drop(x)` then requires grade(x) = 1 **and** x alive — so `bad-join-grade.lb`
 (one branch borrows `h`, the other doesn't) is rejected at the join, not just at
-runtime. `inv:` is *verified* against the incoming summary (and only seeds the
-entry label). Field writes/reads move real `Value`s (`h.val = 3`, `acc += h.val`),
+runtime. An explicit `[…]` invariant is *verified* against the incoming summary
+(and only seeds the entry label), so loop invariant declarations can be omitted
+in favor of the inferred flow. Field writes/reads move real `Value`s (`h.val = 3`, `acc += h.val`),
 so examples actually compute — see `examples/compute.lb` (`acc` ends at 6).
 
 Cross-state gotos project the summary onto the listed interface (§9.7), and —
@@ -570,7 +600,7 @@ against it (§9.9): explicit lists and `@` must match the declared params exactl
 
 ## Known v1 limitations
 
-- `inv:` inference is per-rule, not a real loop-invariant fixpoint (v2 item).
+- invariant inference is per-rule, not a real loop-invariant fixpoint (v2 item).
 - Named paths (§9.6) are dominance / predecessor-set / avoidance checks over
   the goto CFG; when any `goto *x` exists the checks are skipped entirely,
   so a path assertion is never falsely accepted.

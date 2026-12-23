@@ -6,10 +6,10 @@
 - variabele can hold one type not type T
 ## 0.2.4
 - rewrite of builti--in call
-- string operation
-- comptime
+- More Operation 
 
 ## 0.2.5
+- More operation
 - Map
 - resizable array
 - numeric grade
@@ -25,6 +25,7 @@
 
 ## 0.4.X
 - Concurent
+- comptime
 
 ## 0.5.X
 - Rocq Prover

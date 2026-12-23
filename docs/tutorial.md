@@ -355,6 +355,38 @@ run zero times. See `examples/var-decl.lb` (accepted, acc = 6) and
 `bad-var-redeclare.lb` (rejected). `var` is a runtime no-op — the static
 checker is authoritative.
 
+## Step 9c — higher-order array operations
+
+Four built-ins take declared `fn` values as callbacks over fixed-size arrays
+`[T; n]` of value elements:
+
+```text
+
+fn is_big(x: int) -> int { if (x > 3) { ret 1 }; ret 0 }
+fn cmp_asc(a: int, b: int) -> int {
+  if (a < b) { ret -1 };
+  if (a > b) { ret 1 };
+  ret 0
+}
+
+state 'start {
+  rule start {
+    alloc(a, [int; 5]); a[0] = 7; a[1] = 2; a[2] = 9; a[3] = 1; a[4] = 5;
+    f = fn is_big; c = fn cmp_asc;
+    out = call builtin array_filter(a, f);  // new array: 7, 9, 5, null, null
+    n = call builtin array_count(out);      // 3
+    sorted = call builtin array_sort(a, c); // new array: 1, 2, 5, 7, 9
+    drop(a); drop(out); drop(sorted);
+    goto(end, n)
+  }
+
+}
+```
+
+`array_find(a, f)` returns the first truthy element (or `null`). Guards now
+support var-to-var numeric comparisons (`a < b`), which is what lets `cmp_asc`
+compare its two arguments. See `examples/array-hof.lb` (acc = 20).
+
 ## Step 10 — subtyping
 
 ```text

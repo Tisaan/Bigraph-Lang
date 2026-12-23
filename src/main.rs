@@ -23,12 +23,12 @@ const SUITE: &[(&str, &str)] = &[
 }
 
 state 'loop {
-  rule loop [ inv: h:own, acc:const, h:1 ] {
+  rule loop [ h:own, acc:const, h:1 ] {
     when (h.next != null) =>
     acc += h.next.val; goto(loop, acc, h)
   }
 
-  rule exit [ inv: h:own, acc:const, h:1 ] {
+  rule exit [ h:own, acc:const, h:1 ] {
     when (h.next == null) =>
     goto(free, h)
   }
@@ -36,7 +36,7 @@ state 'loop {
 }
 
 state 'free {
-  rule free [ inv: h:own, h:1 ] {
+  rule free [ h:own, h:1 ] {
     drop(h); goto(done, h)
   }
 
@@ -94,12 +94,12 @@ state 'done {
 }
 
 state 'dispatch {
-  rule fast [inv: mode:const, x:const, y:const, s:const, b:const] {
+  rule fast [mode:const, x:const, y:const, s:const, b:const] {
     when (mode == 'fast) && (b == true) && (x > 0) =>
     acc = 0; acc += 1; goto(fin, mode, x, y, s, b)
   }
 
-  rule slow [inv: mode:const, x:const, y:const, s:const, b:const] {
+  rule slow [mode:const, x:const, y:const, s:const, b:const] {
     when (mode != 'fast) =>
     acc = 0; goto(fin, mode, x, y, s, b)
   }

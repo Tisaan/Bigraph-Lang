@@ -315,6 +315,30 @@ op = builtin drop; call *op(h);              // first-class built-in value
 
 Both spellings lower to the same internal op, so ownership and the §2
 drop rule are unchanged. `goto`/`ret`/`call` stay special instructions.
+
+**Higher-order array built-ins.** `array_filter(a, pred)`, `array_find(a, pred)`,
+`array_sort(a, cmp)` and `array_count(a)` take declared `fn` values over
+fixed-size arrays `[T; n]` (data elements):
+
+```text
+fn is_big(x: int) -> int { if (x > 3) { ret 1 }; ret 0 }
+fn cmp_asc(a: int, b: int) -> int {
+  if (a < b) { ret -1 };
+  if (a > b) { ret 1 };
+  ret 0
+}
+f = fn is_big; out = call builtin array_filter(a, f);   // new [T; n] array
+n = call builtin array_count(out);                       // kept count
+c = fn cmp_asc; sorted = call builtin array_sort(a, c); // new sorted [T; n]
+```
+
+`filter`/`sort` allocate a **new** array of the same shape and borrow `a`
+(they never consume it); `filter` packs kept elements from index 0 and leaves
+trailing slots empty (`null`). Guards accept var-to-var numeric comparisons
+(`a < b`) so comparator fns can compare two arguments. Callback kind, arity,
+parameter sorts and return sort are statically checked (also when called via
+`bf = builtin array_filter; call *bf(a, f)`). See `examples/array-hof.lb`,
+`examples/bad-array-hof-callback.lb`, `examples/bad-array-hof-signature.lb`.
 `call *x` on a non-callable is rejected statically
 (`examples/bad-builtin-kind.lb`). Full example: `examples/call-builtin.lb`
 (acc = 42).
@@ -336,8 +360,10 @@ while (n > 0) { acc += 1; n += -1 };
 if (acc == 3) { flag = 'yes } else { flag = 'no };
 ```
 
-Pure syntax: `sugar.rs` expands to guarded rules before checking. `inv:` on
-a `while` is optional (inferred). See `examples/sugar-if-while.lb`.
+Pure syntax: `sugar.rs` expands to guarded rules before checking. The `[…]`
+invariant on a `while` (`while [h:own, h:1] (cond) {…}`) is optional — omit it
+and the kinds/grades are inferred from the incoming flow (legacy `[inv: …]`
+still accepted). See `examples/sugar-if-while.lb`.
 
 ## 10. Debugging and diagnostics
 

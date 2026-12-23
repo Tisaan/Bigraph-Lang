@@ -1,0 +1,21 @@
+// NEGATIVE (compile-time, v0.2.4): the callback `fn` signature must match the
+// array element sort and the operation's arity — array_filter needs a 1-arg
+// predicate, but cmp_asc takes 2 args.
+
+fn cmp_asc(a: int, b: int) -> int {
+  if (a < b) { ret -1 };
+  if (a > b) { ret 1 };
+  ret 0
+}
+
+state 'start {
+  rule start {
+    alloc(a, [int; 2]);
+    a[0] = 1;
+    f = fn cmp_asc;
+    out = call builtin array_filter(a, f);
+    drop(a); drop(out);
+    goto(end)
+  }
+
+}

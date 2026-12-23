@@ -560,7 +560,8 @@ fn refine_ctors(ctx: &mut Summary, g: &Guard) {
         | Guard::NotNull(_)
         | Guard::Eq(..)
         | Guard::Ne(..)
-        | Guard::Cmp(..) => {}
+        | Guard::Cmp(..)
+        | Guard::CmpVar(..) => {}
         Guard::And(a, b) => {
             refine_ctors(ctx, a);
             refine_ctors(ctx, b);
@@ -728,7 +729,11 @@ fn collect_label_refs(g: &Guard, used: &mut HashSet<String>) {
             collect_label_refs(a, used);
             collect_label_refs(b, used);
         }
-        Guard::Cmp(_, _, _) | Guard::IsNull(_) | Guard::NotNull(_) | Guard::IsCtor(_, _) => {}
+        Guard::Cmp(_, _, _)
+        | Guard::CmpVar(_, _, _)
+        | Guard::IsNull(_)
+        | Guard::NotNull(_)
+        | Guard::IsCtor(_, _) => {}
         Guard::Eq(_, Value::Label(l)) | Guard::Ne(_, Value::Label(l)) => {
             used.insert(l.clone());
         }
@@ -1316,7 +1321,7 @@ fn verify_inv(ctx: &mut Summary, inv: &[InvConstraint], rule: &str, errors: &mut
 
 /// Sort compatibility for call arguments and return values: equality, plus
 /// int widening into float (same rule as data-field writes).
-fn sort_fits(want: Sort, got: Sort) -> bool {
+pub(crate) fn sort_fits(want: Sort, got: Sort) -> bool {
     want == got || (want == Sort::Float && matches!(got, Sort::Int | Sort::Num))
 }
 
@@ -1329,6 +1334,83 @@ fn elem_sort(fs: &FieldSort) -> Sort {
         FieldSort::Sym => Sort::Sym,
         FieldSort::Ptr(_) | FieldSort::Array(_, _) => Sort::Top,
     }
+}
+
+/// §9.10 (v0.2.4): static check for higher-order array operations. Verifies
+/// the array's element sort and the callback's `fn` signature when the fn name
+/// is statically known; returns `(elem, len, fn_name)`.
+#[allow(clippy::too_many_arguments)]
+fn check_array_op(
+    ctx: &Summary,
+    program: &Program,
+    arr: &str,
+    cb: Option<&str>,
+    arity: usize,
+    kind: &str,
+    what: &str,
+) -> Result<(FieldSort, usize, Option<String>), String> {
+    ctx.require_assigned(arr)?;
+    let (elem, len) = ctx
+        .arrays
+        .get(arr)
+        .cloned()
+        .ok_or_else(|| format!("{what}: '{arr}' is not an array"))?;
+    if matches!(elem, FieldSort::Ptr(_) | FieldSort::Array(_, _)) {
+        return Err(format!(
+            "{what}: higher-order array ops need value elements, got {}",
+            elem.name()
+        ));
+    }
+    if ctx.grade_of_var(arr) == 0 {
+        return Err(format!("{what}: '{arr}' is null — allocate it first"));
+    }
+    let mut fn_name = None;
+    if let Some(cb) = cb {
+        ctx.require_assigned(cb)?;
+        if ctx.kinds.get(cb) != Some(&VarKind::Fn) {
+            return Err(format!(
+                "{what}: callback '{cb}' must hold a fn value (`{cb} = fn name`)"
+            ));
+        }
+        if let Some(Value::Fn(f)) = ctx.lit.get(cb) {
+            fn_name = Some(f.clone());
+            let decl = program.fns.iter().find(|d| &d.name == f).ok_or_else(|| {
+                format!("{what}: callback '{cb}' holds fn '{f}' but no declaration exists")
+            })?;
+            if decl.sig.params.len() != arity {
+                return Err(format!(
+                    "{what}: callback '{f}' expects {} arg(s), needs {arity}",
+                    decl.sig.params.len()
+                ));
+            }
+            let es = elem_sort(&elem);
+            for (p, _, psort) in &decl.sig.params {
+                if let Some(s) = psort
+                    && !sort_fits(*s, es)
+                {
+                    return Err(format!(
+                        "{what}: callback '{f}' parameter '{p}' expects {}, but the array holds {}",
+                        s.name(),
+                        es.name()
+                    ));
+                }
+            }
+            let ret_ok = match (&decl.sig.ret, kind) {
+                (Some((_, s)), "pred") => {
+                    matches!(s, Some(Sort::Int | Sort::Float | Sort::Num | Sort::Bool))
+                }
+                (Some((_, s)), "cmp") => matches!(s, Some(Sort::Int | Sort::Float | Sort::Num)),
+                _ => false,
+            };
+            if !ret_ok {
+                return Err(format!(
+                    "{what}: callback '{f}' must return {} (int or bool for a predicate, int for a comparator)",
+                    if kind == "pred" { "int|bool" } else { "int" }
+                ));
+            }
+        }
+    }
+    Ok((elem, len, fn_name))
 }
 
 /// Array indices must be `int`; literal (or statically known) indices are also
@@ -1491,6 +1573,76 @@ fn apply_call(
     Ok(())
 }
 
+/// §9.10 (v0.2.4): check a first-class higher-order array built-in called via
+/// `call *op(…)`. Unlike `apply_call`, the source array is borrowed (not
+/// consumed), and the result carries the array's element sort/length.
+/// Returns `true` when `b` is one of those built-ins.
+fn check_builtin_array_call(
+    ctx: &mut Summary,
+    program: &Program,
+    b: &str,
+    args: &[Arg],
+    dst: &Option<String>,
+    what: &str,
+) -> Result<bool, String> {
+    if !matches!(
+        b,
+        "array_filter" | "array_find" | "array_sort" | "array_count"
+    ) {
+        return Ok(false);
+    }
+    let mut it = args.iter();
+    let arr = match it.next() {
+        Some(Arg::Var(v)) => v.as_str(),
+        _ => return Err(format!("{what}: first argument must be an array var")),
+    };
+    let cb = match b {
+        "array_filter" | "array_find" | "array_sort" => match it.next() {
+            Some(Arg::Var(v)) => Some(v.as_str()),
+            _ => return Err(format!("{what}: callback must be a fn var")),
+        },
+        _ => None,
+    };
+    let (arity, kind) = match b {
+        "array_sort" => (2, "cmp"),
+        "array_count" => (0, "count"),
+        _ => (1, "pred"),
+    };
+    let (elem, len, _) = check_array_op(ctx, program, arr, cb, arity, kind, what)?;
+    if let Some(d) = dst {
+        match b {
+            "array_filter" | "array_sort" => {
+                ctx.var_num(d, VarKind::Own);
+                ctx.kinds.insert(d.clone(), VarKind::Own);
+                ctx.arrays.insert(d.clone(), (elem, len));
+                ctx.grades.insert(d.clone(), 1);
+                ctx.alive.insert(d.clone());
+                ctx.types.remove(d);
+                ctx.tags.remove(d);
+                ctx.lit.remove(d);
+                ctx.sorts.remove(d);
+            }
+            "array_find" => {
+                ctx.var_num(d, VarKind::Const);
+                ctx.kinds.insert(d.clone(), VarKind::Const);
+                ctx.set_sort(d, elem_sort(&elem))?;
+                ctx.lit.remove(d);
+            }
+            "array_count" => {
+                ctx.mark_assigned(d);
+                let n = ctx.var_num(d, VarKind::Const);
+                ctx.kinds.insert(d.clone(), VarKind::Const);
+                ctx.heap.set_value(n, Value::Int(0));
+                ctx.lit.remove(d);
+                ctx.set_sort(d, Sort::Int)?;
+            }
+            _ => unreachable!(),
+        }
+        ctx.mark_assigned(d);
+    }
+    Ok(true)
+}
+
 fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Result<(), String> {
     let fns = &program.fns;
     match op {
@@ -1586,7 +1738,18 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                 // §9.9: a first-class built-in value — checked against the
                 // built-in registry's static signature.
                 Some(Value::Builtin(b)) => {
-                    let Some(sig) = crate::builtins::sig_of(b) else {
+                    let b = b.clone();
+                    if check_builtin_array_call(
+                        ctx,
+                        program,
+                        &b,
+                        args,
+                        dst,
+                        &format!("call *{var}"),
+                    )? {
+                        return Ok(());
+                    }
+                    let Some(sig) = crate::builtins::sig_of(&b) else {
                         return Err(format!(
                             "call *{var}: holds builtin '{b}' which is not registered"
                         ));
@@ -1616,7 +1779,18 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             // §9.9: a var holding a built-in value may be called directly too.
             Some(VarKind::Builtin) => match ctx.lit.get(var) {
                 Some(Value::Builtin(b)) => {
-                    let Some(sig) = crate::builtins::sig_of(b) else {
+                    let b = b.clone();
+                    if check_builtin_array_call(
+                        ctx,
+                        program,
+                        &b,
+                        args,
+                        dst,
+                        &format!("call *{var}"),
+                    )? {
+                        return Ok(());
+                    }
+                    let Some(sig) = crate::builtins::sig_of(&b) else {
                         return Err(format!(
                             "call *{var}: holds builtin '{b}' which is not registered"
                         ));
@@ -1877,6 +2051,85 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             let value = Value::Int(len as i64);
             ctx.heap.set_value(n, value.clone());
             ctx.lit.insert(dst.clone(), value);
+            ctx.set_sort(dst, Sort::Int)?;
+            Ok(())
+        }
+        Op::ArrayFilter { dst, arr, pred } => {
+            let (elem, len, _) = check_array_op(
+                ctx,
+                program,
+                arr,
+                Some(pred),
+                1,
+                "pred",
+                &format!("array_filter({arr}, {pred})"),
+            )?;
+            ctx.var_num(dst, VarKind::Own);
+            ctx.kinds.insert(dst.clone(), VarKind::Own);
+            ctx.arrays.insert(dst.clone(), (elem, len));
+            ctx.grades.insert(dst.clone(), 1);
+            ctx.alive.insert(dst.clone());
+            ctx.types.remove(dst);
+            ctx.tags.remove(dst);
+            ctx.lit.remove(dst);
+            ctx.sorts.remove(dst);
+            ctx.mark_assigned(dst);
+            Ok(())
+        }
+        Op::ArraySort { dst, arr, cmp } => {
+            let (elem, len, _) = check_array_op(
+                ctx,
+                program,
+                arr,
+                Some(cmp),
+                2,
+                "cmp",
+                &format!("array_sort({arr}, {cmp})"),
+            )?;
+            ctx.var_num(dst, VarKind::Own);
+            ctx.kinds.insert(dst.clone(), VarKind::Own);
+            ctx.arrays.insert(dst.clone(), (elem, len));
+            ctx.grades.insert(dst.clone(), 1);
+            ctx.alive.insert(dst.clone());
+            ctx.types.remove(dst);
+            ctx.tags.remove(dst);
+            ctx.lit.remove(dst);
+            ctx.sorts.remove(dst);
+            ctx.mark_assigned(dst);
+            Ok(())
+        }
+        Op::ArrayFind { dst, arr, pred } => {
+            let (elem, _, _) = check_array_op(
+                ctx,
+                program,
+                arr,
+                Some(pred),
+                1,
+                "pred",
+                &format!("array_find({arr}, {pred})"),
+            )?;
+            ctx.var_num(dst, VarKind::Const);
+            ctx.kinds.insert(dst.clone(), VarKind::Const);
+            ctx.set_sort(dst, elem_sort(&elem))?;
+            ctx.lit.remove(dst);
+            ctx.mark_assigned(dst);
+            Ok(())
+        }
+        Op::ArrayCount { dst, arr } => {
+            let _ = check_array_op(
+                ctx,
+                program,
+                arr,
+                None,
+                0,
+                "count",
+                &format!("array_count({arr})"),
+            )?;
+            ctx.mark_assigned(dst);
+            let n = ctx.var_num(dst, VarKind::Const);
+            ctx.kinds.insert(dst.clone(), VarKind::Const);
+            ctx.heap.set_value(n, Value::Int(0));
+            ctx.lit.remove(dst);
             ctx.set_sort(dst, Sort::Int)?;
             Ok(())
         }
@@ -2981,6 +3234,7 @@ fn check_exclusivity(program: &Program, errors: &mut Vec<String>) {
 #[derive(Default)]
 struct GuardCols {
     cmps: Vec<(String, CmpOp, crate::ast::Value)>,
+    cmp_vars: Vec<(String, CmpOp, String)>,
     eqs: Vec<(String, crate::ast::Value)>,
     nes: Vec<(String, crate::ast::Value)>,
     nulls: Vec<String>,
@@ -2997,6 +3251,7 @@ fn guard_constraints(g: &Guard, cols: &mut GuardCols) {
             guard_constraints(b, cols);
         }
         Guard::Cmp(v, op, n) => cols.cmps.push((v.clone(), *op, n.clone())),
+        Guard::CmpVar(v, op, w) => cols.cmp_vars.push((v.clone(), *op, w.clone())),
         Guard::Eq(v, val) => cols.eqs.push((v.clone(), val.clone())),
         Guard::Ne(v, val) => cols.nes.push((v.clone(), val.clone())),
         Guard::IsCtor(v, c) => cols.ctors.push((v.clone(), c.clone())),
@@ -3017,6 +3272,15 @@ fn guard_constraints(g: &Guard, cols: &mut GuardCols) {
                         CmpOp::Ge => CmpOp::Lt,
                     };
                     cols.cmps.push((v.clone(), flipped, n.clone()));
+                }
+                Guard::CmpVar(v, op, w) => {
+                    let flipped = match op {
+                        CmpOp::Lt => CmpOp::Ge,
+                        CmpOp::Le => CmpOp::Gt,
+                        CmpOp::Gt => CmpOp::Le,
+                        CmpOp::Ge => CmpOp::Lt,
+                    };
+                    cols.cmp_vars.push((v.clone(), flipped, w.clone()));
                 }
                 Guard::Eq(v, val) => cols.nes.push((v.clone(), val.clone())),
                 Guard::Ne(v, val) => cols.eqs.push((v.clone(), val.clone())),
@@ -3126,6 +3390,25 @@ mod z3util {
                 CmpOp::Le => iv.le(&c),
                 CmpOp::Gt => iv.gt(&c),
                 CmpOp::Ge => iv.ge(&c),
+            };
+            solver.assert(&e);
+        }
+        for (v, op, w) in cols.cmp_vars {
+            let iv = atoms
+                .vars
+                .entry(v.clone())
+                .or_insert_with(|| Real::new_const(ctx, v.as_str()))
+                .clone();
+            let iw = atoms
+                .vars
+                .entry(w.clone())
+                .or_insert_with(|| Real::new_const(ctx, w.as_str()))
+                .clone();
+            let e = match op {
+                CmpOp::Lt => iv.lt(&iw),
+                CmpOp::Le => iv.le(&iw),
+                CmpOp::Gt => iv.gt(&iw),
+                CmpOp::Ge => iv.ge(&iw),
             };
             solver.assert(&e);
         }
@@ -4130,5 +4413,120 @@ state 'start {
 "#,
         )
         .expect("declare own + alloc + drop must pass");
+    }
+
+    // ---- higher-order array built-ins (v0.2.4) ----
+
+    const HOF_PROLOGUE: &str = r#"
+fn is_big(x: int) -> int { if (x > 3) { ret 1 }; ret 0 }
+fn cmp_asc(a: int, b: int) -> int {
+  if (a < b) { ret -1 };
+  if (a > b) { ret 1 };
+  ret 0
+}
+"#;
+
+    #[test]
+    fn array_higher_order_calls_check() {
+        check_src(&format!(
+            "{HOF_PROLOGUE}
+state 'start {{
+  rule start {{
+    alloc(a, [int; 3]);
+    a[0] = 7; a[1] = 2; a[2] = 9;
+    f = fn is_big;
+    out = call builtin array_filter(a, f);
+    n = call builtin array_count(out);
+    found = call builtin array_find(a, f);
+    c = fn cmp_asc;
+    sorted = call builtin array_sort(a, c);
+    acc = n;
+    drop(a); drop(out); drop(sorted);
+    goto(end, acc)
+  }}
+}}
+"
+        ))
+        .expect("higher-order array builtins must check");
+    }
+
+    #[test]
+    fn array_higher_order_rejects_non_fn_callback() {
+        let err = check_src(
+            r#"state 'start {
+  rule start {
+    alloc(a, [int; 2]);
+    a[0] = 1;
+    p = 42;
+    out = call builtin array_filter(a, p);
+    drop(a); drop(out);
+    goto(end)
+  }
+}
+"#,
+        )
+        .expect_err("non-fn callback must be rejected");
+        assert!(
+            err.iter().any(|e| e.contains("must hold a fn value")),
+            "expected a callback kind error, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn array_higher_order_rejects_callback_signature_mismatch() {
+        let err = check_src(&format!(
+            "{HOF_PROLOGUE}
+state 'start {{
+  rule start {{
+    alloc(a, [int; 2]);
+    a[0] = 1;
+    f = fn cmp_asc;
+    out = call builtin array_filter(a, f);
+    drop(a); drop(out);
+    goto(end)
+  }}
+}}
+"
+        ))
+        .expect_err("wrong callback arity must be rejected");
+        assert!(
+            err.iter().any(|e| e.contains("expects 2 arg(s), needs 1")),
+            "expected an arity error, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn array_higher_order_respects_definite_assignment() {
+        let err = check_src(
+            r#"state 'start {
+  rule start {
+    var a: own;
+    n = call builtin array_count(a);
+    goto(end, n)
+  }
+}
+"#,
+        )
+        .expect_err("unassigned declared array must be rejected");
+        assert!(
+            err.iter()
+                .any(|e| e.contains("never assigned on this path")),
+            "expected a definite-assignment error, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn var_var_comparison_guards_are_exclusive() {
+        check_src(
+            r#"state 'start {
+  rule start {
+    a = 1; b = 2;
+    if (a < b) { acc = 1 } else { acc = 2 };
+    goto(end, acc)
+  }
+}
+"#,
+        )
+        .expect("CmpVar + Not(CmpVar) guards must be provably exclusive");
     }
 }

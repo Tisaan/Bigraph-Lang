@@ -68,6 +68,11 @@ state 'sum {
   `call builtin write(h, 'v, 42)`, `v = call builtin read(h, 'v)`,
   `call builtin drop(h)` — and first-class values: `op = builtin drop; call *op(h)`.
   The old dedicated syntax (`alloc(h, v)`, `drop(h)`, …) remains as sugar.
+  Higher-order array built-ins take declared `fn` values:
+  `out = call builtin array_filter(a, pred)`,
+  `v = call builtin array_find(a, pred)`, `out = call builtin array_sort(a, cmp)`,
+  `n = call builtin array_count(a)`; guards support var-to-var numeric
+  comparisons (`a < b`) for comparator callbacks.
 - **Declaration-only variables (§9.10)**: `var x: int` declares `x` with a
   kind/sort but no value; it must be assigned on every path before any read
   or cross-state `goto` (definite-assignment check, compile-time).
@@ -85,21 +90,23 @@ Full reference in the [language reference](docs/language-reference.md).
 
 ## Status
 
-Prototype at **v0.2.5**: static + dynamic checking agree on the test suite (safe
+Prototype at **v0.2.4** (retagged): static + dynamic checking agree on the test suite (safe
 programs run; drop-with-borrow and double-drop are rejected on both layers).
 Custom types with nominal subtyping (`type D = B { … }`), ADTs/sum types
 (`type Shape = Circle { r: int } | Point`), fixed-size `int`-indexed arrays
 `[T; n]`, first-class functions/labels, explicit state priorities, named paths
 (§9.6), state-scoped variables (§9.7), one-variable-one-sort (§9.8), the
 §9.9 uniform callable surface (built-ins via `call builtin name(…)`, first-class
-`builtin name` values, state entry signatures), and §9.10 declaration-only
-variables (`var x: T` with definite-assignment checking) are implemented. The
+`builtin name` values, state entry signatures), higher-order array built-ins
+(`array_filter` / `array_find` / `array_sort` / `array_count` with `fn` callbacks),
+and §9.10 declaration-only variables (`var x: T` with definite-assignment
+checking) are implemented. The
 runner executes a flat bytecode IR over an interned (`u32`-id) dense heap
 (`src/bytecode.rs`, `src/sym.rs`): no per-step string/clone allocation, O(1)
 exact-link `drop` check, semantics and error output unchanged. Comptime dispatch
 specialization (`src/compile.rs`) prunes statically false guards and dispatches
-directly when one candidate remains. **104 unit tests + 6-case suite + 50 examples**
-(17 positive exit 0, 33 `bad-*` exit 1).
+directly when one candidate remains. **114 unit tests + 6-case suite + 53 examples**
+(18 positive exit 0, 35 `bad-*` exit 1).
 
 Not yet done: machine-checked (Rocq) proof of the core calculus, SMT-inferred loop
 invariants, I/O, concurrency, resizable arrays, cycle GC. See §10 of the idea doc
@@ -107,6 +114,24 @@ and `docs/language-reference.md` → Known v1 limitations.
 
 ## Releases
 
+- **v0.2.4** (2026-12-23, retagged) — the v0.2.4 tag now points here (supersedes
+  the earlier v0.2.4 commit; includes v0.2.5's §9.10 work):
+  - **Higher-order array built-ins**: `array_filter(a, pred)` /
+    `array_find(a, pred)` / `array_sort(a, cmp)` / `array_count(a)` take declared
+    `fn` values (or first-class `builtin` values via `call *op`); `filter` and
+    `sort` return a new fixed-size `[T; n]` array, `count` pairs with `filter`.
+    Callbacks are statically kind/arity/sort-checked; numeric guards now accept
+    var-to-var comparisons (`a < b`) so comparators can compare two arguments.
+  - **Invariant syntax**: the `inv:` prefix inside `[…]` is dropped (canonical
+    `rule r [h:own, h:1]` / `while [h:own, h:1] (cond) {…}`; legacy `[inv: …]`
+    still accepted). Loop invariant declarations remain optional — inferred from
+    the incoming flow.
+  - **§9.10 declaration-only variables** (from v0.2.5): `var x: T` with
+    definite-assignment checking (must-analysis, union at joins).
+  - New examples: `array-hof.lb`, `bad-array-hof-callback.lb`,
+    `bad-array-hof-signature.lb`, `var-decl.lb`, `bad-var-unassigned.lb`,
+    `bad-var-branch.lb`, `bad-var-goto.lb`, `bad-var-redeclare.lb`.
+    114 tests, 53 examples.
 - **v0.2.5** (2026-12-21) — **§9.10 declaration-only variables**: `var x: T`
   declares a variable with a kind/sort but no value (T = the fn-param type set:
   `int|float|string|bool|sym|label|fn|own|ref|const`); one declaration per

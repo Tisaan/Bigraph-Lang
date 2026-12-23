@@ -87,6 +87,12 @@ pub enum Ins {
     Add(u32, Value),
     AddFieldConst(u32, u32, u32), // v, src, path id
     AddVar(u32, u32),             // v, src
+    /// Higher-order array ops (dst, arr, fn var)
+    ArrayFilter(u32, u32, u32),
+    ArrayFind(u32, u32, u32),
+    ArraySort(u32, u32, u32),
+    /// Array count (dst, arr)
+    ArrayCount(u32, u32),
 }
 
 /// Interned call argument. `All` is goto-only sugar (`goto('state, *)`):
@@ -124,6 +130,7 @@ pub enum Atom {
     IsNull(u32), // var or path id
     NotNull(u32),
     Cmp(u32, CmpOp, Value),
+    CmpVar(u32, CmpOp, u32),
     Eq(u32, Value),
     Ne(u32, Value),
     IsCtor(u32, String), // var, ctor name (ctor names stay strings: compared against heap tag)
@@ -139,7 +146,7 @@ pub struct Block {
 }
 
 /// The flat program: instruction arena + blocks + dispatch tables.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Bytecode {
     pub ins: Vec<Ins>,
     pub blocks: Vec<Block>,
@@ -188,6 +195,7 @@ fn lower_guard(g: &Guard, pool: &mut Vec<Atom>, low: &mut Lower) -> usize {
         Guard::IsNull(v) => Atom::IsNull(low.path(v)),
         Guard::NotNull(v) => Atom::NotNull(low.path(v)),
         Guard::Cmp(v, op, n) => Atom::Cmp(low.var(v), *op, n.clone()),
+        Guard::CmpVar(v, op, w) => Atom::CmpVar(low.var(v), *op, low.var(w)),
         Guard::Eq(v, val) => Atom::Eq(low.var(v), val.clone()),
         Guard::Ne(v, val) => Atom::Ne(low.var(v), val.clone()),
         Guard::IsCtor(v, c) => Atom::IsCtor(low.var(v), c.clone()),
@@ -272,6 +280,14 @@ fn lower_op(op: &Op, low: &mut Lower) -> Ins {
             dst: low.var(dst),
             arr: low.var(arr),
         },
+        Op::ArrayFilter { dst, arr, pred } => {
+            Ins::ArrayFilter(low.var(dst), low.var(arr), low.var(pred))
+        }
+        Op::ArrayFind { dst, arr, pred } => {
+            Ins::ArrayFind(low.var(dst), low.var(arr), low.var(pred))
+        }
+        Op::ArraySort { dst, arr, cmp } => Ins::ArraySort(low.var(dst), low.var(arr), low.var(cmp)),
+        Op::ArrayCount { dst, arr } => Ins::ArrayCount(low.var(dst), low.var(arr)),
         Op::Borrow(y, x) => Ins::Borrow(low.var(y), low.var(x)),
         Op::Read(dst, src, f) => Ins::Read(low.var(dst), low.var(src), low.path(f)),
         Op::Write(dst, f, src) => Ins::Write(low.var(dst), low.path(f), low.var(src)),
@@ -448,6 +464,25 @@ pub fn op_to_ast(i: &Ins) -> Op {
         Ins::ArrayLen { dst, arr } => Op::ArrayLen {
             dst: sym::name(*dst),
             arr: sym::name(*arr),
+        },
+        Ins::ArrayFilter(d, a, p) => Op::ArrayFilter {
+            dst: sym::name(*d),
+            arr: sym::name(*a),
+            pred: sym::name(*p),
+        },
+        Ins::ArrayFind(d, a, p) => Op::ArrayFind {
+            dst: sym::name(*d),
+            arr: sym::name(*a),
+            pred: sym::name(*p),
+        },
+        Ins::ArraySort(d, a, c) => Op::ArraySort {
+            dst: sym::name(*d),
+            arr: sym::name(*a),
+            cmp: sym::name(*c),
+        },
+        Ins::ArrayCount(d, a) => Op::ArrayCount {
+            dst: sym::name(*d),
+            arr: sym::name(*a),
         },
         Ins::Borrow(y, x) => Op::Borrow(sym::name(*y), sym::name(*x)),
         Ins::Read(d, s, p) => Op::Read(sym::name(*d), sym::name(*s), sym::name(*p)),

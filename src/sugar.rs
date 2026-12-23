@@ -511,6 +511,50 @@ pub fn builtin_call_op(
                 other => panic!("array value must be a var or literal, got {other:?}"),
             }
         }
+        B::ArrayCount => {
+            // `dst = call builtin array_count(a)` or `call builtin array_count(dst, a)`
+            let (d, arr) = if args.len() == 1 {
+                let d = dst.clone().expect("array_count needs a destination var");
+                let arr = var(args);
+                (d, arr)
+            } else {
+                (var(args), var(args))
+            };
+            let _ = dst;
+            Op::ArrayCount { dst: d, arr }
+        }
+        B::ArrayFilter | B::ArrayFind | B::ArraySort => {
+            // `dst = call builtin name(a, cb)` or `call builtin name(dst, a, cb)`
+            let (d, arr, cb) = if args.len() == 2 {
+                let d = dst
+                    .clone()
+                    .expect("higher-order array builtin needs a destination var");
+                let arr = var(args);
+                let cb = var(args);
+                (d, arr, cb)
+            } else {
+                (var(args), var(args), var(args))
+            };
+            let _ = dst;
+            match b {
+                B::ArrayFilter => Op::ArrayFilter {
+                    dst: d,
+                    arr,
+                    pred: cb,
+                },
+                B::ArrayFind => Op::ArrayFind {
+                    dst: d,
+                    arr,
+                    pred: cb,
+                },
+                B::ArraySort => Op::ArraySort {
+                    dst: d,
+                    arr,
+                    cmp: cb,
+                },
+                _ => unreachable!(),
+            }
+        }
         B::Add => {
             // add(rhs) with dst, or add(dst, rhs)
             let d = if args.len() == 1 {
