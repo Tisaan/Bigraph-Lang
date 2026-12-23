@@ -387,6 +387,30 @@ state 'start {
 support var-to-var numeric comparisons (`a < b`), which is what lets `cmp_asc`
 compare its two arguments. See `examples/array-hof.lb` (acc = 20).
 
+## Step 9d — union types and function-signature types
+
+Type positions accept unions `T1 | T2 | …` and function-signature types:
+
+```text
+
+fn double(x: int) -> int { ret 2 }
+
+state 'start {
+  rule start {
+    var u: int | string;               // u = 5 or u = "hi"; u = true is an error
+    var f: fn double(x: int) -> int;   // nominal signature
+    var g: fn(int) -> int;             // structural signature
+    f = fn double; g = fn double;
+    acc = call *g(21);
+    goto(end, acc)
+  }
+
+}
+```
+
+Bare `fn` as a type is now an error — use `fn name(…) -> T` or `fn(…) -> T`.
+See `examples/union-sig.lb` (acc = 2).
+
 ## Step 10 — subtyping
 
 ```text

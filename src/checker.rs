@@ -62,6 +62,10 @@ pub struct Summary {
     /// rule body starts from its incoming summary). Used to reject a second
     /// `var v: T` for the same var within one rule body.
     pub declared: HashSet<String>,
+    /// Declared type expressions (`var x: int | string`, fn params with
+    /// function-signature types, …), used to enforce union / fn-signature
+    /// annotations across assignments and calls.
+    pub declared_types: HashMap<String, Type>,
     pub heap: Heap,
 }
 
@@ -87,7 +91,7 @@ impl Summary {
     /// §9.10: introduce a declared var (`var x: T`) if not already present.
     /// Returns true when this call introduced it. Declaration does not count
     /// as an assignment — the var stays in `unassigned`.
-    fn declare(&mut self, v: &str, kind: VarKind, sort: Option<Sort>) -> bool {
+    fn declare(&mut self, v: &str, kind: VarKind, typ: Option<&Type>) -> bool {
         let fresh = !self.vals.contains_key(v);
         if fresh {
             self.declared.insert(v.to_string());
@@ -102,8 +106,13 @@ impl Summary {
                     self.heap.frame_mut().consts.insert(n);
                 }
             }
-            if let Some(s) = sort {
-                let _ = self.set_sort(v, s);
+            if let Some(t) = typ {
+                self.declared_types.insert(v.to_string(), t.clone());
+                if let Ok((_, s)) = t.kind_and_sort()
+                    && let Some(s) = s
+                {
+                    let _ = self.set_sort(v, s);
+                }
             }
             self.unassigned.insert(v.to_string());
         }
@@ -143,6 +152,13 @@ impl Summary {
                     old.name(),
                     new.name()
                 ))
+            }
+            // A declared union stays a union: assigning one member (e.g. int)
+            // must not narrow it to that member and reject a later string.
+            Some(Sort::Union(bits))
+                if Sort::bit(new) & bits == Sort::bit(new) && Sort::bit(new) != 0 =>
+            {
+                Ok(())
             }
             _ => {
                 self.sorts.insert(v.to_string(), new);
@@ -953,6 +969,13 @@ fn project_goto(ctx: &Summary, args: &[Arg]) -> Summary {
             out.tags.insert(k.clone(), v.clone());
         }
     }
+    // §9.10: carry declared type annotations (unions, fn signatures) for
+    // vars that cross the interface.
+    for (k, v) in &ctx.declared_types {
+        if keep_var(k) {
+            out.declared_types.insert(k.clone(), v.clone());
+        }
+    }
     // §9.10: carry the unassigned set through the interface — a declared var
     // passed through a goto stays unassigned in the target scope until it is
     // assigned there.
@@ -1079,6 +1102,12 @@ fn join(a: &Summary, b: &Summary) -> Summary {
     // `declared` is body-local (see Summary::declared) — never propagated
     // through a join: the next rule body re-declares what it needs.
     out.declared = HashSet::new();
+    // declared type annotations: keep only when both sides agree.
+    for (k, v) in &a.declared_types {
+        if b.declared_types.get(k) == Some(v) {
+            out.declared_types.insert(k.clone(), v.clone());
+        }
+    }
     // heap: true lattice join — union the link partitions (a port linked on
     // both sides ends up in the union link), keep objects by id, and keep
     // only field/var values that agree on both sides (else ⊤).
@@ -1169,6 +1198,12 @@ fn seed_fn_params(ctx: &mut Summary, decl: &FnDecl) {
                     let _ = ctx.set_sort(name, *s);
                 }
             }
+        }
+    }
+    // Store full declared types (unions, fn signatures) for params.
+    for (pname, typ) in &decl.sig_type.params {
+        if let Some(n) = pname {
+            ctx.declared_types.insert(n.clone(), typ.clone());
         }
     }
 }
@@ -1322,7 +1357,14 @@ fn verify_inv(ctx: &mut Summary, inv: &[InvConstraint], rule: &str, errors: &mut
 /// Sort compatibility for call arguments and return values: equality, plus
 /// int widening into float (same rule as data-field writes).
 pub(crate) fn sort_fits(want: Sort, got: Sort) -> bool {
-    want == got || (want == Sort::Float && matches!(got, Sort::Int | Sort::Num))
+    match want {
+        Sort::Union(bits) => {
+            let gb = Sort::bit(got);
+            gb != 0 && gb & bits == gb
+        }
+        Sort::Float => got == Sort::Float || matches!(got, Sort::Int | Sort::Num),
+        _ => want == got || (got == Sort::Union(Sort::bit(want)) && Sort::bit(want) != 0),
+    }
 }
 
 fn elem_sort(fs: &FieldSort) -> Sort {
@@ -1332,8 +1374,105 @@ fn elem_sort(fs: &FieldSort) -> Sort {
         FieldSort::Str => Sort::Str,
         FieldSort::Bool => Sort::Bool,
         FieldSort::Sym => Sort::Sym,
+        FieldSort::Fn(_) => Sort::Fn,
+        FieldSort::Union(ts) => {
+            let mut bits = 0u16;
+            for t in ts {
+                bits |= Sort::bit(elem_sort(t));
+            }
+            Sort::Union(bits)
+        }
         FieldSort::Ptr(_) | FieldSort::Array(_, _) => Sort::Top,
     }
+}
+
+/// §9.10 (v0.2.4): if `var` holds a declared function-signature type
+/// (nominal `fn name(…) -> T` or structural `fn(…) -> T`), check that the
+/// `Value::Fn(fname)` assigned to it matches that signature.
+fn check_fn_value_type(
+    ctx: &Summary,
+    program: &Program,
+    var: &str,
+    fname: &str,
+    what: &str,
+) -> Result<(), String> {
+    let Some(Type::Fn(want)) = ctx.declared_types.get(var) else {
+        return Ok(());
+    };
+    let decl = program
+        .fns
+        .iter()
+        .find(|d| d.name == fname)
+        .ok_or_else(|| format!("{what}: fn '{fname}' is not declared"))?;
+    if let Some(want_name) = &want.name {
+        if want_name != fname {
+            return Err(format!(
+                "{what}: '{var}' is declared as `fn {want_name}(…) -> …` (a function-signature type), cannot assign `fn {fname}`"
+            ));
+        }
+        return Ok(());
+    }
+    if !want.matches(&decl.sig_type, false)
+        && !(want.params.len() == decl.sig_type.params.len()
+            && want
+                .params
+                .iter()
+                .zip(&decl.sig_type.params)
+                .all(|((_, w), (_, a))| w.fits(a))
+            && match (&want.ret, &decl.sig_type.ret) {
+                (Some(w), Some(a)) => w.fits(a),
+                (None, None) => true,
+                _ => false,
+            })
+    {
+        return Err(format!(
+            "{what}: '{var}' is declared as {} but `fn {fname}` has signature {}",
+            want.name(),
+            decl.sig_type.name()
+        ));
+    }
+    Ok(())
+}
+
+/// §9.10 (v0.2.4): when calling a `fn`-typed var whose target is not a known
+/// literal, enforce its declared function-signature type on the call.
+fn check_declared_fn_call(
+    ctx: &Summary,
+    var: &str,
+    args: &[Arg],
+    what: &str,
+) -> Result<(), String> {
+    let Some(Type::Fn(sig)) = ctx.declared_types.get(var) else {
+        return Ok(());
+    };
+    if sig.params.len() != args.len() {
+        return Err(format!(
+            "{what}: declared signature {} expects {} arg(s), got {}",
+            sig.name(),
+            sig.params.len(),
+            args.len()
+        ));
+    }
+    for (arg, (_, ptype)) in args.iter().zip(&sig.params) {
+        let got = match arg {
+            Arg::Var(v) => ctx.declared_types.get(v).cloned().unwrap_or_else(|| {
+                Type::from_kind_sort(
+                    ctx.kinds.get(v).copied().unwrap_or(VarKind::Const),
+                    ctx.sorts.get(v).copied(),
+                )
+            }),
+            Arg::Lit(v) => Type::from_kind_sort(VarKind::Const, Some(Sort::of_value(v))),
+            _ => return Err(format!("{what}: '*'/'@' are not valid call arguments")),
+        };
+        if !ptype.fits(&got) {
+            return Err(format!(
+                "{what}: argument {} does not fit declared parameter type {}",
+                got.name(),
+                ptype.name()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// §9.10 (v0.2.4): static check for higher-order array operations. Verifies
@@ -1652,7 +1791,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
         // body is an error. Across fixpoint iterations the rule body is
         // re-evaluated from the incoming summary (`declared` is body-local and
         // starts empty), so the check is stable — no idempotency hack needed.
-        Op::Declare(v, kind, sort) => {
+        Op::Declare(v, kind, typ) => {
             if ctx.declared.contains(v) {
                 return Err(format!(
                     "var {v}: declared twice in rule at '{label}' — one declaration per variable (§9.10)"
@@ -1663,7 +1802,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                     "var {v}: already holds a value in state '{label}' — one declaration per variable (§9.10)"
                 ));
             }
-            ctx.declare(v, *kind, *sort);
+            ctx.declare(v, *kind, typ.as_ref());
             Ok(())
         }
         Op::Goto(target, args) => {
@@ -1756,9 +1895,11 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                     };
                     apply_call(ctx, &sig, args, dst, &format!("call *{var}"))
                 }
-                // Target unknown: degrade all arguments and the result to ⊤,
-                // but do not reject — dynamic dispatch is intentionally allowed.
+                // Target unknown: if the var has a declared function-signature
+                // type, check the call against it; otherwise degrade all
+                // arguments and the result to ⊤ (dynamic dispatch allowed).
                 Some(_) | None => {
+                    check_declared_fn_call(ctx, var, args, &format!("call *{var}"))?;
                     for a in args {
                         if let Arg::Var(a) = a {
                             ctx.grades.remove(a);
@@ -1769,8 +1910,26 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                         }
                     }
                     if let Some(d) = dst {
-                        ctx.kinds.insert(d.clone(), VarKind::Const);
-                        ctx.sorts.remove(d);
+                        let ret_type = match ctx.declared_types.get(var) {
+                            Some(Type::Fn(sig)) => sig.ret.as_deref().cloned(),
+                            _ => None,
+                        };
+                        if let Some(ret) = ret_type {
+                            // Result sort comes from the declared signature.
+                            if let Ok((k, s)) = ret.kind_and_sort() {
+                                ctx.kinds.insert(d.clone(), k);
+                                if let Some(s) = s {
+                                    ctx.set_sort(d, s)?;
+                                } else {
+                                    ctx.sorts.remove(d);
+                                }
+                                ctx.declared_types.insert(d.clone(), ret.clone());
+                                ctx.mark_assigned(d);
+                            }
+                        } else {
+                            ctx.kinds.insert(d.clone(), VarKind::Const);
+                            ctx.sorts.remove(d);
+                        }
                         ctx.lit.remove(d);
                     }
                     Ok(())
@@ -2371,15 +2530,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                         ));
                     }
                     fs => {
-                        let s = match fs {
-                            FieldSort::Int => Sort::Int,
-                            FieldSort::Float => Sort::Float,
-                            FieldSort::Str => Sort::Str,
-                            FieldSort::Bool => Sort::Bool,
-                            FieldSort::Sym => Sort::Sym,
-                            FieldSort::Ptr(_) | FieldSort::Array(_, _) => unreachable!(), // handled above
-                        };
-                        ctx.set_sort(dst, s)?;
+                        ctx.set_sort(dst, elem_sort(&fs))?;
                     }
                 }
             } else {
@@ -2680,6 +2831,17 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                 return Err(format!(
                     "{v} = builtin {b}: unknown builtin — known builtins: {}",
                     known.join(", ")
+                ));
+            }
+            if let Value::Fn(f) = val {
+                check_fn_value_type(ctx, program, v, f, &format!("{v} = fn {f}"))?;
+            }
+            if let Value::Builtin(b) = val
+                && let Some(Type::Fn(sig)) = ctx.declared_types.get(v)
+            {
+                return Err(format!(
+                    "{v} = builtin {b}: '{v}' is declared as a function-signature type {} — a built-in value cannot be assigned here",
+                    sig.name()
                 ));
             }
             let n = ctx.var_num(v, kind);
@@ -4512,6 +4674,119 @@ state 'start {{
             err.iter()
                 .any(|e| e.contains("never assigned on this path")),
             "expected a definite-assignment error, got: {err:?}"
+        );
+    }
+
+    // ---- union types & function-signature types (v0.2.4) ----
+
+    #[test]
+    fn union_var_accepts_members_and_rejects_non_members() {
+        check_src(
+            r#"type Box = { v: int | string }
+
+state 'start {
+  rule start {
+    var u: int | string;
+    u = 5;
+    u = "hi";
+    alloc(b, Box);
+    b.v = 7; b.v = "ok";
+    alloc(arr, [int | string; 2]);
+    arr[0] = 1; arr[1] = "two";
+    goto(end)
+  }
+}
+"#,
+        )
+        .expect("union assignments must check");
+        let err = check_src(
+            r#"state 'start {
+  rule start {
+    var u: int | string;
+    u = true;
+    goto(end)
+  }
+}
+"#,
+        )
+        .expect_err("a bool does not fit int | string");
+        assert!(
+            err.iter().any(|e| e.contains("cannot assign bool")),
+            "got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn union_field_rejects_non_member() {
+        let err = check_src(
+            r#"type Box = { v: int | string }
+state 'start {
+  rule start {
+    alloc(b, Box);
+    b.v = true;
+    goto(end)
+  }
+}
+"#,
+        )
+        .expect_err("bool into int|string field must be rejected");
+        assert!(
+            err.iter().any(|e| e.contains("has sort int | string")),
+            "got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn fn_signature_types_check_nominal_and_structural() {
+        check_src(
+            r#"fn double(x: int) -> int { ret 2 }
+
+state 'start {
+  rule start {
+    var f1: fn double(x: int) -> int;
+    var f2: fn(int) -> int;
+    f1 = fn double; f2 = fn double;
+    acc = call *f2(21);
+    goto(end, acc)
+  }
+}
+"#,
+        )
+        .expect("matching fn-signature types must check");
+        let err = check_src(
+            r#"fn double(x: int) -> int { ret 2 }
+fn other(x: int) -> int { ret 3 }
+
+state 'start {
+  rule start {
+    var f: fn double(x: int) -> int;
+    f = fn other;
+    goto(end)
+  }
+}
+"#,
+        )
+        .expect_err("nominal fn signature mismatch must be rejected");
+        assert!(
+            err.iter().any(|e| e.contains("cannot assign `fn other`")),
+            "got: {err:?}"
+        );
+        let err = check_src(
+            r#"fn double(x: int) -> int { ret 2 }
+
+state 'start {
+  rule start {
+    var f: fn(int, int) -> int;
+    f = fn double;
+    goto(end)
+  }
+}
+"#,
+        )
+        .expect_err("structural fn signature arity mismatch must be rejected");
+        assert!(
+            err.iter().any(|e| e.contains("has signature")),
+            "got: {err:?}"
         );
     }
 

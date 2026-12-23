@@ -73,9 +73,13 @@ state 'sum {
   `v = call builtin array_find(a, pred)`, `out = call builtin array_sort(a, cmp)`,
   `n = call builtin array_count(a)`; guards support var-to-var numeric
   comparisons (`a < b`) for comparator callbacks.
-- **Declaration-only variables (§9.10)**: `var x: int` declares `x` with a
-  kind/sort but no value; it must be assigned on every path before any read
-  or cross-state `goto` (definite-assignment check, compile-time).
+- **Declaration-only variables (§9.10)**: `var x: T` declares `x` with a type
+  but no value; it must be assigned on every path before any read or
+  cross-state `goto` (definite-assignment check, compile-time).
+- **Union types and function-signature types**: `int | string` in every type
+  position (vars, fn params/returns, state sigs, fields, array elements), and
+  `fn name(p: T, …) -> T` (nominal) / `fn(T, …) -> T` (structural) in type
+  position. Bare `fn` as a type is a parse error.
 - **Functions** are independent of rules: `fn f(p: int) -> int { …; ret v }` with
   `dst = call(f, args)` or `dst = call *cb (args)` where `cb = fn f`. Labels are
   first-class too: `cont = @after; goto *cont`.
@@ -105,8 +109,8 @@ runner executes a flat bytecode IR over an interned (`u32`-id) dense heap
 (`src/bytecode.rs`, `src/sym.rs`): no per-step string/clone allocation, O(1)
 exact-link `drop` check, semantics and error output unchanged. Comptime dispatch
 specialization (`src/compile.rs`) prunes statically false guards and dispatches
-directly when one candidate remains. **114 unit tests + 6-case suite + 53 examples**
-(18 positive exit 0, 35 `bad-*` exit 1).
+directly when one candidate remains. **121 unit tests + 6-case suite + 57 examples**
+(19 positive exit 0, 38 `bad-*` exit 1).
 
 Not yet done: machine-checked (Rocq) proof of the core calculus, SMT-inferred loop
 invariants, I/O, concurrency, resizable arrays, cycle GC. See §10 of the idea doc
@@ -128,10 +132,14 @@ and `docs/language-reference.md` → Known v1 limitations.
     the incoming flow.
   - **§9.10 declaration-only variables** (from v0.2.5): `var x: T` with
     definite-assignment checking (must-analysis, union at joins).
+  - **Union types and function-signature types**: `T1 | T2 | …` in all type
+    positions, plus nominal `fn name(…) -> T` and structural `fn(…) -> T` type
+    annotations; bare `fn` in type position is now a parse error.
   - New examples: `array-hof.lb`, `bad-array-hof-callback.lb`,
-    `bad-array-hof-signature.lb`, `var-decl.lb`, `bad-var-unassigned.lb`,
-    `bad-var-branch.lb`, `bad-var-goto.lb`, `bad-var-redeclare.lb`.
-    114 tests, 53 examples.
+    `bad-array-hof-signature.lb`, `union-sig.lb`, `bad-union-assign.lb`,
+    `bad-bare-fn-type.lb`, `bad-fn-signature.lb`, `var-decl.lb`,
+    `bad-var-unassigned.lb`, `bad-var-branch.lb`, `bad-var-goto.lb`,
+    `bad-var-redeclare.lb`. 121 tests, 57 examples.
 - **v0.2.5** (2026-12-21) — **§9.10 declaration-only variables**: `var x: T`
   declares a variable with a kind/sort but no value (T = the fn-param type set:
   `int|float|string|bool|sym|label|fn|own|ref|const`); one declaration per

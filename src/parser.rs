@@ -509,7 +509,7 @@ impl Parser {
                 loop {
                     let pname = self.ident()?;
                     self.eat_punct(':')?;
-                    let (kind, sort) = self.parse_fn_type()?;
+                    let (_, kind, sort) = self.parse_type_as_kind_sort()?;
                     params.push((pname, kind, sort));
                     if matches!(self.peek(), Tok::Punct(',')) {
                         self.next();
@@ -738,12 +738,14 @@ impl Parser {
         }
         self.eat_punct('(')?;
         let mut params = Vec::new();
+        let mut param_types = Vec::new();
         if !matches!(self.peek(), Tok::Punct(')')) {
             loop {
                 let pname = self.ident()?;
                 self.eat_punct(':')?;
-                let (kind, sort) = self.parse_fn_type()?;
-                params.push((pname, kind, sort));
+                let (typ, kind, sort) = self.parse_type_as_kind_sort()?;
+                params.push((pname.clone(), kind, sort));
+                param_types.push((Some(pname), typ));
                 if matches!(self.peek(), Tok::Punct(',')) {
                     self.next();
                 } else {
@@ -759,45 +761,138 @@ impl Parser {
                 self.next();
                 None
             } else {
-                Some(self.parse_fn_type()?)
+                Some(self.parse_type_as_kind_sort()?)
             }
         } else {
             None
         };
         let body = self.parse_block_ops()?;
+        let sig = FnSig {
+            params,
+            ret: ret.as_ref().map(|(_, k, s)| (*k, *s)),
+        };
         Ok(FnDecl {
-            name,
-            sig: FnSig { params, ret },
+            name: name.clone(),
+            sig_type: FnSigType {
+                name: Some(name),
+                params: param_types,
+                ret: ret.map(|(t, _, _)| Box::new(t)),
+            },
+            sig,
             body,
         })
     }
 
-    /// Parse a type in a function signature: data sorts, `own`/`ref`/`const`
-    /// handles, `label`, `fn`, or `unit` (only as a return type).
-    fn parse_fn_type(&mut self) -> PResult<(VarKind, Option<Sort>)> {
+    /// Parse a type expression: `arm ('|' arm)*` (union types).
+    fn parse_type(&mut self) -> PResult<Type> {
+        let mut arms = vec![self.parse_type_arm()?];
+        while matches!(self.peek(), Tok::Punct('|')) {
+            self.next();
+            arms.push(self.parse_type_arm()?);
+        }
+        Ok(if arms.len() == 1 {
+            arms.pop().unwrap()
+        } else {
+            Type::Union(arms)
+        })
+    }
+
+    fn parse_type_arm(&mut self) -> PResult<Type> {
         let loc = self.loc();
         match self.next() {
+            Tok::Label(t) => Ok(Type::Handle(VarKind::Own, Some(t))),
+            Tok::Punct('[') => {
+                let elem = self.parse_type()?;
+                self.eat_punct(';')?;
+                let n = self.int()?;
+                if n < 0 {
+                    return Err(self.err_at(&loc, "array length must be non-negative"));
+                }
+                self.eat_punct(']')?;
+                Ok(Type::Array(Box::new(elem), n as usize))
+            }
+            Tok::Kw("own") => Ok(Type::Handle(VarKind::Own, None)),
+            Tok::Kw("ref") => Ok(Type::Handle(VarKind::Ref, None)),
+            Tok::Kw("const") => Ok(Type::Prim(Sort::Top)),
+            Tok::Kw("fn") => self.parse_fn_sig_type(loc),
             Tok::Ident(s) => match s.as_str() {
-                "int" => Ok((VarKind::Const, Some(Sort::Int))),
-                "float" => Ok((VarKind::Const, Some(Sort::Float))),
-                "string" | "str" => Ok((VarKind::Const, Some(Sort::Str))),
-                "bool" => Ok((VarKind::Const, Some(Sort::Bool))),
-                "sym" => Ok((VarKind::Const, Some(Sort::Sym))),
-                "label" => Ok((VarKind::Label, Some(Sort::Label))),
-                _ => Err(self.err_at(
+                "int" => Ok(Type::Prim(Sort::Int)),
+                "float" => Ok(Type::Prim(Sort::Float)),
+                "string" | "str" => Ok(Type::Prim(Sort::Str)),
+                "bool" => Ok(Type::Prim(Sort::Bool)),
+                "sym" => Ok(Type::Prim(Sort::Sym)),
+                "label" => Ok(Type::Prim(Sort::Label)),
+                "unit" => Err(self.err_at(
                     &loc,
-                    format!("unknown function type '{s}' — expected int, float, string, bool, sym, label, fn, own, ref, const or unit"),
+                    "unit is only allowed as a function return type (`-> unit`)",
                 )),
+                other => Err(self.err(format!(
+                    "unknown type '{other}' — expected int, float, string, bool, sym, label, const, own, ref, @T, [T; n], fn(T, …) -> T or fn name(…) -> T"
+                ))),
             },
-            Tok::Kw("own") => Ok((VarKind::Own, None)),
-            Tok::Kw("ref") => Ok((VarKind::Ref, None)),
-            Tok::Kw("const") => Ok((VarKind::Const, None)),
-            Tok::Kw("fn") => Ok((VarKind::Fn, Some(Sort::Fn))),
             t => Err(self.err_at(
                 &loc,
-                format!("expected a function type, got {}", tok_desc(&t)),
+                format!("expected a type, got {}", tok_desc(&t)),
             )),
         }
+    }
+
+    /// Parse `fn(T, …) -> T` (structural) or `fn name(p: T, …) -> T` (nominal).
+    /// Bare `fn` in type position is a hard error.
+    fn parse_fn_sig_type(&mut self, loc: String) -> PResult<Type> {
+        let name = if matches!(self.peek(), Tok::Ident(_)) {
+            Some(self.ident()?)
+        } else {
+            None
+        };
+        if !matches!(self.peek(), Tok::Punct('(')) {
+            return Err(self.err_at(
+                &loc,
+                "bare `fn` is no longer a type — write `fn name(p: T, …) -> T` (named signature) or `fn(T, …) -> T` (structural)",
+            ));
+        }
+        self.next(); // '('
+        let mut params = Vec::new();
+        if !matches!(self.peek(), Tok::Punct(')')) {
+            loop {
+                let pname = if matches!(self.peek(), Tok::Ident(_))
+                    && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(':')))
+                {
+                    let n = self.ident()?;
+                    self.next(); // ':'
+                    Some(n)
+                } else {
+                    None
+                };
+                let t = self.parse_type()?;
+                params.push((pname, t));
+                if matches!(self.peek(), Tok::Punct(',')) {
+                    self.next();
+                } else {
+                    break;
+                }
+            }
+        }
+        self.eat_punct(')')?;
+        let ret = if matches!(self.peek(), Tok::Punct('-')) {
+            self.next();
+            self.eat_punct('>')?;
+            if matches!(self.peek(), Tok::Ident(s) if s == "unit") {
+                self.next();
+                None
+            } else {
+                Some(Box::new(self.parse_type()?))
+            }
+        } else {
+            None
+        };
+        Ok(Type::Fn(FnSigType { name, params, ret }))
+    }
+
+    fn parse_type_as_kind_sort(&mut self) -> PResult<(Type, VarKind, Option<Sort>)> {
+        let t = self.parse_type()?;
+        let (kind, sort) = t.kind_and_sort().map_err(|e| self.err(e))?;
+        Ok((t, kind, sort))
     }
 
     fn parse_index(&mut self) -> PResult<Index> {
@@ -932,36 +1027,11 @@ impl Parser {
         Ok((indirect, name, args))
     }
 
-    /// Field/element sort: `int | float | string | bool | sym | @T | [T; n]`.
+    /// Field/element sort: any `Type` convertible to a `FieldSort`
+    /// (including unions, fn-signature types, nested arrays).
     fn parse_field_sort(&mut self) -> PResult<FieldSort> {
-        let loc = self.loc();
-        match self.next() {
-            Tok::Label(t) => Ok(FieldSort::Ptr(t)),
-            Tok::Punct('[') => {
-                let elem = self.parse_field_sort()?;
-                self.eat_punct(';')?;
-                let n = self.int()?;
-                if n < 0 {
-                    return Err(self.err_at(&loc, "array length must be non-negative"));
-                }
-                self.eat_punct(']')?;
-                Ok(FieldSort::Array(Box::new(elem), n as usize))
-            }
-            Tok::Ident(s) => match s.as_str() {
-                "int" => Ok(FieldSort::Int),
-                "float" => Ok(FieldSort::Float),
-                "string" | "str" => Ok(FieldSort::Str),
-                "bool" => Ok(FieldSort::Bool),
-                "sym" => Ok(FieldSort::Sym),
-                other => Err(self.err(format!(
-                    "unknown sort '{other}' — expected int, float, string, bool, sym, @TypeName or [sort; n]"
-                ))),
-            },
-            t => Err(self.err_at(
-                &loc,
-                format!("expected a sort, got {}", tok_desc(&t)),
-            )),
-        }
+        let t = self.parse_type()?;
+        t.to_field_sort().map_err(|e| self.err(e))
     }
 
     /// `type Name = { field: sort, … }`, `type Name = Base { … }` (subtype),
@@ -1475,14 +1545,13 @@ impl Parser {
                 }
             }
             Tok::Kw("var") => {
-                // §9.10: `var x: T` — declaration-only variable. `T` is a
-                // value sort, a handle kind, `label` or `fn` (same set as fn
-                // parameter types).
+                // §9.10: `var x: T` — declaration-only variable. `T` is a full
+                // type expression (union types, fn-signature types, etc.).
                 self.next();
                 let v = self.ident()?;
                 self.eat_punct(':')?;
-                let (kind, sort) = self.parse_fn_type()?;
-                Ok(Op::Declare(v, kind, sort))
+                let (typ, kind, _) = self.parse_type_as_kind_sort()?;
+                Ok(Op::Declare(v, kind, Some(typ)))
             }
             Tok::Kw("call") => {
                 self.next();
@@ -2198,26 +2267,26 @@ mod tests {
         assert!(
             ops.iter().any(|op| matches!(
                 op,
-                Op::Declare(v, VarKind::Const, Some(Sort::Int)) if v == "x"
+                Op::Declare(v, VarKind::Const, Some(Type::Prim(Sort::Int))) if v == "x"
             )),
-            "expected Op::Declare(\"x\", Const, Some(Int)), got: {ops:?}"
+            "expected Op::Declare(\"x\", Const, Some(int)), got: {ops:?}"
         );
     }
 
     #[test]
     fn var_declaration_accepts_all_fn_param_kinds() {
-        // §9.10: the type position accepts the same set as fn params.
-        for (src_sort, kind, sort) in [
-            ("int", VarKind::Const, Some(Sort::Int)),
-            ("float", VarKind::Const, Some(Sort::Float)),
-            ("string", VarKind::Const, Some(Sort::Str)),
-            ("bool", VarKind::Const, Some(Sort::Bool)),
-            ("sym", VarKind::Const, Some(Sort::Sym)),
-            ("label", VarKind::Label, Some(Sort::Label)),
-            ("fn", VarKind::Fn, Some(Sort::Fn)),
-            ("own", VarKind::Own, None),
-            ("ref", VarKind::Ref, None),
-            ("const", VarKind::Const, None),
+        // §9.10: the type position accepts the same set as fn params
+        // (bare `fn` is now an error — see fn_signature_types_parse).
+        for (src_sort, kind, typ) in [
+            ("int", VarKind::Const, Type::Prim(Sort::Int)),
+            ("float", VarKind::Const, Type::Prim(Sort::Float)),
+            ("string", VarKind::Const, Type::Prim(Sort::Str)),
+            ("bool", VarKind::Const, Type::Prim(Sort::Bool)),
+            ("sym", VarKind::Const, Type::Prim(Sort::Sym)),
+            ("label", VarKind::Label, Type::Prim(Sort::Label)),
+            ("own", VarKind::Own, Type::Handle(VarKind::Own, None)),
+            ("ref", VarKind::Ref, Type::Handle(VarKind::Ref, None)),
+            ("const", VarKind::Const, Type::Prim(Sort::Top)),
         ] {
             let p = parse(&format!(
                 "state 'start {{ rule start {{ var x: {src_sort}; goto(end) }} }}\n"
@@ -2225,7 +2294,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("var x: {src_sort} must parse: {e}"));
             assert!(
                 p.rules[0].effect.iter().any(
-                    |op| matches!(op, Op::Declare(v, k, s) if v == "x" && *k == kind && *s == sort)
+                    |op| matches!(op, Op::Declare(v, k, s) if v == "x" && *k == kind && s.as_ref() == Some(&typ))
                 ),
                 "var x: {src_sort} → wrong Declare, got: {:?}",
                 p.rules[0].effect
@@ -2290,5 +2359,93 @@ state 'start {
             "expected Guard::CmpVar in parsed guards, got: {:?}",
             p.rules
         );
+    }
+
+    #[test]
+    fn union_types_parse_in_all_positions() {
+        let p = parse(
+            r#"type Box = { v: int | string }
+
+fn choose(x: int | string) -> int | bool {
+  ret 1
+}
+
+state 'start {
+  rule start {
+    var u: int | string;
+    alloc(b, Box);
+    alloc(arr, [int | string; 2]);
+    goto(mid, u)
+  }
+}
+
+state 'mid(u: int | string) {
+  rule done { goto(end) }
+}
+"#,
+        )
+        .expect("union types must parse in all type positions");
+        assert_eq!(
+            p.types[0].fields[0].1,
+            FieldSort::Union(vec![FieldSort::Int, FieldSort::Str])
+        );
+        assert_eq!(
+            p.fns[0].sig.params[0].2,
+            Some(Sort::Union(Sort::bit(Sort::Int) | Sort::bit(Sort::Str)))
+        );
+        assert!(
+            format!("{:?}", p.rules[0].effect).contains("Union"),
+            "expected Type::Union in var declaration"
+        );
+    }
+
+    #[test]
+    fn fn_signature_types_parse_both_forms() {
+        let p = parse(
+            r#"fn double(x: int) -> int { ret 2 }
+
+state 'start {
+  rule start {
+    var f1: fn double(x: int) -> int;
+    var f2: fn(int) -> int;
+    var f3: fn(int | string) -> int | bool;
+    f1 = fn double; f2 = fn double;
+    goto(end)
+  }
+}
+"#,
+        )
+        .expect("nominal and structural fn-signature types must parse");
+        let ops = &p.rules[0].effect;
+        assert!(
+            ops.iter().any(|op| matches!(
+                op,
+                Op::Declare(v, VarKind::Fn, Some(Type::Fn(FnSigType { name: Some(n), .. }))) if v == "f1" && n == "double"
+            )),
+            "expected nominal fn signature type, got: {ops:?}"
+        );
+        assert!(
+            ops.iter().any(|op| matches!(
+                op,
+                Op::Declare(v, VarKind::Fn, Some(Type::Fn(FnSigType { name: None, .. }))) if v == "f2"
+            )),
+            "expected structural fn signature type, got: {ops:?}"
+        );
+    }
+
+    #[test]
+    fn bare_fn_type_is_a_parse_error() {
+        for src in [
+            "state 'start { rule start { var f: fn; goto(end) } }\n",
+            "fn apply(f: fn, x: int) -> int { ret x }\nstate 'start { rule start { goto(end) } }\n",
+            "state 'start(p: fn) { rule start { goto(end) } }\n",
+            "type Box = { cb: fn }\nstate 'start { rule start { goto(end) } }\n",
+        ] {
+            let err = parse(src).expect_err("bare `fn` in type position must be rejected");
+            assert!(
+                err.contains("bare `fn` is no longer a type"),
+                "expected bare-fn error, got: {err}"
+            );
+        }
     }
 }

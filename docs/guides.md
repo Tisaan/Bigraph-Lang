@@ -353,6 +353,23 @@ See `examples/var-decl.lb`, `examples/bad-var-unassigned.lb`,
 `examples/bad-var-branch.lb`, `examples/bad-var-goto.lb`,
 `examples/bad-var-redeclare.lb`.
 
+### 8b. Union types and function-signature types
+
+Every type position accepts unions `T1 | T2 | …` (value sorts only, or handle
+kinds only) and function-signature types:
+
+```
+var u: int | string;                  // u = 5; u = "hi"; u = true → error
+var f: fn double(x: int) -> int;      // nominal: exact declared fn
+var g: fn(int) -> int;                // structural: any matching fn signature
+g = fn double; r = call *g(21);
+```
+
+Bare `fn` is no longer a type — write `fn name(…) -> T` or `fn(…) -> T`.
+Union-typed vars/fields/arrays reject values outside the union statically and
+at runtime. See `examples/union-sig.lb`, `examples/bad-union-assign.lb`,
+`examples/bad-bare-fn-type.lb`, `examples/bad-fn-signature.lb`.
+
 ## 9. Control flow with `if` / `while` sugar
 
 ```text

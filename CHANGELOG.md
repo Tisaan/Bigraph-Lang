@@ -20,14 +20,21 @@ The `v0.2.4` tag was force-moved to this release (superseding the earlier
   comparison; §9.10 definite assignment guards the array/callback args too.
 - **Var-to-var numeric guards**: `a < b`, `a <= b`, `a > b`, `a >= b` (SMT
   discharged, with `Not` flipping) so comparator fns can compare two arguments.
+- **Union types and function-signature types**: `T1 | T2 | …` is allowed in
+  every type position (`var`, fn params/returns, state entry signatures, typed
+  fields, array elements), with kind-coherent unions (value sorts or handles).
+  Function-signature types come in nominal `fn name(p: T, …) -> T` and
+  structural `fn(T, …) -> T` forms; they are checked on assignment and on
+  `call *f(…)`. Bare `fn` in type position is now a hard parse error
+  (`var f: fn`, params/fields `fn`), while `f = fn helper` values are unchanged.
 - **Invariant syntax cleanup**: `inv:` is no longer needed inside `[…]` —
   `rule r [h:own, h:1]` and `while [h:own, h:1] (cond) {…}` are canonical;
   legacy `[inv: …]` is still accepted for compatibility. Loop invariants
   themselves remain optional (inferred from the incoming flow).
-- New examples: `array-hof.lb` (positive), `bad-array-hof-callback.lb`,
-  `bad-array-hof-signature.lb` (negative). New tests: 10 (parser 3, checker 7,
-  runner 2, builtins 1 minus overlaps) → 114 total, 53 examples
-  (18 positive exit 0, 35 `bad-*` exit 1).
+- New examples: `array-hof.lb`, `union-sig.lb` (positive),
+  `bad-array-hof-callback.lb`, `bad-array-hof-signature.lb`,
+  `bad-union-assign.lb`, `bad-bare-fn-type.lb`, `bad-fn-signature.lb`
+  (negative). 121 tests, 57 examples (19 positive exit 0, 38 `bad-*` exit 1).
 - Docs: higher-order array built-ins + var-to-var guards in the language
   reference (grammar, guard table, ops table, example index), README tour /
   status / releases, guides, safety model, tutorial.

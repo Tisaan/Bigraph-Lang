@@ -177,6 +177,12 @@ every `goto('mid, …)` is then checked against it (exact for explicit lists
 and `@`; `*` requires the declared params, extras tolerated), so a mismatched
 interface is a compile error rather than a scope violation discovered later.
 
+Union types (`T1 | T2 | …`) are kind-coherent (value sorts or handles) and
+narrow the set of values a var, field or array element may hold; operations
+requiring a single concrete sort are refused on a union. Nominal
+(`fn name(…) -> T`) and structural (`fn(…) -> T`) function-signature types are
+checked on assignment and at `call *f(…)`; bare `fn` is no longer a type.
+
 ## 9. Declaration-only variables and definite assignment (§9.10)
 
 `var x: T` declares `x` with a kind/sort but **no value**. The static checker

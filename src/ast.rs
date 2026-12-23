@@ -129,7 +129,207 @@ pub struct FnSig {
 pub struct FnDecl {
     pub name: String,
     pub sig: FnSig,
+    /// The full parsed signature type (`fn name(p: T, …) -> T`), used when
+    /// checking nominal/structural function-signature type annotations.
+    pub sig_type: FnSigType,
     pub body: Vec<Op>,
+}
+
+impl FnDecl {
+    /// Build a declaration from a `FnSig` (for tests / hand-built ASTs).
+    #[cfg(test)]
+    pub fn from_sig(name: String, sig: FnSig, body: Vec<Op>) -> Self {
+        let mut sig_type = FnSigType::from(&sig);
+        sig_type.name = Some(name.clone());
+        FnDecl {
+            name,
+            sig,
+            sig_type,
+            body,
+        }
+    }
+}
+
+/// A function-signature type: `fn name(p: T, …) -> T` (nominal, `name` set)
+/// or `fn(T, …) -> T` (structural, `name` = None). Bare `fn` is no longer a
+/// type — callers must state the signature.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FnSigType {
+    pub name: Option<String>,
+    /// Parameter types; names are optional in type position.
+    pub params: Vec<(Option<String>, Type)>,
+    pub ret: Option<Box<Type>>,
+}
+
+impl FnSigType {
+    /// Structural equality of two signatures (ignores param names and any
+    /// nominal fn name unless `require_name` is set).
+    pub fn matches(&self, other: &FnSigType, require_name: bool) -> bool {
+        if require_name && self.name != other.name {
+            return false;
+        }
+        self.params.len() == other.params.len()
+            && self
+                .params
+                .iter()
+                .zip(&other.params)
+                .all(|((_, a), (_, b))| a == b)
+            && self.ret == other.ret
+    }
+
+    pub fn name(&self) -> String {
+        let params: Vec<String> = self
+            .params
+            .iter()
+            .map(|(n, t)| match n {
+                Some(n) => format!("{n}: {}", t.name()),
+                None => t.name(),
+            })
+            .collect();
+        let fname = self.name.as_deref().unwrap_or("");
+        let ret = match &self.ret {
+            Some(t) => format!(" -> {}", t.name()),
+            None => String::new(),
+        };
+        format!("fn {fname}({}){ret}", params.join(", "))
+    }
+}
+
+impl From<&FnSig> for FnSigType {
+    fn from(sig: &FnSig) -> Self {
+        FnSigType {
+            name: None,
+            params: sig
+                .params
+                .iter()
+                .map(|(n, k, s)| (Some(n.clone()), Type::from_kind_sort(*k, *s)))
+                .collect(),
+            ret: sig.ret.map(|(k, s)| Box::new(Type::from_kind_sort(k, s))),
+        }
+    }
+}
+
+/// A parsed type expression: value sorts, pointers, arrays, union types
+/// (`T1 | T2 | …`) and function-signature types (`fn(T) -> T`, `fn name(…) -> T`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Type {
+    /// Value sort (`int`, `float`, `string`, `bool`, `sym`, `label`) or
+    /// unconstrained `const` (`Sort::Top`).
+    Prim(Sort),
+    /// Owning handle (`own`, `ref`) or pointer to a declared type (`@T`).
+    Handle(VarKind, Option<String>),
+    Array(Box<Type>, usize),
+    Fn(FnSigType),
+    Union(Vec<Type>),
+}
+
+impl Type {
+    pub fn from_kind_sort(kind: VarKind, sort: Option<Sort>) -> Self {
+        match kind {
+            VarKind::Fn => Type::Fn(FnSigType::from(&FnSig {
+                params: vec![],
+                ret: sort.map(|s| (VarKind::Const, Some(s))),
+            })),
+            VarKind::Own | VarKind::Ref => Type::Handle(kind, None),
+            _ => Type::Prim(sort.unwrap_or(Sort::Top)),
+        }
+    }
+
+    pub fn name(&self) -> String {
+        match self {
+            Type::Prim(s) => s.name(),
+            Type::Handle(VarKind::Own, Some(t)) => format!("@{t}"),
+            Type::Handle(VarKind::Ref, Some(t)) => format!("&@{t}"),
+            Type::Handle(k, _) => format!("{k:?}").to_lowercase(),
+            Type::Array(elem, n) => format!("[{}, {n}]", elem.name()),
+            Type::Fn(sig) => sig.name(),
+            Type::Union(ts) => ts.iter().map(|t| t.name()).collect::<Vec<_>>().join(" | "),
+        }
+    }
+
+    /// Map a parsed type to the checker's `(VarKind, Option<Sort>)` pair.
+    /// Unions of value sorts map to `Sort::Union` (a bitmask of value sorts);
+    /// unions of handles map to `VarKind::Own` with `Sort::Top`.
+    pub fn kind_and_sort(&self) -> Result<(VarKind, Option<Sort>), String> {
+        match self {
+            Type::Prim(s) => Ok((Sort::kind_of(*s), Some(*s))),
+            Type::Handle(k, _) => Ok((*k, None)),
+            Type::Array(..) => Ok((VarKind::Own, None)),
+            Type::Fn(_) => Ok((VarKind::Fn, Some(Sort::Fn))),
+            Type::Union(ts) => {
+                let mapped: Vec<(VarKind, Option<Sort>)> = ts
+                    .iter()
+                    .map(Type::kind_and_sort)
+                    .collect::<Result<_, _>>()?;
+                let first = mapped[0].0;
+                if mapped.iter().any(|(k, _)| *k != first) {
+                    return Err(format!(
+                        "union '{}' mixes incompatible kinds ({} and {}) — a union must contain only value sorts or only handle kinds",
+                        self.name(),
+                        first.name(),
+                        mapped.iter().find(|(k, _)| *k != first).unwrap().0.name()
+                    ));
+                }
+                match first {
+                    VarKind::Own | VarKind::Ref => Ok((VarKind::Own, None)),
+                    VarKind::Fn => {
+                        // Fn-signature union: keep the coarse Fn sort; detailed
+                        // signature checks are tracked in Summary.declared_types.
+                        Ok((VarKind::Fn, Some(Sort::Fn)))
+                    }
+                    _ => {
+                        // Value sorts: union bitmask (Top means unconstrained).
+                        let mut bits = 0u16;
+                        for (_, s) in &mapped {
+                            match s {
+                                Some(Sort::Union(b)) => bits |= b,
+                                Some(Sort::Top) | None => return Ok((VarKind::Const, None)),
+                                Some(s) => bits |= Sort::bit(*s),
+                            }
+                        }
+                        Ok((VarKind::Const, Some(Sort::Union(bits))))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Convert to a `FieldSort` for typed fields and array elements.
+    pub fn to_field_sort(&self) -> Result<FieldSort, String> {
+        match self {
+            Type::Prim(s) => FieldSort::from_sort(*s).ok_or_else(|| {
+                format!("type '{}' is not allowed as a field/element sort", s.name())
+            }),
+            Type::Handle(_, Some(t)) => Ok(FieldSort::Ptr(t.clone())),
+            Type::Handle(_, None) => {
+                Err("bare handle kind (own/ref) is not a field sort — use @TypeName".into())
+            }
+            Type::Array(elem, n) => Ok(FieldSort::Array(Box::new(elem.to_field_sort()?), *n)),
+            Type::Fn(sig) => Ok(FieldSort::Fn(sig.clone())),
+            Type::Union(ts) => Ok(FieldSort::Union(
+                ts.iter()
+                    .map(Type::to_field_sort)
+                    .collect::<Result<_, _>>()?,
+            )),
+        }
+    }
+
+    /// Does a value of type `actual` fit this (possibly union / fn-sig) type?
+    pub fn fits(&self, actual: &Type) -> bool {
+        match (self, actual) {
+            (Type::Union(ts), _) => ts.iter().any(|t| t.fits(actual)),
+            (_, Type::Union(ts)) => ts.iter().all(|t| self.fits(t)),
+            (Type::Prim(want), Type::Prim(got)) => {
+                want == got
+                    || (*want == Sort::Float && matches!(got, Sort::Int | Sort::Num))
+                    || matches!(want, Sort::Union(_))
+                        && Sort::bit(*got) & Sort::bit(*want) == Sort::bit(*got)
+                        && Sort::bit(*got) != 0
+            }
+            (Type::Fn(w), Type::Fn(g)) => w.matches(g, w.name.is_some()),
+            _ => self == actual,
+        }
+    }
 }
 
 /// Reserved label of the unguarded rule generated for a function body.
@@ -292,9 +492,25 @@ pub enum FieldSort {
     Ptr(String),
     /// Fixed-size array of an element sort (`[int; 4]`, `[@T; 8]`).
     Array(Box<FieldSort>, usize),
+    /// Union type (`int | string`, `@A | @B`, …): a value fits when it fits
+    /// at least one member.
+    Union(Vec<FieldSort>),
+    /// Function-signature type (`fn(int) -> int`, `fn helper(int) -> int`).
+    Fn(FnSigType),
 }
 
 impl FieldSort {
+    pub fn from_sort(s: Sort) -> Option<FieldSort> {
+        match s {
+            Sort::Int => Some(FieldSort::Int),
+            Sort::Float => Some(FieldSort::Float),
+            Sort::Str => Some(FieldSort::Str),
+            Sort::Bool => Some(FieldSort::Bool),
+            Sort::Sym => Some(FieldSort::Sym),
+            _ => None,
+        }
+    }
+
     pub fn name(&self) -> String {
         match self {
             FieldSort::Int => "int".into(),
@@ -304,6 +520,8 @@ impl FieldSort {
             FieldSort::Sym => "sym".into(),
             FieldSort::Ptr(t) => format!("@{t}"),
             FieldSort::Array(elem, n) => format!("[{}, {n}]", elem.name()),
+            FieldSort::Union(ts) => ts.iter().map(|t| t.name()).collect::<Vec<_>>().join(" | "),
+            FieldSort::Fn(sig) => sig.name(),
         }
     }
 
@@ -315,15 +533,20 @@ impl FieldSort {
     /// Does a *statically known* sort fit this field? Conservative: `Num`
     /// (result of `+=`, could be int or float) fits `float` but not `int`;
     /// `Top` (unknown) fits nothing — typed fields demand a provable sort.
+    /// Unions fit when any member fits.
     pub fn matches_sort(&self, s: Sort) -> bool {
-        matches!(
-            (self, s),
-            (FieldSort::Int, Sort::Int)
-                | (FieldSort::Float, Sort::Int | Sort::Float | Sort::Num)
-                | (FieldSort::Str, Sort::Str)
-                | (FieldSort::Bool, Sort::Bool)
-                | (FieldSort::Sym, Sort::Sym)
-        )
+        match self {
+            FieldSort::Union(ts) => ts.iter().any(|t| t.matches_sort(s)),
+            _ => matches!(
+                (self, s),
+                (FieldSort::Int, Sort::Int)
+                    | (FieldSort::Float, Sort::Int | Sort::Float | Sort::Num)
+                    | (FieldSort::Str, Sort::Str)
+                    | (FieldSort::Bool, Sort::Bool)
+                    | (FieldSort::Sym, Sort::Sym)
+                    | (FieldSort::Fn(_), Sort::Fn)
+            ),
+        }
     }
 }
 
@@ -344,9 +567,42 @@ pub enum Sort {
     Num,
     /// unknown (join of different sorts, or never assigned a known value)
     Top,
+    /// Union of value sorts, encoded as a bitmask (Copy, self-contained).
+    Union(u16),
 }
 
 impl Sort {
+    const BIT_INT: u16 = 1 << 0;
+    const BIT_FLOAT: u16 = 1 << 1;
+    const BIT_STR: u16 = 1 << 2;
+    const BIT_BOOL: u16 = 1 << 3;
+    const BIT_SYM: u16 = 1 << 4;
+    const BIT_LABEL: u16 = 1 << 5;
+    const BIT_FN: u16 = 1 << 6;
+
+    pub fn bit(s: Sort) -> u16 {
+        match s {
+            Sort::Int | Sort::Num => Self::BIT_INT | Self::BIT_FLOAT,
+            Sort::Float => Self::BIT_FLOAT,
+            Sort::Str => Self::BIT_STR,
+            Sort::Bool => Self::BIT_BOOL,
+            Sort::Sym => Self::BIT_SYM,
+            Sort::Label => Self::BIT_LABEL,
+            Sort::Fn => Self::BIT_FN,
+            Sort::Top => 0,
+            Sort::Union(b) => b,
+        }
+    }
+
+    /// Which `VarKind` a value of this sort implies (for `Type::kind_and_sort`).
+    pub fn kind_of(s: Sort) -> VarKind {
+        match s {
+            Sort::Label => VarKind::Label,
+            Sort::Fn => VarKind::Fn,
+            _ => VarKind::Const,
+        }
+    }
+
     pub fn of_value(v: &Value) -> Sort {
         match v {
             Value::Int(_) => Sort::Int,
@@ -362,32 +618,71 @@ impl Sort {
     }
 
     pub fn join(a: Sort, b: Sort) -> Sort {
-        if a == b { a } else { Sort::Top }
+        if a == b {
+            return a;
+        }
+        match (a, b) {
+            (Sort::Union(x), Sort::Union(y)) => Sort::Union(x | y),
+            (Sort::Union(bits), other) | (other, Sort::Union(bits)) => {
+                let ob = Sort::bit(other);
+                if ob & bits == ob && ob != 0 {
+                    Sort::Union(bits)
+                } else {
+                    Sort::Top
+                }
+            }
+            _ => Sort::Top,
+        }
     }
 
     /// §9.8 (one variable, one sort): do sorts `a` and `b` conflict? `Top`
     /// (unknown) conflicts with nothing; the numeric family (int/float/num)
-    /// is mutually compatible (an `+=` may refine int → float); any other
-    /// pair of different sorts conflicts.
+    /// is mutually compatible (an `+=` may refine int → float); a union sort
+    /// permits its member sorts. Any other pair of different sorts conflicts.
     pub fn conflicts(a: Sort, b: Sort) -> bool {
         if a == Sort::Top || b == Sort::Top || a == b {
             return false;
         }
         let numeric = |s: Sort| matches!(s, Sort::Int | Sort::Float | Sort::Num);
-        !(numeric(a) && numeric(b))
+        if numeric(a) && numeric(b) {
+            return false;
+        }
+        match (a, b) {
+            (Sort::Union(bits), other) | (other, Sort::Union(bits)) => {
+                let ob = Sort::bit(other);
+                !(ob != 0 && ob & bits == ob)
+            }
+            _ => true,
+        }
     }
 
-    pub fn name(&self) -> &'static str {
+    pub fn name(&self) -> String {
         match self {
-            Sort::Int => "int",
-            Sort::Float => "float",
-            Sort::Str => "string",
-            Sort::Bool => "bool",
-            Sort::Sym => "sym",
-            Sort::Label => "@label",
-            Sort::Fn => "fn",
-            Sort::Num => "numeric (int|float)",
-            Sort::Top => "unknown (⊤)",
+            Sort::Int => "int".into(),
+            Sort::Float => "float".into(),
+            Sort::Str => "string".into(),
+            Sort::Bool => "bool".into(),
+            Sort::Sym => "sym".into(),
+            Sort::Label => "@label".into(),
+            Sort::Fn => "fn".into(),
+            Sort::Num => "numeric (int|float)".into(),
+            Sort::Top => "unknown (⊤)".into(),
+            Sort::Union(bits) => {
+                let parts: Vec<&str> = [
+                    (Self::BIT_INT, "int"),
+                    (Self::BIT_FLOAT, "float"),
+                    (Self::BIT_STR, "string"),
+                    (Self::BIT_BOOL, "bool"),
+                    (Self::BIT_SYM, "sym"),
+                    (Self::BIT_LABEL, "label"),
+                    (Self::BIT_FN, "fn"),
+                ]
+                .iter()
+                .filter(|(b, _)| bits & b != 0)
+                .map(|(_, n)| *n)
+                .collect();
+                format!("({})", parts.join(" | "))
+            }
         }
     }
 }
@@ -527,6 +822,19 @@ pub enum VarKind {
     Builtin,
 }
 
+impl VarKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            VarKind::Own => "own",
+            VarKind::Ref => "ref",
+            VarKind::Const => "const",
+            VarKind::Label => "label",
+            VarKind::Fn => "fn",
+            VarKind::Builtin => "builtin",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Grade {
     Linear, // : 1
@@ -622,7 +930,7 @@ pub enum Op {
     /// the current scope with a declared kind/sort but **no value**; it must be
     /// assigned by some op before any read (definite-assignment check in the
     /// checker). No runtime effect.
-    Declare(String, VarKind, Option<Sort>),
+    Declare(String, VarKind, Option<Type>),
     MoveField(String, String, String), // y := move x.f.g — move out of a pointer field path
     Drop(String),
     Set(String, Value),

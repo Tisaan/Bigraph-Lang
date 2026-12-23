@@ -2376,4 +2376,31 @@ state 'start {
         );
         assert_eq!(acc, Value::Int(2));
     }
+
+    #[test]
+    fn union_types_and_fn_signature_types_run() {
+        let acc = run_acc(
+            r#"fn double(x: int) -> int { ret 2 }
+fn choose(flag: int) -> int | string {
+  if (flag > 0) { ret 1 };
+  ret "no"
+}
+
+type Box = { v: int | string }
+
+state 'start {
+  rule start {
+    var u: int | string;
+    u = 5; u = "hi";
+    alloc(b, Box); b.v = 7; b.v = "ok";
+    var f: fn(int) -> int;
+    f = fn double;
+    acc = call *f(21);
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(2));
+    }
 }

@@ -6,8 +6,8 @@
 - variabele can hold one type not type T
 ## 0.2.4
 - rewrite of builti--in call
-- More Operation 
-
+- array method: filter, find, sort, count
+- Union and function signature type
 ## 0.2.5
 - More operation
 - Map

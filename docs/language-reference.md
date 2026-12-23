@@ -219,6 +219,51 @@ sort).
 bytecode keeps a `Declare` instruction only for round-tripping, and the runner
 ignores it.
 
+### Union types and function-signature types
+
+A type expression can be a **union** `T1 | T2 | …` and/or a **function-signature
+type** in *every* type position (`var x: T`, fn params/returns, state entry
+signatures, typed fields, array elements, nested arrays/unions):
+
+```lb
+type Box = { v: int | string }            // typed field with a union sort
+
+fn double(x: int) -> int { ret 2 }
+
+state 'start {
+  rule start {
+    var u: int | string;                  // holds an int OR a string
+    u = 5; u = "hello";                   // both fit; `u = true` is a compile error
+    var f1: fn double(x: int) -> int;     // nominal signature (exact declared fn)
+    var f2: fn(int) -> int;               // structural signature
+    f1 = fn double; f2 = fn double;
+    acc = call *f2(21);
+    goto(end, acc)
+  }
+}
+```
+
+- **Unions** must mix only value sorts (`int | string | bool | …`) or only
+  handle kinds (`@A | @B`); mixing value sorts and handles (`int | @Box`) is a
+  compile error. A union-typed var keeps its declared union as its static sort,
+  so assigning one member does not narrow it and reject another member later.
+  §9.8's one-variable-one-sort rule still applies — values outside the union
+  are rejected statically (and field/array writes are also checked at runtime).
+  Operations requiring a concrete sort (e.g. `x += 1` on `int | string`) are
+  refused because the sort is not provably numeric.
+- **Function-signature types** come in two forms:
+  - `fn name(p: T, …) -> T` — **nominal**: the var holds exactly `fn name`,
+    whose declaration's signature must match.
+  - `fn(T, …) -> T` — **structural**: any declared `fn` with matching arity,
+    parameter sorts and return sort (parameter names optional); `-> unit` for
+    no return.
+  Assigning a non-matching `fn` or a built-in value is a compile error, and
+  `call *f(args)` against a signature-typed var checks arguments against the
+  declared parameter types and propagates the declared return sort.
+- **Bare `fn` is no longer a type** — `var f: fn`, `f: fn` params/fields trigger
+  a parse error directing you to `fn name(…) -> T` or `fn(…) -> T`. First-class
+  `fn` values (`f = fn helper`, `call *f`) remain unchanged.
+
 ### Arrays
 
 `alloc(a, [int; 4])` allocates a fixed-size array. Indices must be
@@ -398,7 +443,7 @@ A variable may hold **only one sort** in its whole scope:
 | `move(y, x)` — `y = move x` | move the owning handle |
 | `y = move x.f.g` | move ownership out of a pointer-field path (list walk: `h = move h.next`) |
 | `drop(x)` | free — **only legal when the link is exactly `{own(x), selfOf}`** |
-| `var x: T` | **declare** a variable with kind/sort but no value (§9.10); must be assigned on every path before any read or cross-state goto — a runtime no-op, the checker is authoritative |
+| `var x: T` | **declare** a variable with a type expression `T` (sorts, unions, `@Type`, handle kinds, `[T; n]`, `fn name(…) -> T`, `fn(…) -> T`) but no value (§9.10); must be assigned on every path before any read or cross-state goto — a runtime no-op, the checker is authoritative |
 | `x = lit` | assign a value: `42`, `2.5`, `"str"`, `true`, `'sym`, `@label`, `fn name`, `builtin name`, `null` |
 | `x = src` | **copy** a value var (`Op::Copy`) — not an ownership move; moves use `move` |
 | `x += n` | numeric add |
@@ -470,7 +515,7 @@ enough even when the body handles `own` values and the loop is followed by
 
 ## Examples
 
-53 files: 18 positive (exit 0) and 35 `bad-*` negative tests (exit 1).
+57 files: 19 positive (exit 0) and 38 `bad-*` negative tests (exit 1).
 
 | file | what it shows |
 |---|---|
@@ -492,6 +537,7 @@ enough even when the body handles `own` values and the loop is followed by
 | `examples/state-signature.lb` | **§9.9**: `state 'mid(n: int, acc: int)` entry-interface signature checked at every `goto('mid, …)`; acc = 6 |
 | `examples/var-decl.lb` | **§9.10**: `var x: int` declaration-only variables; assigned on both branches before the read; acc = 6 |
 | `examples/array-hof.lb` | **higher-order array built-ins**: `array_filter` / `array_find` / `array_sort` / `array_count` with `fn` callbacks + var-to-var guards (`a < b`); acc = 20 |
+| `examples/union-sig.lb` | **union types & function-signature types**: `int \| string` in vars/fields/arrays/fn returns, nominal `fn double(…) -> int` and structural `fn(int) -> int`; acc = 2 |
 | `examples/bad-drop-borrow.lb` | **rejected**: drop with live borrow (static + runtime) |
 | `examples/bad-double-drop.lb` | **rejected**: double free (static + runtime) |
 | `examples/bad-join-grade.lb` | **rejected statically**: a `borrow` on one incoming path raises the joined link grade to ω, so `drop` after the join is refused |
@@ -527,6 +573,9 @@ enough even when the body handles `own` values and the loop is followed by
 | `examples/bad-var-redeclare.lb` | **rejected statically (§9.10)**: `var x: int` declared twice in the same rule |
 | `examples/bad-array-hof-callback.lb` | **rejected statically**: higher-order array built-in callback is an int, not a `fn` value |
 | `examples/bad-array-hof-signature.lb` | **rejected statically**: callback `fn` signature mismatches the operation's arity |
+| `examples/bad-union-assign.lb` | **rejected statically**: assigning `bool` to `var u: int \| string` |
+| `examples/bad-bare-fn-type.lb` | **parse error**: bare `fn` is no longer a type — use `fn name(…) -> T` or `fn(…) -> T` |
+| `examples/bad-fn-signature.lb` | **rejected statically**: assigning `fn other` to a nominal `fn double(…) -> int` type |
 
 ## Architecture
 

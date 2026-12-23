@@ -1,0 +1,32 @@
+// POSITIVE (v0.2.4): union types (`int | string`) in var declarations, fn
+// signatures, state entry signatures, object fields and array elements; plus
+// nominal (`fn double(x: int) -> int`) and structural (`fn(int) -> int`)
+// function-signature types. Bare `fn` is no longer a type.
+type Box = { v: int | string }
+
+fn double(x: int) -> int { ret 2 }
+fn choose(flag: int) -> int | string {
+  if (flag > 0) { ret 1 };
+  ret "no"
+}
+
+state 'start {
+  rule start {
+    var u: int | string;
+    u = 5; u = "hello";
+    alloc(b, Box);
+    b.v = 7; b.v = "ok";
+    alloc(arr, [int | string; 2]);
+    arr[0] = 1; arr[1] = "two";
+
+    var f1: fn double(x: int) -> int;
+    var f2: fn(int) -> int;
+    f1 = fn double; f2 = fn double;
+    acc = call *f2(21);
+    flag = 1;
+    picked = call(choose, flag);
+    drop(b); drop(arr);
+    goto(end, acc)
+  }
+
+}

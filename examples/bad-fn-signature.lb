@@ -1,0 +1,15 @@
+// NEGATIVE (compile-time, v0.2.4): a nominal function-signature type
+// `fn double(x: int) -> int` requires the exact named fn; `fn other` has a
+// different name and is rejected.
+
+fn double(x: int) -> int { ret 2 }
+fn other(x: int) -> int { ret 3 }
+
+state 'start {
+  rule start {
+    var f: fn double(x: int) -> int;
+    f = fn other;
+    goto(end)
+  }
+
+}

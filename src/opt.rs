@@ -255,14 +255,14 @@ mod tests {
                     effect: vec![Op::Ret(None)],
                 },
             ],
-            fns: vec![crate::ast::FnDecl {
-                name: "helper".into(),
-                sig: crate::ast::FnSig {
+            fns: vec![crate::ast::FnDecl::from_sig(
+                "helper".into(),
+                crate::ast::FnSig {
                     params: vec![],
                     ret: None,
                 },
-                body: vec![Op::Ret(None)],
-            }],
+                vec![Op::Ret(None)],
+            )],
             types: vec![
                 crate::ast::TypeDecl {
                     name: "B".into(),

@@ -1,0 +1,12 @@
+// NEGATIVE (compile-time, v0.2.4): `var u: int | string` accepts int or
+// string, but assigning a bool is outside the union — rejected statically.
+// Fix: widen the union (`int | string | bool`) or assign an int/string.
+
+state 'start {
+  rule start {
+    var u: int | string;
+    u = true;
+    goto(end, u)
+  }
+
+}

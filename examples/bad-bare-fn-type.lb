@@ -1,0 +1,11 @@
+// NEGATIVE (parse error, v0.2.4): bare `fn` is no longer a type.
+// Write a nominal signature `fn double(x: int) -> int` or a structural
+// signature `fn(int) -> int` instead.
+
+state 'start {
+  rule start {
+    var f: fn;
+    goto(end)
+  }
+
+}
