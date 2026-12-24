@@ -370,6 +370,28 @@ Union-typed vars/fields/arrays reject values outside the union statically and
 at runtime. See `examples/union-sig.lb`, `examples/bad-union-assign.lb`,
 `examples/bad-bare-fn-type.lb`, `examples/bad-fn-signature.lb`.
 
+### 8c. Maps (v0.2.5)
+
+`map[K, V]` with `K` = `'sym` or `string` (separate key sorts):
+
+```
+alloc(m, map['sym, int]);
+m['a] = 1; m['b] = 5;
+k = 'a; v = m[k];                          // index by literal or matching-sort var
+m['a] = null;                              // delete
+n = len(m);
+has = call builtin map_has(m, 'b);
+call builtin map_remove(m, 'b);
+f = fn big;
+out = call builtin map_filter(m, f);       // new map of same key/value sorts
+found = call builtin map_find(m, f);       // first matching value or null
+drop(m); drop(out);
+```
+
+Values can be data sorts, unions or `@T` pointers; maps are `own` handles
+obeying the exact-link drop rule. See `examples/map-basics.lb`,
+`examples/bad-map-key.lb`, `examples/bad-map-value.lb`.
+
 ## 9. Control flow with `if` / `while` sugar
 
 ```text

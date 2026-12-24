@@ -1,0 +1,11 @@
+// NEGATIVE (compile-time, v0.2.5): a bool does not fit the value sort `int`
+// of `map['sym, int]`. Fix: assign an int or declare `map['sym, int | bool]`.
+
+state 'start {
+  rule start {
+    alloc(m, map['sym, int]);
+    m['a] = true;
+    goto(end)
+  }
+
+}

@@ -14,7 +14,7 @@
 - resizable array
 - numeric grade
 - Deeper link pattern
-## 0.2.5
+## 0.2.6
 - Counterexample-driven error messages (Z-3)
 - path-sensitive join pruning with z3
 - SMT-inferred loop invariants 

@@ -45,6 +45,10 @@ pub enum Builtin {
     ArrayFind,
     ArraySort,
     ArrayCount,
+    MapHas,
+    MapRemove,
+    MapFilter,
+    MapFind,
     Add,
 }
 
@@ -66,6 +70,10 @@ impl Builtin {
             Builtin::ArrayFind => "array_find",
             Builtin::ArraySort => "array_sort",
             Builtin::ArrayCount => "array_count",
+            Builtin::MapHas => "map_has",
+            Builtin::MapRemove => "map_remove",
+            Builtin::MapFilter => "map_filter",
+            Builtin::MapFind => "map_find",
             Builtin::Add => "add",
         }
     }
@@ -87,6 +95,10 @@ impl Builtin {
             "array_find" => Builtin::ArrayFind,
             "array_sort" => Builtin::ArraySort,
             "array_count" => Builtin::ArrayCount,
+            "map_has" => Builtin::MapHas,
+            "map_remove" => Builtin::MapRemove,
+            "map_filter" => Builtin::MapFilter,
+            "map_find" => Builtin::MapFind,
             "add" => Builtin::Add,
             _ => return None,
         })
@@ -178,6 +190,29 @@ impl Builtin {
                 params: vec![p("arr", VarKind::Own, None)],
                 ret: Some((VarKind::Const, Some(Sort::Int))),
             },
+            // Map operations (v0.2.5): keys are 'sym or string literals/vars.
+            Builtin::MapHas => FnSig {
+                params: vec![p("map", VarKind::Own, None), c("key")],
+                ret: Some((VarKind::Const, Some(Sort::Bool))),
+            },
+            Builtin::MapRemove => FnSig {
+                params: vec![p("map", VarKind::Own, None), c("key")],
+                ret: None,
+            },
+            Builtin::MapFilter => FnSig {
+                params: vec![
+                    p("map", VarKind::Own, None),
+                    p("pred", VarKind::Fn, Some(Sort::Fn)),
+                ],
+                ret: Some((VarKind::Own, None)),
+            },
+            Builtin::MapFind => FnSig {
+                params: vec![
+                    p("map", VarKind::Own, None),
+                    p("pred", VarKind::Fn, Some(Sort::Fn)),
+                ],
+                ret: Some((VarKind::Const, Some(Sort::Top))),
+            },
             // add(dst, rhs): dst is a numeric const var, rhs a value or var
             Builtin::Add => FnSig {
                 params: vec![p("dst", VarKind::Const, Some(Sort::Num)), c("rhs")],
@@ -204,6 +239,10 @@ pub const ALL: &[Builtin] = &[
     Builtin::ArrayFind,
     Builtin::ArraySort,
     Builtin::ArrayCount,
+    Builtin::MapHas,
+    Builtin::MapRemove,
+    Builtin::MapFilter,
+    Builtin::MapFind,
     Builtin::Add,
 ];
 
@@ -247,6 +286,12 @@ mod tests {
             let sig = b.sig();
             assert_eq!(sig.params[0].0, "arr");
             assert_eq!(sig.params[0].1, VarKind::Own);
+        }
+        for name in ["map_has", "map_remove", "map_filter", "map_find"] {
+            let b = lookup(name).unwrap_or_else(|| panic!("{name} must be registered"));
+            assert_eq!(b.name(), name);
+            assert!(ALL.contains(&b));
+            assert_eq!(b.sig().params[0].0, "map");
         }
     }
 }

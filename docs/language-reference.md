@@ -27,7 +27,7 @@ and the [safety model](safety-model.md) in this directory.
 Z3 is taken from the Python `z3-solver` wheel (`pip install z3-solver`); `build.sh` wires
 headers + dylib automatically. Rust via `rustup`.
 
-## The language (v1 surface syntax, v0.2.5)
+## The language (v1 surface syntax, v0.2.5 — maps)
 
 A program is a list of **type declarations**, **fn declarations**, **named paths**, and **states**:
 
@@ -275,10 +275,49 @@ real link edges, accept subtypes of `T` and block `drop` of a pointed-to object
 just like `@T` fields. Element sorts can also appear in custom types
 (`type Row = { cells: [int; 8] }`).
 
-Deferred index forms (not implemented): `string`/`sym` keys would be a
-different, map-like type; and a generic `Index` protocol would need a
-trait/type-class story. Arrays stay `int`-indexed until one of those is added
-properly.
+Arrays stay `int`-indexed; symbol/string keys are provided by the `map` type
+below.
+
+### Maps (v0.2.5)
+
+`alloc(m, map['sym, int])` or `alloc(m, map[string, @Node])` allocates a
+dynamically-sized **map** with `'sym` or `string` keys and any data or `@Type`
+value sort (including union types). Symbol and string keys are **separate
+sorts** — `'a` cannot index a `map[string, V]` and `"a"` cannot index a
+`map['sym, V]`. Keys can be literals (`m['a]`, `m["a"]`) or variables of the
+matching sort (`m[k]`).
+
+```lb
+state 'start {
+  rule start {
+    alloc(m, map['sym, int]);
+    m['a] = 1; m['b] = 5;
+    k = 'b; v = m[k];          // 5
+    m['a] = null;              // delete entry
+    h = call builtin map_has(m, 'b);
+    f = fn big;
+    out = call builtin map_filter(m, f);  // new map with kept entries
+    found = call builtin map_find(m, f);  // first matching value or null
+    call builtin map_remove(m, 'b);
+    n = len(m);
+    drop(m); drop(out);
+    goto(end, found)
+  }
+}
+```
+
+- **Indexing**: `m[key] = val`, `m[key] = src`, `v = m[key]` (missing key is a
+  runtime error), `m[key] = null` / `call builtin map_remove(m, key)` delete an
+  entry, `n = len(m)` returns the live entry count.
+- **Higher-order built-ins**: `out = call builtin map_filter(m, pred)` returns a
+  **new** map of the same key/value sorts keeping entries whose `fn(V) -> int|bool`
+  predicate is truthy; `v = call builtin map_find(m, pred)` returns the first
+  truthy value or `null`.
+- **Ownership**: a map is an `own` handle usable in `var m: map[K, V]`, fn
+  params/returns, and state entry signatures. Pointer-valued maps (`@T`) use
+  real link edges, so a live entry blocks `drop(m)` until removed (§2 exact-link
+  rule). `map[K, V]` is not allowed as a custom-type field or array element sort
+  (those require link-edge ownership rules of their own).
 
 ### ADTs (sum types)
 
@@ -437,6 +476,7 @@ A variable may hold **only one sort** in its whole scope:
 | `alloc(x, T)` | allocate an object of **custom type `T`** (declared with `type T = { f: sort, … }`) |
 | `alloc(x, Circle)` | allocate an object of **ADT variant `Circle`** (declared in `type Shape = Circle { … } | …`) |
 | `alloc(x, [T; n])` | allocate a fixed-size array |
+| `alloc(m, map[K, V])` | allocate a map (`K` = `'sym` or `string`, `V` = data/`@T`/union sort) |
 | `borrow(y, x)` or `y = &x` | shared borrow: joins `y`'s link with `x`'s (grade 1 → ω) |
 | `read(y, x, f)` — `y = x.f` | read a field; multi-hop paths (`h.next.val`) walk pointer links. Data fields copy the value; **pointer fields (`@T`) yield a `ref`** bound to the target's link |
 | `write(x, f, y)` / `x.f = y` / `x.f = <lit>` / `x.f = null` | write a field; on a pointer field, `x.f = y` joins the field port into `y`'s link (a real edge); `= null` clears it. Data fields are **sort-checked** against the type declaration (statically and at runtime) |
@@ -451,6 +491,8 @@ A variable may hold **only one sort** in its whole scope:
 | `x += h.next.val` | sugar: add a (data) field |
 | `n = len(a)` | array length |
 | `v = a[i]` / `a[i] = v` / `a[i] = null` | array read/write (int indices, matcher-enforced bounds) |
+| `v = m[k]` / `m[k] = v` / `m[k] = null` | map read/write/delete (`'sym` or `string` key, literal or var); `len(m)` gives the live entry count |
+| `call builtin map_has(m, k)` / `map_remove(m, k)` / `map_filter(m, pred)` / `map_find(m, pred)` | map membership, delete, and higher-order filter/find (§v0.2.5) |
 | `match x { C { … } \| _ { … } }` | **sugar** — desugars to `x is C` guarded dispatch rules; checked exhaustive statically |
 | `if (cond) { … } else { … }` | **sugar** — desugars to guarded dispatch rules |
 | `while [constraints] (cond) { … }` | **sugar** — desugars to a self-referential rule; the `[…]` invariant is optional (and can be omitted entirely — inferred), legacy `[inv: …]` still accepted |
@@ -515,7 +557,7 @@ enough even when the body handles `own` values and the loop is followed by
 
 ## Examples
 
-57 files: 19 positive (exit 0) and 38 `bad-*` negative tests (exit 1).
+60 files: 20 positive (exit 0) and 40 `bad-*` negative tests (exit 1).
 
 | file | what it shows |
 |---|---|
@@ -538,6 +580,7 @@ enough even when the body handles `own` values and the loop is followed by
 | `examples/var-decl.lb` | **§9.10**: `var x: int` declaration-only variables; assigned on both branches before the read; acc = 6 |
 | `examples/array-hof.lb` | **higher-order array built-ins**: `array_filter` / `array_find` / `array_sort` / `array_count` with `fn` callbacks + var-to-var guards (`a < b`); acc = 20 |
 | `examples/union-sig.lb` | **union types & function-signature types**: `int \| string` in vars/fields/arrays/fn returns, nominal `fn double(…) -> int` and structural `fn(int) -> int`; acc = 2 |
+| `examples/map-basics.lb` | **v0.2.5 maps**: `map['sym, int]` / `map[string, int]`, literal/var indexing, `len`, delete, `map_has`/`map_remove`/`map_filter`/`map_find`; acc = 19 |
 | `examples/bad-drop-borrow.lb` | **rejected**: drop with live borrow (static + runtime) |
 | `examples/bad-double-drop.lb` | **rejected**: double free (static + runtime) |
 | `examples/bad-join-grade.lb` | **rejected statically**: a `borrow` on one incoming path raises the joined link grade to ω, so `drop` after the join is refused |
@@ -576,6 +619,8 @@ enough even when the body handles `own` values and the loop is followed by
 | `examples/bad-union-assign.lb` | **rejected statically**: assigning `bool` to `var u: int \| string` |
 | `examples/bad-bare-fn-type.lb` | **parse error**: bare `fn` is no longer a type — use `fn name(…) -> T` or `fn(…) -> T` |
 | `examples/bad-fn-signature.lb` | **rejected statically**: assigning `fn other` to a nominal `fn double(…) -> int` type |
+| `examples/bad-map-key.lb` | **rejected statically (v0.2.5)**: `'a` (sym) key used on `map[string, int]` |
+| `examples/bad-map-value.lb` | **rejected statically (v0.2.5)**: `bool` value written into `map['sym, int]` |
 
 ## Architecture
 

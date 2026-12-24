@@ -1047,9 +1047,58 @@ impl Runner {
         }
     }
 
+    /// Resolve a map key to `(prefix, text, interned_field_id)` and check it
+    /// against the map's declared key sort (`'sym` or `string`).
+    fn map_key(
+        &mut self,
+        idx: &IndexI,
+        key_sort: &FieldSort,
+        what: &str,
+    ) -> Result<(String, String, u32), String> {
+        let (prefix, text) = match idx {
+            IndexI::Sym(s) => ("sym", sym::name(*s)),
+            IndexI::Str(s) => ("str", sym::name(*s)),
+            IndexI::Var(v) => {
+                let n = self.var_num(*v);
+                match self.heap.get_value(n) {
+                    Some(Value::Sym(s)) => ("sym", s.clone()),
+                    Some(Value::Str(s)) => ("str", s.clone()),
+                    Some(other) => {
+                        return Err(format!(
+                            "{what}: key '{}' holds {other:?}, not a 'sym or string",
+                            sym::name(*v)
+                        ));
+                    }
+                    None => return Err(format!("{what}: key '{}' has no value", sym::name(*v))),
+                }
+            }
+            IndexI::Lit(_) => {
+                return Err(format!(
+                    "{what}: map key must be 'sym or string, not an int"
+                ));
+            }
+        };
+        let want = match key_sort {
+            FieldSort::Sym => "sym",
+            FieldSort::Str => "str",
+            _ => return Err(format!("{what}: invalid map key sort {}", key_sort.name())),
+        };
+        if prefix != want {
+            return Err(format!(
+                "{what}: key sort '{prefix}' does not match map key sort {}",
+                key_sort.name()
+            ));
+        }
+        let fid = Heap::map_field_id(prefix, &text);
+        Ok((prefix.to_string(), text, fid))
+    }
+
     fn array_index(&mut self, idx: &IndexI) -> Result<i64, String> {
         match idx {
             IndexI::Lit(i) => Ok(*i),
+            IndexI::Sym(_) | IndexI::Str(_) => {
+                Err("array index must be an int (use a map for 'sym/string keys)".into())
+            }
             IndexI::Var(v) => {
                 let n = self.var_num(*v);
                 let vn = sym::name(*v);
@@ -1196,13 +1245,92 @@ impl Runner {
                 let n = self.var_num(*v);
                 self.heap.alloc_array(n, (**elem).clone(), *len);
             }
+            Ins::AllocMap(v, key, val) => {
+                let n = self.var_num(*v);
+                self.heap.alloc_map(n, key.clone(), val.clone());
+            }
+            Ins::MapHas(dst, map, key) => {
+                let n = self.var_num(*map);
+                let (_, ks, _) = self
+                    .heap
+                    .map_info(n)
+                    .ok_or_else(|| format!("map_has: '{}' is not a map", sym::name(*map)))?;
+                let (_, _, fid) =
+                    self.map_key(key, &ks, &format!("map_has({})", sym::name(*map)))?;
+                let has = self.heap.map_has_key(n, fid);
+                let d = self.var_num(*dst);
+                self.heap.set_value(d, Value::Bool(has));
+            }
+            Ins::MapRemove(map, key) => {
+                let n = self.var_num(*map);
+                let (_, ks, _) = self
+                    .heap
+                    .map_info(n)
+                    .ok_or_else(|| format!("map_remove: '{}' is not a map", sym::name(*map)))?;
+                let (_, _, fid) =
+                    self.map_key(key, &ks, &format!("map_remove({})", sym::name(*map)))?;
+                self.heap.map_remove(n, fid)?;
+            }
+            Ins::MapFilter(dst, map, pred) => {
+                let n = self.var_num(*map);
+                let (_, ks, vs) = self
+                    .heap
+                    .map_info(n)
+                    .ok_or_else(|| format!("map_filter: '{}' is not a map", sym::name(*map)))?;
+                let fname = self.array_cb_name(*pred)?;
+                let keys = self.heap.map_key_texts(n).unwrap_or_default();
+                let prefix = match ks {
+                    FieldSort::Sym => "sym",
+                    FieldSort::Str => "str",
+                    _ => "?",
+                };
+                let d = self.var_num(*dst);
+                self.heap.alloc_map(d, ks.clone(), vs.clone());
+                for k in keys {
+                    let fid = Heap::map_field_id(prefix, &k);
+                    if let Some(v) = self.heap.map_get(n, fid).cloned() {
+                        let r = self.call_fn_sync(&fname, std::slice::from_ref(&v), index)?;
+                        if Self::truthy(&r, "map_filter")? {
+                            self.heap.map_set(d, fid, &k, v)?;
+                        }
+                    }
+                }
+            }
+            Ins::MapFind(dst, map, pred) => {
+                let n = self.var_num(*map);
+                let (_, ks, _) = self
+                    .heap
+                    .map_info(n)
+                    .ok_or_else(|| format!("map_find: '{}' is not a map", sym::name(*map)))?;
+                let fname = self.array_cb_name(*pred)?;
+                let keys = self.heap.map_key_texts(n).unwrap_or_default();
+                let prefix = match ks {
+                    FieldSort::Sym => "sym",
+                    FieldSort::Str => "str",
+                    _ => "?",
+                };
+                let mut found = Value::Null;
+                for k in keys {
+                    let fid = Heap::map_field_id(prefix, &k);
+                    if let Some(v) = self.heap.map_get(n, fid).cloned() {
+                        let r = self.call_fn_sync(&fname, std::slice::from_ref(&v), index)?;
+                        if Self::truthy(&r, "map_find")? {
+                            found = v;
+                            break;
+                        }
+                    }
+                }
+                let d = self.var_num(*dst);
+                self.heap.set_value(d, found);
+            }
             Ins::ArrayLen { dst, arr } => {
                 let n = self.var_num(*arr);
                 let an = sym::name(*arr);
                 let len = self
                     .heap
                     .array_len(n)
-                    .ok_or_else(|| format!("len({an}): {an} is not an array"))?;
+                    .or_else(|| self.heap.map_len(n))
+                    .ok_or_else(|| format!("len({an}): {an} is not an array or map"))?;
                 let d = self.var_num(*dst);
                 self.heap.set_value(d, Value::Int(len as i64));
             }
@@ -1286,9 +1414,31 @@ impl Runner {
                 self.heap.set_value(d, Value::Int(count as i64));
             }
             Ins::ArrayRead { dst, arr, idx } => {
-                let i = self.array_index(idx)?;
                 let n = self.var_num(*arr);
                 let an = sym::name(*arr);
+                if let Some((obj, ks, vs)) = self.heap.map_info(n) {
+                    let (_, key, fid) = self.map_key(idx, &ks, &format!("{an}[{:?}]", idx))?;
+                    let what = format!("{an}['{key}']");
+                    match vs {
+                        FieldSort::Ptr(_) => {
+                            let d = self.var_num(*dst);
+                            self.heap
+                                .borrow_field_id(d, obj, fid, &key)
+                                .map_err(|e| format!("{what}: {e}"))?;
+                        }
+                        _ => {
+                            let v = self
+                                .heap
+                                .map_get(n, fid)
+                                .cloned()
+                                .ok_or_else(|| format!("{what}: key not present"))?;
+                            let d = self.var_num(*dst);
+                            self.heap.set_value(d, v);
+                        }
+                    }
+                    return Ok(());
+                }
+                let i = self.array_index(idx)?;
                 // Pointer element: bind dst as a ref to the element's link.
                 let obj = self.heap.obj_of_var(n).ok_or("array is null")?;
                 if let Some(FieldSort::Ptr(_)) = self.array_elem_sort(obj) {
@@ -1309,9 +1459,32 @@ impl Runner {
                 }
             }
             Ins::ArrayWrite { arr, idx, src } => {
-                let i = self.array_index(idx)?;
                 let n = self.var_num(*arr);
                 let an = sym::name(*arr);
+                if let Some((obj, ks, vs)) = self.heap.map_info(n) {
+                    let (_, key, fid) = self.map_key(idx, &ks, &format!("{an}[{:?}] = …", idx))?;
+                    let sn = self.var_num(*src);
+                    let what = format!("{an}['{key}'] = {}", sym::name(*src));
+                    match vs {
+                        FieldSort::Ptr(_) => {
+                            if !self.heap.target_alive(sn, "own") {
+                                return Err(format!("{what}: source is dangling"));
+                            }
+                            self.heap.map_set_ptr(n, fid, &key, Some(sn))?;
+                        }
+                        _ => {
+                            let v = self
+                                .heap
+                                .get_value(sn)
+                                .cloned()
+                                .ok_or_else(|| format!("{what}: source has no value"))?;
+                            self.heap.map_set(n, fid, &key, v)?;
+                        }
+                    }
+                    let _ = obj;
+                    return Ok(());
+                }
+                let i = self.array_index(idx)?;
                 let obj = self.heap.obj_of_var(n).ok_or("array is null")?;
                 let sn = self.var_num(*src);
                 let sname = sym::name(*src);
@@ -1337,17 +1510,28 @@ impl Runner {
                 }
             }
             Ins::ArrayWriteLit { arr, idx, val } => {
-                let i = self.array_index(idx)?;
                 let n = self.var_num(*arr);
                 let an = sym::name(*arr);
+                if let Some((_, ks, _)) = self.heap.map_info(n) {
+                    let (_, key, fid) =
+                        self.map_key(idx, &ks, &format!("{an}[{:?}] = {val:?}", idx))?;
+                    self.heap.map_set(n, fid, &key, val.clone())?;
+                    return Ok(());
+                }
+                let i = self.array_index(idx)?;
                 self.heap
                     .array_set(n, i, val.clone())
                     .map_err(|e| format!("{an}[{i}] = {val:?}: {e}"))?;
             }
             Ins::ArrayWriteNull { arr, idx } => {
-                let i = self.array_index(idx)?;
                 let n = self.var_num(*arr);
                 let an = sym::name(*arr);
+                if let Some((_, ks, _)) = self.heap.map_info(n) {
+                    let (_, _, fid) = self.map_key(idx, &ks, &format!("{an}[{:?}] = null", idx))?;
+                    self.heap.map_remove(n, fid)?;
+                    return Ok(());
+                }
+                let i = self.array_index(idx)?;
                 self.heap
                     .array_clear_ptr(n, i)
                     .map_err(|e| format!("{an}[{i}] = null: {e}"))?;
@@ -2402,5 +2586,65 @@ state 'start {
 "#,
         );
         assert_eq!(acc, Value::Int(2));
+    }
+
+    #[test]
+    fn map_indexing_and_collection_ops_run() {
+        let acc = run_acc(
+            r#"fn big(v: int) -> int { if (v > 2) { ret 1 }; ret 0 }
+
+state 'start {
+  rule start {
+    alloc(m, map['sym, int]);
+    m['a] = 1; m['b] = 5; m['c] = 9;
+    k = 'b;
+    v = m[k];                                // 5
+    h = call builtin map_has(m, 'b);         // true
+    n = len(m);                              // 3
+    m['a] = null;                            // delete
+    n2 = len(m);                             // 2
+    has2 = call builtin map_has(m, 'a);      // false
+    f = fn big;
+    filt = call builtin map_filter(m, f);    // b, c
+    nf = len(filt);                          // 2
+    found = call builtin map_find(m, f);     // 5
+    call builtin map_remove(m, 'c);
+    n3 = len(m);                             // 1
+    acc = v; acc += n; acc += n2; acc += nf; acc += found; acc += n3; // 18
+    drop(m); drop(filt);
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(18));
+    }
+
+    #[test]
+    fn string_keyed_map_and_pointer_values_run() {
+        let acc = run_acc(
+            r#"type Box = { n: int }
+
+state 'start {
+  rule start {
+    alloc(sm, map[string, int]);
+    sm["one"] = 1; sm["two"] = 2;
+    s = "one";
+    acc = sm[s];
+    t = sm["two"];
+    acc += t;
+    alloc(b, Box); b.n = 7;
+    alloc(pm, map['sym, @Box]);
+    pm['p] = b;
+    r = pm['p];
+    acc += r.n;
+    pm['p] = null;
+    drop(pm); drop(sm);
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(10));
     }
 }

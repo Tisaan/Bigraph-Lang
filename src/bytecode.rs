@@ -93,6 +93,12 @@ pub enum Ins {
     ArraySort(u32, u32, u32),
     /// Array count (dst, arr)
     ArrayCount(u32, u32),
+    /// Map allocation (v0.2.5); indexing reuses ArrayRead/ArrayWrite/ArrayLen.
+    AllocMap(u32, FieldSort, FieldSort),
+    MapHas(u32, u32, IndexI),
+    MapRemove(u32, IndexI),
+    MapFilter(u32, u32, u32),
+    MapFind(u32, u32, u32),
 }
 
 /// Interned call argument. `All` is goto-only sugar (`goto('state, *)`):
@@ -111,6 +117,8 @@ pub enum ArgI {
 pub enum IndexI {
     Var(u32),
     Lit(i64),
+    Sym(u32), // interned 'sym key text
+    Str(u32), // interned "string" key text
 }
 
 /// Interned ret value.
@@ -288,6 +296,15 @@ fn lower_op(op: &Op, low: &mut Lower) -> Ins {
         }
         Op::ArraySort { dst, arr, cmp } => Ins::ArraySort(low.var(dst), low.var(arr), low.var(cmp)),
         Op::ArrayCount { dst, arr } => Ins::ArrayCount(low.var(dst), low.var(arr)),
+        Op::AllocMap(v, k, val) => Ins::AllocMap(low.var(v), k.clone(), val.clone()),
+        Op::MapHas { dst, map, key } => {
+            Ins::MapHas(low.var(dst), low.var(map), lower_index(key, low))
+        }
+        Op::MapRemove { map, key } => Ins::MapRemove(low.var(map), lower_index(key, low)),
+        Op::MapFilter { dst, map, pred } => {
+            Ins::MapFilter(low.var(dst), low.var(map), low.var(pred))
+        }
+        Op::MapFind { dst, map, pred } => Ins::MapFind(low.var(dst), low.var(map), low.var(pred)),
         Op::Borrow(y, x) => Ins::Borrow(low.var(y), low.var(x)),
         Op::Read(dst, src, f) => Ins::Read(low.var(dst), low.var(src), low.path(f)),
         Op::Write(dst, f, src) => Ins::Write(low.var(dst), low.path(f), low.var(src)),
@@ -313,6 +330,8 @@ fn lower_index(idx: &Index, low: &Lower) -> IndexI {
     match idx {
         Index::Var(v) => IndexI::Var(low.var(v)),
         Index::Lit(i) => IndexI::Lit(*i),
+        Index::Sym(s) => IndexI::Sym(sym::intern(s)),
+        Index::Str(s) => IndexI::Str(sym::intern(s)),
     }
 }
 
@@ -484,6 +503,26 @@ pub fn op_to_ast(i: &Ins) -> Op {
             dst: sym::name(*d),
             arr: sym::name(*a),
         },
+        Ins::AllocMap(v, k, val) => Op::AllocMap(sym::name(*v), k.clone(), val.clone()),
+        Ins::MapHas(d, m, k) => Op::MapHas {
+            dst: sym::name(*d),
+            map: sym::name(*m),
+            key: idx_to_ast(k),
+        },
+        Ins::MapRemove(m, k) => Op::MapRemove {
+            map: sym::name(*m),
+            key: idx_to_ast(k),
+        },
+        Ins::MapFilter(d, m, p) => Op::MapFilter {
+            dst: sym::name(*d),
+            map: sym::name(*m),
+            pred: sym::name(*p),
+        },
+        Ins::MapFind(d, m, p) => Op::MapFind {
+            dst: sym::name(*d),
+            map: sym::name(*m),
+            pred: sym::name(*p),
+        },
         Ins::Borrow(y, x) => Op::Borrow(sym::name(*y), sym::name(*x)),
         Ins::Read(d, s, p) => Op::Read(sym::name(*d), sym::name(*s), sym::name(*p)),
         Ins::Write(d, p, s) => Op::Write(sym::name(*d), sym::name(*p), sym::name(*s)),
@@ -507,6 +546,8 @@ fn idx_to_ast(i: &IndexI) -> Index {
     match i {
         IndexI::Var(v) => Index::Var(sym::name(*v)),
         IndexI::Lit(n) => Index::Lit(*n),
+        IndexI::Sym(s) => Index::Sym(sym::name(*s)),
+        IndexI::Str(s) => Index::Str(sym::name(*s)),
     }
 }
 

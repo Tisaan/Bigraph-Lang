@@ -273,7 +273,11 @@ fn effect_writes(effects: &[Op], vars: &mut HashSet<String>, fields: &mut HashSe
             | Op::ArrayFilter { dst: v, .. }
             | Op::ArrayFind { dst: v, .. }
             | Op::ArraySort { dst: v, .. }
-            | Op::ArrayCount { dst: v, .. } => {
+            | Op::ArrayCount { dst: v, .. }
+            | Op::AllocMap(v, _, _)
+            | Op::MapHas { dst: v, .. }
+            | Op::MapFind { dst: v, .. }
+            | Op::MapFilter { dst: v, .. } => {
                 vars.insert(v.clone());
             }
             Op::Write(dst, f, _) | Op::WriteLit(dst, f, _) | Op::WriteNull(dst, f) => {
@@ -416,6 +420,7 @@ fn transfer(program: &Program, effects: &[Op], facts: &mut Facts) -> Transfer {
             | Op::AllocTyped(v, _)
             | Op::AllocTypedCtor(v, _)
             | Op::AllocArray(v, _)
+            | Op::AllocMap(v, _, _)
             | Op::Drop(v) => {
                 facts.lit.remove(v);
             }
@@ -424,10 +429,16 @@ fn transfer(program: &Program, effects: &[Op], facts: &mut Facts) -> Transfer {
             | Op::ArrayFilter { dst, .. }
             | Op::ArrayFind { dst, .. }
             | Op::ArraySort { dst, .. }
-            | Op::ArrayCount { dst, .. } => {
+            | Op::ArrayCount { dst, .. }
+            | Op::MapHas { dst, .. }
+            | Op::MapFind { dst, .. } => {
                 facts.lit.remove(dst);
             }
-            Op::ArrayWrite { .. } | Op::ArrayWriteLit { .. } | Op::ArrayWriteNull { .. } => {}
+            Op::ArrayWrite { .. }
+            | Op::ArrayWriteLit { .. }
+            | Op::ArrayWriteNull { .. }
+            | Op::MapRemove { .. }
+            | Op::MapFilter { .. } => {}
             // indirect control flow / calls without a static target carry no
             // facts; field writes don't change scalar literal facts.
             Op::Ret(_)

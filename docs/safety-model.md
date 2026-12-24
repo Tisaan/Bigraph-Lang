@@ -183,6 +183,12 @@ requiring a single concrete sort are refused on a union. Nominal
 (`fn name(…) -> T`) and structural (`fn(…) -> T`) function-signature types are
 checked on assignment and at `call *f(…)`; bare `fn` is no longer a type.
 
+Maps (`map['sym, V]`, `map[string, V]`) are `own` handles with kind-coherent
+keys checked statically and at runtime; pointer-valued entries join real
+`Field` ports into the map's link, so a live pointer entry blocks `drop(m)`
+until removed (`m[k] = null` / `map_remove`). Higher-order map callbacks are
+checked like array callbacks.
+
 ## 9. Declaration-only variables and definite assignment (§9.10)
 
 `var x: T` declares `x` with a kind/sort but **no value**. The static checker

@@ -47,6 +47,8 @@ pub struct Summary {
     pub types: HashMap<String, String>,
     /// var -> (element sort, length) for array handles (join = keep-if-equal)
     pub arrays: HashMap<String, (FieldSort, usize)>,
+    /// var -> (key sort, value sort) for map handles (v0.2.5)
+    pub maps: HashMap<String, (FieldSort, FieldSort)>,
     /// var -> possible ADT variant names (join = intersection; empty set
     /// means "no tag known / not an ADT object" = ⊤). Used for field
     /// resolution on ADT values and static match exhaustiveness.
@@ -976,6 +978,11 @@ fn project_goto(ctx: &Summary, args: &[Arg]) -> Summary {
             out.declared_types.insert(k.clone(), v.clone());
         }
     }
+    for (k, v) in &ctx.maps {
+        if keep_var(k) {
+            out.maps.insert(k.clone(), v.clone());
+        }
+    }
     // §9.10: carry the unassigned set through the interface — a declared var
     // passed through a goto stays unassigned in the target scope until it is
     // assigned there.
@@ -1076,6 +1083,11 @@ fn join(a: &Summary, b: &Summary) -> Summary {
     for (k, v) in a.arrays.iter() {
         if b.arrays.get(k) == Some(v) {
             out.arrays.insert(k.clone(), v.clone());
+        }
+    }
+    for (k, v) in a.maps.iter() {
+        if b.maps.get(k) == Some(v) {
+            out.maps.insert(k.clone(), v.clone());
         }
     }
     // tags: intersection over the union of keys (a var tagged on only one
@@ -1386,6 +1398,92 @@ fn elem_sort(fs: &FieldSort) -> Sort {
     }
 }
 
+/// Validate a map key against the declared key sort (`'sym` or `string`).
+fn check_map_index(
+    ctx: &Summary,
+    idx: &Index,
+    key_sort: &FieldSort,
+    what: &str,
+) -> Result<(), String> {
+    let got = match idx {
+        Index::Sym(_) => FieldSort::Sym,
+        Index::Str(_) => FieldSort::Str,
+        Index::Lit(_) => {
+            return Err(format!(
+                "{what}: map key must be a 'sym or \"string\" literal or var, got an int"
+            ));
+        }
+        Index::Var(v) => {
+            ctx.require_assigned(v)?;
+            let s = ctx
+                .declared_types
+                .get(v)
+                .map(|t| t.name())
+                .or_else(|| ctx.sorts.get(v).map(|s| s.name()))
+                .unwrap_or_else(|| "unknown".into());
+            // Static sort is authoritative for key literals/vars; Sym vs Str.
+            match ctx.sorts.get(v) {
+                Some(Sort::Sym) => FieldSort::Sym,
+                Some(Sort::Str) => FieldSort::Str,
+                _ => {
+                    return Err(format!(
+                        "{what}: map key '{v}' has sort {s}, expected {}",
+                        key_sort.name()
+                    ));
+                }
+            }
+        }
+    };
+    if got != *key_sort {
+        return Err(format!(
+            "{what}: map key has sort {}, expected {}",
+            got.name(),
+            key_sort.name()
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a value being written into a map with value sort `val`.
+fn check_map_value(
+    ctx: &Summary,
+    program: &Program,
+    val: &FieldSort,
+    src: &str,
+    what: &str,
+) -> Result<(), String> {
+    match val {
+        FieldSort::Ptr(pt) => {
+            if ctx.grade_of_var(src) == 0 {
+                return Err(format!("{what}: pointer value needs a live object"));
+            }
+            if let Some(t) = type_of_var(program, ctx, src)
+                && !program.object_matches_ptr(&t, pt)
+            {
+                return Err(format!(
+                    "{what}: value expects @{pt} (or subtype), but {src} holds {t}"
+                ));
+            }
+        }
+        fs => {
+            let got = ctx
+                .sorts
+                .get(src)
+                .copied()
+                .or_else(|| ctx.lit.get(src).map(Sort::of_value))
+                .unwrap_or(Sort::Top);
+            if !sort_fits(elem_sort(fs), got) {
+                return Err(format!(
+                    "{what}: value sort {}, source sort {}",
+                    fs.name(),
+                    got.name()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// §9.10 (v0.2.4): if `var` holds a declared function-signature type
 /// (nominal `fn name(…) -> T` or structural `fn(…) -> T`), check that the
 /// `Value::Fn(fname)` assigned to it matches that signature.
@@ -1493,7 +1591,8 @@ fn check_array_op(
         .arrays
         .get(arr)
         .cloned()
-        .ok_or_else(|| format!("{what}: '{arr}' is not an array"))?;
+        .or_else(|| ctx.maps.get(arr).map(|(_, v)| (v.clone(), 0)))
+        .ok_or_else(|| format!("{what}: '{arr}' is not an array or map"))?;
     if matches!(elem, FieldSort::Ptr(_) | FieldSort::Array(_, _)) {
         return Err(format!(
             "{what}: higher-order array ops need value elements, got {}",
@@ -1557,6 +1656,7 @@ fn check_array_op(
 fn check_array_index(ctx: &Summary, idx: &Index, len: usize) -> Result<(), String> {
     let known = match idx {
         Index::Lit(i) => Some(*i),
+        Index::Sym(_) | Index::Str(_) => None,
         Index::Var(v) => {
             let sort = ctx
                 .sorts
@@ -2198,18 +2298,42 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             ctx.mark_assigned(v);
             Ok(())
         }
+        Op::AllocMap(v, key, val) => {
+            if !matches!(key, FieldSort::Sym | FieldSort::Str) {
+                return Err(format!(
+                    "alloc({v}, map[{}, {}]): map key must be 'sym or string",
+                    key.name(),
+                    val.name()
+                ));
+            }
+            let n = ctx.var_num(v, VarKind::Own);
+            if ctx.heap.obj_of_var(n).is_none() {
+                ctx.heap.alloc_map(n, key.clone(), val.clone());
+            }
+            ctx.maps.insert(v.clone(), (key.clone(), val.clone()));
+            ctx.arrays.remove(v);
+            ctx.types.remove(v);
+            ctx.tags.remove(v);
+            ctx.grades.insert(v.clone(), 1);
+            ctx.alive.insert(v.clone());
+            ctx.lit.remove(v);
+            ctx.mark_assigned(v);
+            Ok(())
+        }
         Op::ArrayLen { dst, arr } => {
             ctx.require_assigned(arr)?;
-            let len = ctx
-                .arrays
-                .get(arr)
-                .map(|(_, n)| *n)
-                .ok_or_else(|| format!("len({arr}): {arr} is not an array"))?;
+            let static_len = ctx.arrays.get(arr).map(|(_, n)| *n);
+            if static_len.is_none() && !ctx.maps.contains_key(arr) {
+                return Err(format!("len({arr}): {arr} is not an array or map"));
+            }
             ctx.mark_assigned(dst);
             let n = ctx.var_num(dst, VarKind::Const);
-            let value = Value::Int(len as i64);
-            ctx.heap.set_value(n, value.clone());
-            ctx.lit.insert(dst.clone(), value);
+            ctx.lit.remove(dst);
+            if let Some(len) = static_len {
+                let value = Value::Int(len as i64);
+                ctx.heap.set_value(n, value.clone());
+                ctx.lit.insert(dst.clone(), value);
+            }
             ctx.set_sort(dst, Sort::Int)?;
             Ok(())
         }
@@ -2294,6 +2418,25 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
         }
         Op::ArrayRead { dst, arr, idx } => {
             ctx.require_assigned(arr)?;
+            if let Some((key, val)) = ctx.maps.get(arr).cloned() {
+                let what = format!("{arr}[{:?}]", idx);
+                check_map_index(ctx, idx, &key, &what)?;
+                if ctx.grade_of_var(arr) == 0 {
+                    return Err(format!("{what}: {arr} is null — allocate it first"));
+                }
+                match val {
+                    FieldSort::Ptr(_) => {
+                        ctx.var_num(dst, VarKind::Ref);
+                    }
+                    fs => {
+                        ctx.var_num(dst, VarKind::Const);
+                        ctx.set_sort(dst, elem_sort(&fs))?;
+                        ctx.lit.remove(dst);
+                    }
+                }
+                ctx.mark_assigned(dst);
+                return Ok(());
+            }
             let (elem, len) = ctx
                 .arrays
                 .get(arr)
@@ -2328,6 +2471,16 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
         }
         Op::ArrayWrite { arr, idx, src } => {
             ctx.require_assigned(arr)?;
+            if let Some((key, val)) = ctx.maps.get(arr).cloned() {
+                let what = format!("{arr}[{:?}] = {src}", idx);
+                check_map_index(ctx, idx, &key, &what)?;
+                ctx.require_assigned(src)?;
+                if ctx.grade_of_var(arr) == 0 {
+                    return Err(format!("{what}: {arr} is null"));
+                }
+                check_map_value(ctx, program, &val, src, &what)?;
+                return Ok(());
+            }
             let (elem, len) = ctx
                 .arrays
                 .get(arr)
@@ -2383,6 +2536,29 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
         }
         Op::ArrayWriteLit { arr, idx, val } => {
             ctx.require_assigned(arr)?;
+            if let Some((key, v)) = ctx.maps.get(arr).cloned() {
+                let what = format!("{arr}[{:?}] = {val:?}", idx);
+                check_map_index(ctx, idx, &key, &what)?;
+                if ctx.grade_of_var(arr) == 0 {
+                    return Err(format!("{what}: {arr} is null"));
+                }
+                match &v {
+                    FieldSort::Ptr(_) if *val == Value::Null => {}
+                    FieldSort::Ptr(_) => {
+                        return Err(format!("{what}: pointer value needs an object var or null"));
+                    }
+                    fs => {
+                        if !fs.matches_value(val) {
+                            return Err(format!(
+                                "{what}: value sort {}, literal sort {}",
+                                fs.name(),
+                                Sort::of_value(val).name()
+                            ));
+                        }
+                    }
+                }
+                return Ok(());
+            }
             let (elem, len) = ctx
                 .arrays
                 .get(arr)
@@ -2416,6 +2592,12 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
         }
         Op::ArrayWriteNull { arr, idx } => {
             ctx.require_assigned(arr)?;
+            if let Some((key, _)) = ctx.maps.get(arr).cloned() {
+                let what = format!("{arr}[{:?}] = null", idx);
+                check_map_index(ctx, idx, &key, &what)?;
+                // For maps, `= null` deletes the entry.
+                return Ok(());
+            }
             let (elem, len) = ctx
                 .arrays
                 .get(arr)
@@ -2435,6 +2617,84 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                     elem.name()
                 ));
             }
+            Ok(())
+        }
+        Op::MapHas { dst, map, key } => {
+            ctx.require_assigned(map)?;
+            let (k, _) = ctx
+                .maps
+                .get(map)
+                .cloned()
+                .ok_or_else(|| format!("map_has({map}, …): {map} is not a map"))?;
+            check_map_index(ctx, key, &k, &format!("map_has({map}, …)"))?;
+            ctx.mark_assigned(dst);
+            let n = ctx.var_num(dst, VarKind::Const);
+            ctx.kinds.insert(dst.clone(), VarKind::Const);
+            ctx.lit.remove(dst);
+            ctx.set_sort(dst, Sort::Bool)?;
+            let _ = n;
+            Ok(())
+        }
+        Op::MapRemove { map, key } => {
+            ctx.require_assigned(map)?;
+            let (k, _) = ctx
+                .maps
+                .get(map)
+                .cloned()
+                .ok_or_else(|| format!("map_remove({map}, …): {map} is not a map"))?;
+            check_map_index(ctx, key, &k, &format!("map_remove({map}, …)"))?;
+            Ok(())
+        }
+        Op::MapFilter { dst, map, pred } => {
+            ctx.require_assigned(map)?;
+            let (k, v) = ctx
+                .maps
+                .get(map)
+                .cloned()
+                .ok_or_else(|| format!("map_filter({map}, {pred}): {map} is not a map"))?;
+            check_array_op(
+                ctx,
+                program,
+                map,
+                Some(pred),
+                1,
+                "pred",
+                &format!("map_filter({map}, {pred})"),
+            )?;
+            ctx.var_num(dst, VarKind::Own);
+            ctx.kinds.insert(dst.clone(), VarKind::Own);
+            ctx.maps.insert(dst.clone(), (k, v));
+            ctx.arrays.remove(dst);
+            ctx.types.remove(dst);
+            ctx.tags.remove(dst);
+            ctx.grades.insert(dst.clone(), 1);
+            ctx.alive.insert(dst.clone());
+            ctx.lit.remove(dst);
+            ctx.sorts.remove(dst);
+            ctx.mark_assigned(dst);
+            Ok(())
+        }
+        Op::MapFind { dst, map, pred } => {
+            ctx.require_assigned(map)?;
+            let (_, v) = ctx
+                .maps
+                .get(map)
+                .cloned()
+                .ok_or_else(|| format!("map_find({map}, {pred}): {map} is not a map"))?;
+            check_array_op(
+                ctx,
+                program,
+                map,
+                Some(pred),
+                1,
+                "pred",
+                &format!("map_find({map}, {pred})"),
+            )?;
+            ctx.var_num(dst, VarKind::Const);
+            ctx.kinds.insert(dst.clone(), VarKind::Const);
+            ctx.set_sort(dst, elem_sort(&v))?;
+            ctx.lit.remove(dst);
+            ctx.mark_assigned(dst);
             Ok(())
         }
         Op::Borrow(y, x) => {
@@ -4787,6 +5047,100 @@ state 'start {
         assert!(
             err.iter().any(|e| e.contains("has signature")),
             "got: {err:?}"
+        );
+    }
+
+    // ---- maps (v0.2.5) ----
+
+    #[test]
+    fn map_indexing_and_collection_ops_check() {
+        check_src(
+            r#"fn big(v: int) -> int { if (v > 2) { ret 1 }; ret 0 }
+
+state 'start {
+  rule start {
+    alloc(m, map['sym, int]);
+    m['a] = 1; m['b] = 5;
+    k = 'a;
+    v = m[k];
+    h = call builtin map_has(m, 'a);
+    n = len(m);
+    m['a] = null;
+    f = fn big;
+    filt = call builtin map_filter(m, f);
+    found = call builtin map_find(m, f);
+    call builtin map_remove(m, 'b);
+    drop(m); drop(filt);
+    goto(end, v)
+  }
+}
+"#,
+        )
+        .expect("map ops must check");
+    }
+
+    #[test]
+    fn map_rejects_wrong_key_sort() {
+        let err = check_src(
+            r#"state 'start {
+  rule start {
+    alloc(m, map[string, int]);
+    m['a] = 1;
+    goto(end)
+  }
+}
+"#,
+        )
+        .expect_err("sym key into string-keyed map must be rejected");
+        assert!(
+            err.iter()
+                .any(|e| e.contains("map key has sort sym, expected string")),
+            "got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn map_rejects_int_key_and_wrong_value_sort() {
+        let err = check_src(
+            r#"state 'start {
+  rule start {
+    alloc(m, map['sym, int]);
+    m[0] = 1;
+    goto(end)
+  }
+}
+"#,
+        )
+        .expect_err("int map key must be rejected");
+        assert!(
+            err.iter().any(|e| e.contains("map key must be")),
+            "got: {err:?}"
+        );
+        let err = check_src(
+            r#"state 'start {
+  rule start {
+    alloc(m, map['sym, int]);
+    m['a] = true;
+    goto(end)
+  }
+}
+"#,
+        )
+        .expect_err("bool value into int map must be rejected");
+        assert!(
+            err.iter().any(|e| e.contains("value sort int")),
+            "got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn map_rejects_non_sym_string_key_sort() {
+        assert!(
+            crate::parser::parse(
+                "state 'start { rule start { alloc(m, map[int, int]); goto(end) } }\n"
+            )
+            .is_err(),
+            "map[int, int] must be rejected at parse time"
         );
     }
 

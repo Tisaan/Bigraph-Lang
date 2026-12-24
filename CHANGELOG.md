@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.2.5 — 2026-12-24
+
+On top of 0.2.4 (v0.2.4 is frozen):
+
+- **Map type and symbol/string indexing**: `map['sym, V]` and
+  `map[string, V]` allocated with `alloc(m, map[K, V])`. Symbol and string keys
+  are separate sorts; keys can be literals (`'a`, `"a"`) or variables of the
+  matching sort. `m[k] = v`, `v = m[k]`, `m[k] = null` (delete), `len(m)`.
+  Values may be data sorts, union types or `@Type` pointers (real link edges
+  subject to the §2 exact-link `drop` rule).
+- **Map collection built-ins**: `map_has(m, k)`, `map_remove(m, k)`,
+  `map_filter(m, pred)` (returns a new map of the same key/value sorts),
+  `map_find(m, pred)` (first matching value or `null`), with `fn` callback
+  checking like the array higher-order ops.
+- Maps are `own` handles usable in `var m: map[K, V]`, fn params/returns, and
+  state entry signatures; `map[K, V]` is not allowed as a custom-type field or
+  array element sort (those would need link-edge ownership rules of their own).
+  Arrays remain `int`-indexed.
+- New examples: `map-basics.lb` (positive), `bad-map-key.lb`,
+  `bad-map-value.lb` (negative). 128 unit tests, 60 examples
+  (20 positive exit 0, 40 `bad-*` exit 1).
+- Docs: Maps section + ops table + example index in the language reference,
+  README tour / status / releases, guides, safety model, tutorial.
+
 ## 0.2.4 — 2026-12-23 (retagged)
 
 The `v0.2.4` tag was force-moved to this release (superseding the earlier

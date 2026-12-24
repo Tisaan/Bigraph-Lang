@@ -73,6 +73,10 @@ state 'sum {
   `v = call builtin array_find(a, pred)`, `out = call builtin array_sort(a, cmp)`,
   `n = call builtin array_count(a)`; guards support var-to-var numeric
   comparisons (`a < b`) for comparator callbacks.
+- **Maps (v0.2.5)**: `alloc(m, map['sym, int])` / `map[string, @Node]` with
+  `'sym` or `string` literal/var indexing (`m[k]`, `m[k] = v`, `m[k] = null`),
+  `len(m)`, `map_has`, `map_remove`, `map_filter`, `map_find`; maps are `own`
+  handles obeying the exact-link `drop` rule.
 - **Declaration-only variables (§9.10)**: `var x: T` declares `x` with a type
   but no value; it must be assigned on every path before any read or
   cross-state `goto` (definite-assignment check, compile-time).
@@ -94,7 +98,7 @@ Full reference in the [language reference](docs/language-reference.md).
 
 ## Status
 
-Prototype at **v0.2.4** (retagged): static + dynamic checking agree on the test suite (safe
+Prototype at **v0.2.5**: static + dynamic checking agree on the test suite (safe
 programs run; drop-with-borrow and double-drop are rejected on both layers).
 Custom types with nominal subtyping (`type D = B { … }`), ADTs/sum types
 (`type Shape = Circle { r: int } | Point`), fixed-size `int`-indexed arrays
@@ -103,14 +107,15 @@ Custom types with nominal subtyping (`type D = B { … }`), ADTs/sum types
 §9.9 uniform callable surface (built-ins via `call builtin name(…)`, first-class
 `builtin name` values, state entry signatures), higher-order array built-ins
 (`array_filter` / `array_find` / `array_sort` / `array_count` with `fn` callbacks),
-and §9.10 declaration-only variables (`var x: T` with definite-assignment
-checking) are implemented. The
+union and function-signature types, §9.10 declaration-only variables (`var x: T`
+with definite-assignment checking), and v0.2.5 maps (`map['sym, V]` /
+`map[string, V]`) are implemented. The
 runner executes a flat bytecode IR over an interned (`u32`-id) dense heap
 (`src/bytecode.rs`, `src/sym.rs`): no per-step string/clone allocation, O(1)
 exact-link `drop` check, semantics and error output unchanged. Comptime dispatch
 specialization (`src/compile.rs`) prunes statically false guards and dispatches
-directly when one candidate remains. **121 unit tests + 6-case suite + 57 examples**
-(19 positive exit 0, 38 `bad-*` exit 1).
+directly when one candidate remains. **128 unit tests + 6-case suite + 60 examples**
+(20 positive exit 0, 40 `bad-*` exit 1).
 
 Not yet done: machine-checked (Rocq) proof of the core calculus, SMT-inferred loop
 invariants, I/O, concurrency, resizable arrays, cycle GC. See §10 of the idea doc
@@ -118,6 +123,15 @@ and `docs/language-reference.md` → Known v1 limitations.
 
 ## Releases
 
+- **v0.2.5** (2026-12-24) — **maps and symbol/string indexing**: `map['sym, V]`
+  and `map[string, V]` with separate key sorts, allocated via
+  `alloc(m, map[K, V])`, indexed by `'sym`/`"string"` literals or matching-sort
+  vars (`m[k]`, `m[k] = v`, `m[k] = null` deletes), `len(m)`, and built-ins
+  `map_has`, `map_remove`, `map_filter`, `map_find` (higher-order over values).
+  Maps are `own` handles usable in `var`, fn params/returns and state
+  signatures; pointer-valued maps obey the §2 exact-link `drop` rule. New
+  examples: `map-basics.lb`, `bad-map-key.lb`, `bad-map-value.lb`.
+  128 tests, 60 examples.
 - **v0.2.4** (2026-12-23, retagged) — the v0.2.4 tag now points here (supersedes
   the earlier v0.2.4 commit; includes v0.2.5's §9.10 work):
   - **Higher-order array built-ins**: `array_filter(a, pred)` /

@@ -1,0 +1,34 @@
+// POSITIVE (v0.2.5): map[K, V] with 'sym / string keys, indexing by literal
+// or var, len, deletion (`= null`), and higher-order collection built-ins.
+// Map handles obey the same §2 exact-link drop rule as arrays.
+
+fn big(v: int) -> int { if (v > 2) { ret 1 }; ret 0 }
+
+state 'start {
+  rule start {
+    alloc(m, map['sym, int]);
+    m['a] = 1; m['b] = 5; m['c] = 9;
+    k = 'b;
+    v = m[k];                                // 5
+    n = len(m);                              // 3
+    m['a] = null;                            // delete
+    n2 = len(m);                             // 2
+    has = call builtin map_has(m, 'b);       // true
+    f = fn big;
+    filt = call builtin map_filter(m, f);    // new map with b, c
+    nf = len(filt);                          // 2
+    found = call builtin map_find(m, f);     // 5
+    call builtin map_remove(m, 'c);
+    n3 = len(m);                             // 1
+
+    alloc(sm, map[string, int]);
+    sm["one"] = 1; sm["two"] = 2;
+    s = "one";
+    sv = sm[s];                              // 1
+
+    acc = v; acc += n; acc += n2; acc += nf; acc += found; acc += n3; acc += sv; // 19
+    drop(m); drop(filt); drop(sm);
+    goto(end, acc)
+  }
+
+}

@@ -411,6 +411,31 @@ state 'start {
 Bare `fn` as a type is now an error — use `fn name(…) -> T` or `fn(…) -> T`.
 See `examples/union-sig.lb` (acc = 2).
 
+## Step 9e — maps and symbol/string indexing
+
+`map['sym, V]` and `map[string, V]` are dynamically-sized maps with separate
+symbol and string key sorts:
+
+```text
+
+state 'start {
+  rule start {
+    alloc(m, map['sym, int]);
+    m['a] = 1; m['b] = 5;
+    k = 'b; acc = m[k];                    // 5
+    m['a] = null;                          // delete
+    n = len(m);                            // 2
+    has = call builtin map_has(m, 'b);     // true
+    drop(m);
+    goto(end, acc)
+  }
+
+}
+```
+
+Also `map_remove(m, k)`, `map_filter(m, pred)` and `map_find(m, pred)` take
+`fn` callbacks like the array operations. See `examples/map-basics.lb`.
+
 ## Step 10 — subtyping
 
 ```text

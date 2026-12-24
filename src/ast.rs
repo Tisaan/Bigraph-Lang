@@ -220,6 +220,8 @@ pub enum Type {
     Handle(VarKind, Option<String>),
     Array(Box<Type>, usize),
     Fn(FnSigType),
+    /// `map[K, V]` — K is `'sym` or `string`.
+    Map(Box<Type>, Box<Type>),
     Union(Vec<Type>),
 }
 
@@ -243,6 +245,7 @@ impl Type {
             Type::Handle(k, _) => format!("{k:?}").to_lowercase(),
             Type::Array(elem, n) => format!("[{}, {n}]", elem.name()),
             Type::Fn(sig) => sig.name(),
+            Type::Map(k, v) => format!("map[{}, {}]", k.name(), v.name()),
             Type::Union(ts) => ts.iter().map(|t| t.name()).collect::<Vec<_>>().join(" | "),
         }
     }
@@ -256,6 +259,7 @@ impl Type {
             Type::Handle(k, _) => Ok((*k, None)),
             Type::Array(..) => Ok((VarKind::Own, None)),
             Type::Fn(_) => Ok((VarKind::Fn, Some(Sort::Fn))),
+            Type::Map(_, _) => Ok((VarKind::Own, None)),
             Type::Union(ts) => {
                 let mapped: Vec<(VarKind, Option<Sort>)> = ts
                     .iter()
@@ -306,6 +310,12 @@ impl Type {
             }
             Type::Array(elem, n) => Ok(FieldSort::Array(Box::new(elem.to_field_sort()?), *n)),
             Type::Fn(sig) => Ok(FieldSort::Fn(sig.clone())),
+            // Maps are owning handles, like `own`/`ref`: declare them in
+            // `var`, fn params/returns or state signatures, not as data fields
+            // or array elements (which would need link-edge ownership rules).
+            Type::Map(_, _) => Err(
+                "map[K, V] is an owning handle type — use it in `var`, fn params/returns or state signatures, not as a field/array element sort".into()
+            ),
             Type::Union(ts) => Ok(FieldSort::Union(
                 ts.iter()
                     .map(Type::to_field_sort)
@@ -763,11 +773,13 @@ pub enum Guard {
     IsCtor(String, String),
 }
 
-/// An array index: an `int` variable or an `int` literal.
+/// An index: array `int` literal/var, or map `'sym` / `"string"` literal/var.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Index {
     Var(String),
     Lit(i64),
+    Sym(String),
+    Str(String),
 }
 
 /// A call argument: a variable of the caller's frame or a literal value.
@@ -893,7 +905,30 @@ pub enum Op {
     ArrayLen {
         dst: String,
         arr: String,
-    }, // n = len(a)
+    }, // n = len(a) / len(m)
+    /// `alloc(m, map['sym, int])` — dynamic symbol/string-keyed map.
+    /// Indexing (`m[key]`, `len(m)`) reuses ArrayRead/ArrayWrite/ArrayLen.
+    AllocMap(String, FieldSort, FieldSort),
+    /// `map_has(m, key)` / `map_remove(m, key)` / `map_filter` / `map_find`
+    MapHas {
+        dst: String,
+        map: String,
+        key: Index,
+    },
+    MapRemove {
+        map: String,
+        key: Index,
+    },
+    MapFilter {
+        dst: String,
+        map: String,
+        pred: String,
+    },
+    MapFind {
+        dst: String,
+        map: String,
+        pred: String,
+    },
     /// Higher-order fixed-size array operations (v0.2.4): `pred` is a `fn`
     /// value `(T) -> int|bool`, `cmp` is a `fn` value `(T, T) -> int`.
     /// `filter`/`sort` return a NEW `[T; n]` array; `find` returns an element

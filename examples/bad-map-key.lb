@@ -1,0 +1,12 @@
+// NEGATIVE (compile-time, v0.2.5): `'a` (sym) is not a valid key for a
+// `map[string, int]` — symbol and string keys are separate sorts.
+// Fix: use `m["a"]` or declare `map['sym, int]`.
+
+state 'start {
+  rule start {
+    alloc(m, map[string, int]);
+    m['a] = 1;
+    goto(end)
+  }
+
+}

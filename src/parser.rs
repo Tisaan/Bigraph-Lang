@@ -801,6 +801,7 @@ impl Parser {
         let loc = self.loc();
         match self.next() {
             Tok::Label(t) => Ok(Type::Handle(VarKind::Own, Some(t))),
+            Tok::Sym(_) => Ok(Type::Prim(Sort::Sym)), // 'sym in map['sym, V]
             Tok::Punct('[') => {
                 let elem = self.parse_type()?;
                 self.eat_punct(';')?;
@@ -815,6 +816,19 @@ impl Parser {
             Tok::Kw("ref") => Ok(Type::Handle(VarKind::Ref, None)),
             Tok::Kw("const") => Ok(Type::Prim(Sort::Top)),
             Tok::Kw("fn") => self.parse_fn_sig_type(loc),
+            Tok::Ident(s) if s == "map" && matches!(self.peek(), Tok::Punct('[')) => {
+                self.next(); // '['
+                let key = self.parse_type()?;
+                if !matches!(key, Type::Prim(Sort::Sym | Sort::Str)) {
+                    return Err(self.err(
+                        "map key must be 'sym or string — e.g. map['sym, int] or map[string, int]"
+                    ));
+                }
+                self.eat_punct(',')?;
+                let val = self.parse_type()?;
+                self.eat_punct(']')?;
+                Ok(Type::Map(Box::new(key), Box::new(val)))
+            }
             Tok::Ident(s) => match s.as_str() {
                 "int" => Ok(Type::Prim(Sort::Int)),
                 "float" => Ok(Type::Prim(Sort::Float)),
@@ -901,6 +915,14 @@ impl Parser {
             Tok::Int(i) => {
                 self.next();
                 Index::Lit(i)
+            }
+            Tok::Sym(s) => {
+                self.next();
+                Index::Sym(s)
+            }
+            Tok::Str(s) => {
+                self.next();
+                Index::Str(s)
             }
             _ => Index::Var(self.ident()?),
         };
@@ -1615,10 +1637,20 @@ impl Parser {
                 self.eat_punct('(')?;
                 let v = self.ident()?;
                 self.eat_punct(',')?;
-                if matches!(self.peek(), Tok::Punct('[')) {
-                    let sort = self.parse_field_sort()?;
+                if matches!(self.peek(), Tok::Punct('['))
+                    || (matches!(self.peek(), Tok::Ident(s) if s == "map")
+                        && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct('['))))
+                {
+                    let typ = self.parse_type()?;
                     self.eat_punct(')')?;
-                    return Ok(Op::AllocArray(v, sort));
+                    return Ok(match typ {
+                        Type::Map(k, val) => Op::AllocMap(
+                            v,
+                            k.to_field_sort().map_err(|e| self.err(e))?,
+                            val.to_field_sort().map_err(|e| self.err(e))?,
+                        ),
+                        other => Op::AllocArray(v, other.to_field_sort().map_err(|e| self.err(e))?),
+                    });
                 }
                 let loc = self.loc();
                 match self.next() {
@@ -2430,6 +2462,46 @@ state 'start {
                 Op::Declare(v, VarKind::Fn, Some(Type::Fn(FnSigType { name: None, .. }))) if v == "f2"
             )),
             "expected structural fn signature type, got: {ops:?}"
+        );
+    }
+
+    #[test]
+    fn map_type_and_symbol_string_indices_parse() {
+        let p = parse(
+            r#"type Box = { n: int }
+
+fn get(m: map['sym, int], k: 'sym) -> int {
+  v = m[k]; ret v
+}
+
+state 'start {
+  rule start {
+    var u: map[string, @Box];
+    alloc(m, map['sym, int]);
+    m['a] = 1;
+    alloc(s, map[string, int]);
+    s["x"] = 2;
+    k = 'a;
+    v = m[k];
+    goto(mid, m)
+  }
+}
+
+state 'mid(m: map['sym, int]) {
+  rule done { goto(end) }
+}
+"#,
+        )
+        .expect("map types and sym/string indices must parse");
+        assert_eq!(p.fns[0].sig.params[0].1, VarKind::Own);
+        assert_eq!(p.fns[0].sig.params[0].2, None); // own handle
+        assert!(
+            format!("{:?}", p.rules[0].effect).contains("AllocMap"),
+            "expected AllocMap in effect"
+        );
+        assert!(
+            format!("{:?}", p.rules[0].effect).contains("Sym(\"a\")"),
+            "expected Index::Sym in effect"
         );
     }
 

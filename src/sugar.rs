@@ -555,6 +555,63 @@ pub fn builtin_call_op(
                 _ => unreachable!(),
             }
         }
+        B::MapHas | B::MapRemove | B::MapFilter | B::MapFind => {
+            let map_key = |args: &mut Vec<Arg>| -> crate::ast::Index {
+                match args.remove(0) {
+                    Arg::Lit(Value::Sym(s)) => crate::ast::Index::Sym(s),
+                    Arg::Lit(Value::Str(s)) => crate::ast::Index::Str(s),
+                    Arg::Var(v) => crate::ast::Index::Var(v),
+                    other => panic!("map key must be a 'sym/string literal or var, got {other:?}"),
+                }
+            };
+            match b {
+                B::MapHas => {
+                    let (d, map, key) = if args.len() == 2 {
+                        let map = var(args);
+                        let key = map_key(args);
+                        (
+                            dst.clone().expect("map_has needs a destination var"),
+                            map,
+                            key,
+                        )
+                    } else {
+                        (var(args), var(args), map_key(args))
+                    };
+                    let _ = dst;
+                    Op::MapHas { dst: d, map, key }
+                }
+                B::MapRemove => {
+                    if args.len() == 3 {
+                        let _ = var(args); // legacy explicit dst slot ignored
+                    }
+                    let map = var(args);
+                    let key = map_key(args);
+                    let _ = dst;
+                    Op::MapRemove { map, key }
+                }
+                B::MapFilter | B::MapFind => {
+                    let (d, map, pred) = if args.len() == 2 {
+                        let map = var(args);
+                        let pred = var(args);
+                        (
+                            dst.clone()
+                                .expect("map_filter/find needs a destination var"),
+                            map,
+                            pred,
+                        )
+                    } else {
+                        (var(args), var(args), var(args))
+                    };
+                    let _ = dst;
+                    if b == B::MapFilter {
+                        Op::MapFilter { dst: d, map, pred }
+                    } else {
+                        Op::MapFind { dst: d, map, pred }
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
         B::Add => {
             // add(rhs) with dst, or add(dst, rhs)
             let d = if args.len() == 1 {

@@ -20,7 +20,7 @@
 //! `{own(x), selfOf(s)}` — the safety backstop is untouched.
 
 use crate::sym;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub type Name = u32;
 
@@ -63,6 +63,8 @@ pub struct Obj {
     pub tag: Option<(String, String)>, // (adt, variant)
     /// Array element sort and length, if this is `[T; n]`.
     pub array: Option<(FieldSort, usize)>,
+    /// Map key sort, value sort, and live keys → interned field ids.
+    pub map: Option<(FieldSort, FieldSort, BTreeMap<String, u32>)>,
 }
 
 impl Obj {
@@ -340,7 +342,7 @@ impl Heap {
         self.port_link.insert(p, li);
     }
 
-    fn remove_from_link(&mut self, p: &Port) {
+    pub fn remove_from_link(&mut self, p: &Port) {
         if let Some(li) = self.port_link.remove(p) {
             Self::del_member(&mut self.links[li], p);
         }
@@ -408,6 +410,7 @@ impl Heap {
                 type_name,
                 tag,
                 array: None,
+                map: None,
             },
         );
         self.new_link_with([Port::Own(var), Port::SelfOf(id)]);
@@ -432,6 +435,7 @@ impl Heap {
                 type_name: None,
                 tag: None,
                 array: Some((elem, len)),
+                map: None,
             },
         );
         self.new_link_with([Port::Own(var), Port::SelfOf(id)]);
@@ -488,6 +492,114 @@ impl Heap {
     pub fn array_clear_ptr(&mut self, var: Name, i: i64) -> Result<(), String> {
         let (id, key) = self.array_obj_and_index(var, i)?;
         self.remove_from_link(&Port::Field(id, key));
+        Ok(())
+    }
+
+    /// Interned field id for a map key (key-sort prefixed so `'a` and `"a"`
+    /// never collide, and so map keys never collide with array indices).
+    pub fn map_field_id(key_prefix: &str, key: &str) -> u32 {
+        sym::intern(&format!("map:{key_prefix}:{key}"))
+    }
+
+    /// Allocate a map. Entries are created lazily on first write; pointer
+    /// values use `Port::Field(obj, field_id)` links, so §2 drop/exact-link
+    /// safety extends to maps.
+    pub fn alloc_map(&mut self, var: Name, key: FieldSort, val: FieldSort) -> Name {
+        let id = self.fresh();
+        self.objs.insert(
+            id,
+            Obj {
+                id,
+                fields: Vec::new(),
+                type_name: None,
+                tag: None,
+                array: None,
+                map: Some((key, val, BTreeMap::new())),
+            },
+        );
+        self.new_link_with([Port::Own(var), Port::SelfOf(id)]);
+        self.frame_mut().owns.insert(var);
+        id
+    }
+
+    /// `(obj_id, key_sort, value_sort)` for a map var.
+    pub fn map_info(&self, var: Name) -> Option<(Name, FieldSort, FieldSort)> {
+        let id = self.obj_of_var(var)?;
+        let (k, v, _) = self.objs.get(&id)?.map.as_ref()?;
+        Some((id, k.clone(), v.clone()))
+    }
+
+    pub fn map_len(&self, var: Name) -> Option<usize> {
+        let id = self.obj_of_var(var)?;
+        self.objs.get(&id)?.map.as_ref().map(|(_, _, m)| m.len())
+    }
+
+    pub fn map_has_key(&self, var: Name, field: u32) -> bool {
+        let Some(id) = self.obj_of_var(var) else {
+            return false;
+        };
+        let Some(o) = self.objs.get(&id) else {
+            return false;
+        };
+        o.map
+            .as_ref()
+            .is_some_and(|(_, _, m)| m.values().any(|&f| f == field))
+    }
+
+    pub fn map_key_texts(&self, var: Name) -> Option<Vec<String>> {
+        let id = self.obj_of_var(var)?;
+        self.objs
+            .get(&id)?
+            .map
+            .as_ref()
+            .map(|(_, _, m)| m.keys().cloned().collect())
+    }
+
+    pub fn map_get(&self, var: Name, field: u32) -> Option<&Value> {
+        let id = self.obj_of_var(var)?;
+        self.read_field(id, field)
+    }
+
+    pub fn map_set(&mut self, var: Name, field: u32, key: &str, v: Value) -> Result<(), String> {
+        let id = self.map_info(var).ok_or("variable is not a map")?.0;
+        if let Some(o) = self.objs.get_mut(&id)
+            && let Some((_, _, m)) = o.map.as_mut()
+        {
+            m.insert(key.to_string(), field);
+        }
+        self.write_field(id, field, v);
+        Ok(())
+    }
+
+    pub fn map_set_ptr(
+        &mut self,
+        var: Name,
+        field: u32,
+        key: &str,
+        target: Option<Name>,
+    ) -> Result<(), String> {
+        let id = self.map_info(var).ok_or("variable is not a map")?.0;
+        if let Some(o) = self.objs.get_mut(&id)
+            && let Some((_, _, m)) = o.map.as_mut()
+        {
+            m.insert(key.to_string(), field);
+        }
+        match target.and_then(|t| self.link_of(&Port::Own(t))) {
+            Some(li) => self.join(Port::Field(id, field), li),
+            None => self.remove_from_link(&Port::Field(id, field)),
+        }
+        Ok(())
+    }
+
+    pub fn map_remove(&mut self, var: Name, field: u32) -> Result<(), String> {
+        let id = self.map_info(var).ok_or("variable is not a map")?.0;
+        self.field_values.remove(&(id, field));
+        self.remove_from_link(&Port::Field(id, field));
+        if let Some(o) = self.objs.get_mut(&id)
+            && let Some((_, _, m)) = o.map.as_mut()
+        {
+            m.retain(|_, &mut f| f != field);
+        }
         Ok(())
     }
 
@@ -651,9 +763,19 @@ impl Heap {
     /// `f` of obj `obj_id` (read of a pointer field: `y = x.f` where f: @T).
     pub fn borrow_field(&mut self, y: Name, obj_id: Name, f: &str) -> Result<(), String> {
         let fi = intern_field(f);
+        self.borrow_field_id(y, obj_id, fi, f)
+    }
+
+    pub fn borrow_field_id(
+        &mut self,
+        y: Name,
+        obj_id: Name,
+        fi: u32,
+        label: &str,
+    ) -> Result<(), String> {
         let li = self
             .link_of(&Port::Field(obj_id, fi))
-            .ok_or_else(|| format!("read ref: field '{f}' is null — nothing to bind"))?;
+            .ok_or_else(|| format!("read ref: field '{label}' is null — nothing to bind"))?;
         self.join(Port::Ref(y), li);
         self.frame_mut().refs.insert(y);
         Ok(())
