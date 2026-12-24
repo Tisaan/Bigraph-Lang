@@ -2506,6 +2506,42 @@ state 'mid(m: map['sym, int]) {
     }
 
     #[test]
+    fn custom_type_field_index_parses() {
+        let p = parse(
+            r#"type Box = { next: @Box, val: int }
+
+state 'start {
+  rule start {
+    alloc(b, Box);
+    b['val] = 7;
+    b["val"] = 8;
+    b['next] = null;
+    v = b['val];
+    w = b["val"];
+    goto(end, v)
+  }
+}
+"#,
+        )
+        .expect("custom type field indexing must parse");
+        let ops = &p.rules[0].effect;
+        assert!(
+            ops.iter().any(|op| matches!(
+                op,
+                Op::ArrayWriteLit { arr, idx: Index::Sym(s), val: Value::Int(7) } if arr == "b" && s == "val"
+            )),
+            "expected Index::Sym field write, got: {ops:?}"
+        );
+        assert!(
+            ops.iter().any(|op| matches!(
+                op,
+                Op::ArrayRead { dst, arr, idx: Index::Str(s) } if dst == "w" && arr == "b" && s == "val"
+            )),
+            "expected Index::Str field read, got: {ops:?}"
+        );
+    }
+
+    #[test]
     fn bare_fn_type_is_a_parse_error() {
         for src in [
             "state 'start { rule start { var f: fn; goto(end) } }\n",

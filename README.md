@@ -76,7 +76,8 @@ state 'sum {
 - **Maps (v0.2.5)**: `alloc(m, map['sym, int])` / `map[string, @Node]` with
   `'sym` or `string` literal/var indexing (`m[k]`, `m[k] = v`, `m[k] = null`),
   `len(m)`, `map_has`, `map_remove`, `map_filter`, `map_find`; maps are `own`
-  handles obeying the exact-link `drop` rule.
+  handles obeying the exact-link `drop` rule. Custom types can also be indexed
+  by their declared field names (`b['val]`, `b["val"]`) for reads and writes.
 - **Declaration-only variables (§9.10)**: `var x: T` declares `x` with a type
   but no value; it must be assigned on every path before any read or
   cross-state `goto` (definite-assignment check, compile-time).
@@ -109,13 +110,14 @@ Custom types with nominal subtyping (`type D = B { … }`), ADTs/sum types
 (`array_filter` / `array_find` / `array_sort` / `array_count` with `fn` callbacks),
 union and function-signature types, §9.10 declaration-only variables (`var x: T`
 with definite-assignment checking), and v0.2.5 maps (`map['sym, V]` /
-`map[string, V]`) are implemented. The
+`map[string, V]`) and custom-type field-name indexing (`b['val]` /
+`b["val"]`) are implemented. The
 runner executes a flat bytecode IR over an interned (`u32`-id) dense heap
 (`src/bytecode.rs`, `src/sym.rs`): no per-step string/clone allocation, O(1)
 exact-link `drop` check, semantics and error output unchanged. Comptime dispatch
 specialization (`src/compile.rs`) prunes statically false guards and dispatches
-directly when one candidate remains. **128 unit tests + 6-case suite + 60 examples**
-(20 positive exit 0, 40 `bad-*` exit 1).
+directly when one candidate remains. **133 unit tests + 6-case suite + 62 examples**
+(21 positive exit 0, 41 `bad-*` exit 1).
 
 Not yet done: machine-checked (Rocq) proof of the core calculus, SMT-inferred loop
 invariants, I/O, concurrency, resizable arrays, cycle GC. See §10 of the idea doc
@@ -129,9 +131,11 @@ and `docs/language-reference.md` → Known v1 limitations.
   vars (`m[k]`, `m[k] = v`, `m[k] = null` deletes), `len(m)`, and built-ins
   `map_has`, `map_remove`, `map_filter`, `map_find` (higher-order over values).
   Maps are `own` handles usable in `var`, fn params/returns and state
-  signatures; pointer-valued maps obey the §2 exact-link `drop` rule. New
-  examples: `map-basics.lb`, `bad-map-key.lb`, `bad-map-value.lb`.
-  128 tests, 60 examples.
+  signatures; pointer-valued maps obey the §2 exact-link `drop` rule. Custom
+  types can be indexed by their declared field names (`b['val]`, `b["val"]`)
+  for reads and writes, reusing all dot-field rules. New examples:
+  `map-basics.lb`, `bad-map-key.lb`, `bad-map-value.lb`, `custom-index.lb`,
+  `bad-custom-index-field.lb`. 133 tests, 62 examples.
 - **v0.2.4** (2026-12-23, retagged) — the v0.2.4 tag now points here (supersedes
   the earlier v0.2.4 commit; includes v0.2.5's §9.10 work):
   - **Higher-order array built-ins**: `array_filter(a, pred)` /

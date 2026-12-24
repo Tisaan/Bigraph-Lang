@@ -1398,6 +1398,83 @@ fn elem_sort(fs: &FieldSort) -> Sort {
     }
 }
 
+/// Field name from a `'field` or `"field"` index literal (custom-type indexing).
+fn index_field_name(idx: &Index, what: &str) -> Result<String, String> {
+    match idx {
+        Index::Sym(s) | Index::Str(s) => Ok(s.clone()),
+        Index::Lit(_) => Err(format!(
+            "{what}: custom type index must be a 'field or \"field\" literal naming a declared field"
+        )),
+        Index::Var(_) => Err(format!(
+            "{what}: custom type index must be a 'field or \"field\" literal naming a declared field (the type declares the valid keys)"
+        )),
+    }
+}
+
+/// Does the declared custom type (or ADT variant) of `v` have field `field`?
+/// Anonymous shapes (no declared type) allow any field name, as dot syntax does.
+fn custom_type_has_field(program: &Program, ctx: &Summary, v: &str, field: &str) -> bool {
+    if let Some(tname) = ctx.types.get(v) {
+        return program
+            .effective_fields(tname)
+            .iter()
+            .any(|(f, _)| f == field);
+    }
+    if let Some(tags) = ctx.tags.get(v)
+        && !tags.is_empty()
+    {
+        return tags.iter().all(|variant| {
+            program.ctor_of(variant).is_some_and(|(adt, variant)| {
+                program
+                    .variant_fields(adt, variant)
+                    .iter()
+                    .any(|(f, _)| f == field)
+            })
+        });
+    }
+    true // anonymous shape
+}
+
+/// Is `v` a custom-type / ADT / anonymous-shape handle (indexable by field name)?
+fn is_custom_type_handle(ctx: &Summary, v: &str) -> bool {
+    ctx.types.contains_key(v)
+        || ctx.tags.get(v).is_some_and(|t| !t.is_empty())
+        || ctx
+            .heap
+            .obj_of_var(ctx.vals.get(v).copied().unwrap_or(0))
+            .and_then(|id| ctx.heap.objs.get(&id))
+            .is_some_and(|o| o.type_name.is_some() || o.tag.is_some())
+}
+
+/// Validate a custom-type index against the type's declared field names.
+fn check_custom_index_field(
+    program: &Program,
+    ctx: &Summary,
+    arr: &str,
+    idx: &Index,
+    what: &str,
+) -> Result<String, String> {
+    let field = index_field_name(idx, what)?;
+    if !custom_type_has_field(program, ctx, arr, &field) {
+        let tname = ctx
+            .types
+            .get(arr)
+            .cloned()
+            .or_else(|| {
+                ctx.tags.get(arr).and_then(|t| {
+                    t.iter()
+                        .next()
+                        .and_then(|v| program.ctor_of(v).map(|(adt, _)| adt.to_string()))
+                })
+            })
+            .unwrap_or_else(|| "?".into());
+        return Err(format!(
+            "{what}: type {tname} declares no field '{field}' — its fields define the valid index keys"
+        ));
+    }
+    Ok(field)
+}
+
 /// Validate a map key against the declared key sort (`'sym` or `string`).
 fn check_map_index(
     ctx: &Summary,
@@ -2437,6 +2514,16 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                 ctx.mark_assigned(dst);
                 return Ok(());
             }
+            if is_custom_type_handle(ctx, arr) {
+                let what = format!("{arr}[{idx:?}]");
+                let field = check_custom_index_field(program, ctx, arr, idx, &what)?;
+                return check_op(
+                    ctx,
+                    &Op::Read(dst.clone(), arr.clone(), field),
+                    program,
+                    label,
+                );
+            }
             let (elem, len) = ctx
                 .arrays
                 .get(arr)
@@ -2480,6 +2567,16 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                 }
                 check_map_value(ctx, program, &val, src, &what)?;
                 return Ok(());
+            }
+            if is_custom_type_handle(ctx, arr) {
+                let what = format!("{arr}[{idx:?}] = {src}");
+                let field = check_custom_index_field(program, ctx, arr, idx, &what)?;
+                return check_op(
+                    ctx,
+                    &Op::Write(arr.clone(), field, src.clone()),
+                    program,
+                    label,
+                );
             }
             let (elem, len) = ctx
                 .arrays
@@ -2559,6 +2656,16 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                 }
                 return Ok(());
             }
+            if is_custom_type_handle(ctx, arr) {
+                let what = format!("{arr}[{idx:?}] = {val:?}");
+                let field = check_custom_index_field(program, ctx, arr, idx, &what)?;
+                return check_op(
+                    ctx,
+                    &Op::WriteLit(arr.clone(), field, val.clone()),
+                    program,
+                    label,
+                );
+            }
             let (elem, len) = ctx
                 .arrays
                 .get(arr)
@@ -2597,6 +2704,11 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                 check_map_index(ctx, idx, &key, &what)?;
                 // For maps, `= null` deletes the entry.
                 return Ok(());
+            }
+            if is_custom_type_handle(ctx, arr) {
+                let what = format!("{arr}[{idx:?}] = null");
+                let field = check_custom_index_field(program, ctx, arr, idx, &what)?;
+                return check_op(ctx, &Op::WriteNull(arr.clone(), field), program, label);
             }
             let (elem, len) = ctx
                 .arrays
@@ -5141,6 +5253,87 @@ state 'start {
             )
             .is_err(),
             "map[int, int] must be rejected at parse time"
+        );
+    }
+
+    // ---- custom-type field indexing (v0.2.5) ----
+
+    #[test]
+    fn custom_type_index_read_write_checks() {
+        check_src(
+            r#"type Box = { next: @Box, val: int }
+
+state 'start {
+  rule start {
+    alloc(b, Box);
+    alloc(t, Box);
+    b['val] = 7;
+    t["val"] = 3;
+    b['next] = t;
+    x = b['val];
+    y = t["val"];
+    acc = x; acc += y;
+    goto(end, acc)
+  }
+}
+"#,
+        )
+        .expect("declared field indexing must check");
+    }
+
+    #[test]
+    fn custom_type_index_rejects_undeclared_field_and_numeric_index() {
+        let err = check_src(
+            r#"type Box = { val: int }
+state 'start {
+  rule start {
+    alloc(b, Box);
+    b['nope] = 1;
+    goto(end)
+  }
+}
+"#,
+        )
+        .expect_err("undeclared field index must be rejected");
+        assert!(
+            err.iter().any(|e| e.contains("declares no field 'nope'")),
+            "got: {err:?}"
+        );
+        let err = check_src(
+            r#"type Box = { val: int }
+state 'start {
+  rule start {
+    alloc(b, Box);
+    b[0] = 1;
+    goto(end)
+  }
+}
+"#,
+        )
+        .expect_err("numeric index on custom type must be rejected");
+        assert!(
+            err.iter().any(|e| e.contains("custom type index must be")),
+            "got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn custom_type_index_rejects_wrong_value_sort() {
+        let err = check_src(
+            r#"type Box = { val: int }
+state 'start {
+  rule start {
+    alloc(b, Box);
+    b['val] = "oops";
+    goto(end)
+  }
+}
+"#,
+        )
+        .expect_err("wrong value sort via index must be rejected");
+        assert!(
+            err.iter().any(|e| e.contains("field 'val' has sort int")),
+            "got: {err:?}"
         );
     }
 

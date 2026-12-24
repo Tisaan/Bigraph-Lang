@@ -1047,6 +1047,16 @@ impl Runner {
         }
     }
 
+    /// Field name from a `'field` or `"field"` index literal (custom-type indexing).
+    fn index_field_name(idx: &IndexI, what: &str) -> Result<String, String> {
+        match idx {
+            IndexI::Sym(s) | IndexI::Str(s) => Ok(sym::name(*s)),
+            _ => Err(format!(
+                "{what}: custom type index must be a 'field or \"field\" literal naming a declared field"
+            )),
+        }
+    }
+
     /// Resolve a map key to `(prefix, text, interned_field_id)` and check it
     /// against the map's declared key sort (`'sym` or `string`).
     fn map_key(
@@ -1438,6 +1448,18 @@ impl Runner {
                     }
                     return Ok(());
                 }
+                if let Some(obj) = self.heap.obj_of_var(n)
+                    && self
+                        .heap
+                        .objs
+                        .get(&obj)
+                        .is_some_and(|o| o.type_name.is_some() || o.tag.is_some())
+                {
+                    let what = format!("{an}[{:?}]", idx);
+                    let field = Self::index_field_name(idx, &what)?;
+                    let equiv = Ins::Read(*dst, *arr, sym::intern(&field));
+                    return self.exec_ins(&equiv, bc, index, rule_name_id, next_pc);
+                }
                 let i = self.array_index(idx)?;
                 // Pointer element: bind dst as a ref to the element's link.
                 let obj = self.heap.obj_of_var(n).ok_or("array is null")?;
@@ -1484,6 +1506,18 @@ impl Runner {
                     let _ = obj;
                     return Ok(());
                 }
+                if let Some(obj) = self.heap.obj_of_var(n)
+                    && self
+                        .heap
+                        .objs
+                        .get(&obj)
+                        .is_some_and(|o| o.type_name.is_some() || o.tag.is_some())
+                {
+                    let what = format!("{an}[{:?}] = {}", idx, sym::name(*src));
+                    let field = Self::index_field_name(idx, &what)?;
+                    let equiv = Ins::Write(*arr, sym::intern(&field), *src);
+                    return self.exec_ins(&equiv, bc, index, rule_name_id, next_pc);
+                }
                 let i = self.array_index(idx)?;
                 let obj = self.heap.obj_of_var(n).ok_or("array is null")?;
                 let sn = self.var_num(*src);
@@ -1518,6 +1552,18 @@ impl Runner {
                     self.heap.map_set(n, fid, &key, val.clone())?;
                     return Ok(());
                 }
+                if let Some(obj) = self.heap.obj_of_var(n)
+                    && self
+                        .heap
+                        .objs
+                        .get(&obj)
+                        .is_some_and(|o| o.type_name.is_some() || o.tag.is_some())
+                {
+                    let what = format!("{an}[{:?}] = {val:?}", idx);
+                    let field = Self::index_field_name(idx, &what)?;
+                    let equiv = Ins::WriteLit(*arr, sym::intern(&field), val.clone());
+                    return self.exec_ins(&equiv, bc, index, rule_name_id, next_pc);
+                }
                 let i = self.array_index(idx)?;
                 self.heap
                     .array_set(n, i, val.clone())
@@ -1530,6 +1576,18 @@ impl Runner {
                     let (_, _, fid) = self.map_key(idx, &ks, &format!("{an}[{:?}] = null", idx))?;
                     self.heap.map_remove(n, fid)?;
                     return Ok(());
+                }
+                if let Some(obj) = self.heap.obj_of_var(n)
+                    && self
+                        .heap
+                        .objs
+                        .get(&obj)
+                        .is_some_and(|o| o.type_name.is_some() || o.tag.is_some())
+                {
+                    let what = format!("{an}[{:?}] = null", idx);
+                    let field = Self::index_field_name(idx, &what)?;
+                    let equiv = Ins::WriteNull(*arr, sym::intern(&field));
+                    return self.exec_ins(&equiv, bc, index, rule_name_id, next_pc);
                 }
                 let i = self.array_index(idx)?;
                 self.heap
@@ -2646,5 +2704,30 @@ state 'start {
 "#,
         );
         assert_eq!(acc, Value::Int(10));
+    }
+
+    #[test]
+    fn custom_type_field_indexing_runs() {
+        let acc = run_acc(
+            r#"type Box = { next: @Box, val: int }
+
+state 'start {
+  rule start {
+    alloc(b, Box);
+    alloc(t, Box);
+    b['val] = 7;
+    t["val"] = 3;
+    b['next] = t;
+    x = b['val];
+    y = t["val"];
+    z = b["val"];
+    acc = x; acc += y; acc += z;
+    drop(b);
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(17));
     }
 }

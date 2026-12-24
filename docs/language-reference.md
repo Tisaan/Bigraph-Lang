@@ -319,6 +319,17 @@ state 'start {
   rule). `map[K, V]` is not allowed as a custom-type field or array element sort
   (those require link-edge ownership rules of their own).
 
+### Indexing custom types by field name (v0.2.5)
+
+A custom type's **declared field names define the valid index keys**: for
+`type Box = { next: @Box, val: int }`, `b['val]` / `b["val"]` and `b['next]` /
+`b["next"]` resolve to the same fields as `b.val` / `b.next` — for both reads
+and writes (`b['val] = 7`, `b['next] = t`, `b['next] = null`). Numeric indices
+and undeclared field names are compile errors; all dot-field rules apply
+(sort checks, pointer-link writes, subtype checks, exact-link `drop`). ADT
+variants likewise accept only fields declared by the possible variants.
+Anonymous shapes allow any `'field`/`"field"` name, as dot syntax does.
+
 ### ADTs (sum types)
 
 `type Shape = Circle { r: int } | Square { side: int } | Point`
@@ -492,6 +503,7 @@ A variable may hold **only one sort** in its whole scope:
 | `n = len(a)` | array length |
 | `v = a[i]` / `a[i] = v` / `a[i] = null` | array read/write (int indices, matcher-enforced bounds) |
 | `v = m[k]` / `m[k] = v` / `m[k] = null` | map read/write/delete (`'sym` or `string` key, literal or var); `len(m)` gives the live entry count |
+| `v = b['f]` / `b["f"] = v` / `b['f] = null` | custom-type field indexing by declared field name `'f` / `"f"` (read/write/pointer-null), same semantics as `b.f` |
 | `call builtin map_has(m, k)` / `map_remove(m, k)` / `map_filter(m, pred)` / `map_find(m, pred)` | map membership, delete, and higher-order filter/find (§v0.2.5) |
 | `match x { C { … } \| _ { … } }` | **sugar** — desugars to `x is C` guarded dispatch rules; checked exhaustive statically |
 | `if (cond) { … } else { … }` | **sugar** — desugars to guarded dispatch rules |
@@ -557,7 +569,7 @@ enough even when the body handles `own` values and the loop is followed by
 
 ## Examples
 
-60 files: 20 positive (exit 0) and 40 `bad-*` negative tests (exit 1).
+62 files: 21 positive (exit 0) and 41 `bad-*` negative tests (exit 1).
 
 | file | what it shows |
 |---|---|
@@ -581,6 +593,7 @@ enough even when the body handles `own` values and the loop is followed by
 | `examples/array-hof.lb` | **higher-order array built-ins**: `array_filter` / `array_find` / `array_sort` / `array_count` with `fn` callbacks + var-to-var guards (`a < b`); acc = 20 |
 | `examples/union-sig.lb` | **union types & function-signature types**: `int \| string` in vars/fields/arrays/fn returns, nominal `fn double(…) -> int` and structural `fn(int) -> int`; acc = 2 |
 | `examples/map-basics.lb` | **v0.2.5 maps**: `map['sym, int]` / `map[string, int]`, literal/var indexing, `len`, delete, `map_has`/`map_remove`/`map_filter`/`map_find`; acc = 19 |
+| `examples/custom-index.lb` | **v0.2.5 custom-type indexing**: `b['val]` / `b["val"]` / `b['next]` by declared field names (read/write + pointer link); acc = 17 |
 | `examples/bad-drop-borrow.lb` | **rejected**: drop with live borrow (static + runtime) |
 | `examples/bad-double-drop.lb` | **rejected**: double free (static + runtime) |
 | `examples/bad-join-grade.lb` | **rejected statically**: a `borrow` on one incoming path raises the joined link grade to ω, so `drop` after the join is refused |
@@ -621,6 +634,7 @@ enough even when the body handles `own` values and the loop is followed by
 | `examples/bad-fn-signature.lb` | **rejected statically**: assigning `fn other` to a nominal `fn double(…) -> int` type |
 | `examples/bad-map-key.lb` | **rejected statically (v0.2.5)**: `'a` (sym) key used on `map[string, int]` |
 | `examples/bad-map-value.lb` | **rejected statically (v0.2.5)**: `bool` value written into `map['sym, int]` |
+| `examples/bad-custom-index-field.lb` | **rejected statically (v0.2.5)**: `'nope` is not a declared field of `Box`, so it is not a valid index |
 
 ## Architecture
 

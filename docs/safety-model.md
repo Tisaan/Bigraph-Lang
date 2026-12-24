@@ -183,6 +183,10 @@ requiring a single concrete sort are refused on a union. Nominal
 (`fn name(…) -> T`) and structural (`fn(…) -> T`) function-signature types are
 checked on assignment and at `call *f(…)`; bare `fn` is no longer a type.
 
+Custom-type indexing (`b['val]`, `b["val"]`) is validated against the type's
+declared field names (or possible ADT variants) and reuses the field sort,
+pointer-link and exact-link rules, so it is no weaker than dot syntax.
+
 Maps (`map['sym, V]`, `map[string, V]`) are `own` handles with kind-coherent
 keys checked statically and at runtime; pointer-valued entries join real
 `Field` ports into the map's link, so a live pointer entry blocks `drop(m)`

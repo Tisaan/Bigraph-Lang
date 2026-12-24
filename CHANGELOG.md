@@ -18,9 +18,16 @@ On top of 0.2.4 (v0.2.4 is frozen):
   state entry signatures; `map[K, V]` is not allowed as a custom-type field or
   array element sort (those would need link-edge ownership rules of their own).
   Arrays remain `int`-indexed.
-- New examples: `map-basics.lb` (positive), `bad-map-key.lb`,
-  `bad-map-value.lb` (negative). 128 unit tests, 60 examples
-  (20 positive exit 0, 40 `bad-*` exit 1).
+- **Custom-type field-name indexing**: a custom type's declared field names
+  define the valid index keys — `b['val]` / `b["val"]` and `b['next]` /
+  `b["next"]` resolve to fields `val` / `next` for reads and writes
+  (`b['val] = 7`, `b['next] = t`, `b['next] = null`), reusing the existing
+  dot-field sort checks, pointer-link writes, ADT variant checks and exact-link
+  `drop` rule. Numeric indices and undeclared field names are compile errors;
+  anonymous shapes allow any field name as dot syntax does.
+- New examples: `map-basics.lb`, `custom-index.lb` (positive),
+  `bad-map-key.lb`, `bad-map-value.lb`, `bad-custom-index-field.lb` (negative).
+  133 unit tests, 62 examples (21 positive exit 0, 41 `bad-*` exit 1).
 - Docs: Maps section + ops table + example index in the language reference,
   README tour / status / releases, guides, safety model, tutorial.
 

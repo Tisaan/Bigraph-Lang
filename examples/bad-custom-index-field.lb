@@ -1,0 +1,15 @@
+// NEGATIVE (compile-time, v0.2.5): custom-type indexing uses the field names
+// declared by the type. `Box` has no field 'nope', so `b['nope] = 1` is a
+// compile error. Fix: index a declared field (`b['val]`), or use dot syntax
+// on an anonymous shape.
+
+type Box = { val: int }
+
+state 'start {
+  rule start {
+    alloc(b, Box);
+    b['nope] = 1;
+    goto(end)
+  }
+
+}

@@ -436,6 +436,11 @@ state 'start {
 Also `map_remove(m, k)`, `map_filter(m, pred)` and `map_find(m, pred)` take
 `fn` callbacks like the array operations. See `examples/map-basics.lb`.
 
+Custom types can be indexed by their declared field names as well: with
+`type Box = { next: @Box, val: int }`, `b['val] = 7`, `x = b["val"]` and
+`b['next] = null` behave exactly like `b.val` / `b.next`. See
+`examples/custom-index.lb`.
+
 ## Step 10 — subtyping
 
 ```text

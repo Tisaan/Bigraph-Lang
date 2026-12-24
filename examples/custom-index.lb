@@ -1,0 +1,23 @@
+// POSITIVE (v0.2.5): indexing a custom type by its declared field names.
+// The type declaration defines the valid keys: 'val / "val" and 'next / "next"
+// resolve to the same fields as dot syntax (b.val, b.next), with all the same
+// static sort checks, pointer-link writes and exact-link drop rules.
+
+type Box = { next: @Box, val: int }
+
+state 'start {
+  rule start {
+    alloc(b, Box);
+    alloc(t, Box);
+    b['val] = 7;
+    t["val"] = 3;
+    b['next] = t;
+    x = b['val];
+    y = t["val"];
+    z = b["val"];
+    acc = x; acc += y; acc += z;          // 7 + 3 + 7 = 17
+    drop(b);
+    goto(end, acc)
+  }
+
+}

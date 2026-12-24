@@ -392,6 +392,12 @@ Values can be data sorts, unions or `@T` pointers; maps are `own` handles
 obeying the exact-link drop rule. See `examples/map-basics.lb`,
 `examples/bad-map-key.lb`, `examples/bad-map-value.lb`.
 
+Custom types can also be indexed by their **declared field names**: for
+`type Box = { next: @Box, val: int }`, `b['val]` / `b["val"]` and `b['next]` /
+`b["next"]` are the same as `b.val` / `b.next` (reads and writes, including
+`b['next] = null`). Numeric or undeclared field keys are rejected. See
+`examples/custom-index.lb`, `examples/bad-custom-index-field.lb`.
+
 ## 9. Control flow with `if` / `while` sugar
 
 ```text
