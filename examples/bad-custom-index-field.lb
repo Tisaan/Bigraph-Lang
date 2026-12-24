@@ -1,14 +1,14 @@
-// NEGATIVE (compile-time, v0.2.5): custom-type indexing uses the field names
-// declared by the type. `Box` has no field 'nope', so `b['nope] = 1` is a
-// compile error. Fix: index a declared field (`b['val]`), or use dot syntax
-// on an anonymous shape.
+// NEGATIVE (compile-time, v0.2.5): bracket indexing works ONLY on types that
+// declare an index signature (`[key: 'sym]: V` or `[key: string]: V`).
+// `Box` declares no index signature, so `b['val] = 1` is a compile error
+// even though `val` is a named field — use dot syntax `b.val = 1`.
 
 type Box = { val: int }
 
 state 'start {
   rule start {
     alloc(b, Box);
-    b['nope] = 1;
+    b['val] = 1;
     goto(end)
   }
 

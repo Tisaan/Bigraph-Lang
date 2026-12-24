@@ -495,6 +495,17 @@ impl Heap {
         Ok(())
     }
 
+    /// Attach an index signature to an allocated custom-type object. Entries
+    /// are stored like map entries (key-sort-prefixed field ids), so §2
+    /// exact-link `drop` safety extends to index-signature entries.
+    pub fn set_index_sig(&mut self, var: Name, key: FieldSort, val: FieldSort) {
+        if let Some(id) = self.obj_of_var(var)
+            && let Some(o) = self.objs.get_mut(&id)
+        {
+            o.map = Some((key, val, BTreeMap::new()));
+        }
+    }
+
     /// Interned field id for a map key (key-sort prefixed so `'a` and `"a"`
     /// never collide, and so map keys never collide with array indices).
     pub fn map_field_id(key_prefix: &str, key: &str) -> u32 {

@@ -1,22 +1,25 @@
-// POSITIVE (v0.2.5): indexing a custom type by its declared field names.
-// The type declaration defines the valid keys: 'val / "val" and 'next / "next"
-// resolve to the same fields as dot syntax (b.val, b.next), with all the same
-// static sort checks, pointer-link writes and exact-link drop rules.
+// POSITIVE (v0.2.5): a custom type declares an index signature
+// `[key: 'sym]: int` (or `[key: string]: int`), so bracket indexing is
+// governed by that signature's key/value sorts. Named fields (`next`) still
+// use dot syntax. Index-signature entries obey the §2 exact-link drop rule.
 
-type Box = { next: @Box, val: int }
+type Box = { next: @Box, [key: 'sym]: int }
+type StrBox = { [key: string]: int }
 
 state 'start {
   rule start {
     alloc(b, Box);
     alloc(t, Box);
     b['val] = 7;
-    t["val"] = 3;
-    b['next] = t;
+    t['val] = 3;
     x = b['val];
-    y = t["val"];
-    z = b["val"];
-    acc = x; acc += y; acc += z;          // 7 + 3 + 7 = 17
-    drop(b);
+    y = t['val];
+    b.next = t;
+    alloc(sb, StrBox);
+    sb["one"] = 1;
+    s = sb["one"];
+    acc = x; acc += y; acc += s;          // 7 + 3 + 1 = 11
+    drop(sb); drop(b);
     goto(end, acc)
   }
 

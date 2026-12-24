@@ -377,12 +377,24 @@ pub fn fn_name_of_label(label: &str) -> Option<&str> {
 /// ADT constructors of a sum type: variant name -> payload fields.
 pub type Variants = Vec<(String, Vec<(String, FieldSort)>)>;
 
+/// Index signature declared in a product type: `[key: 'sym]: V` or
+/// `[key: string]: V`. Bracket indexing on a value of this type uses the
+/// signature's key/value sorts; types without one cannot be bracket-indexed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndexSig {
+    pub key_name: String,
+    pub key_sort: FieldSort,
+    pub value_sort: FieldSort,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypeDecl {
     pub name: String,
     /// Base type name, if any (`type D = B { … }`).
     pub extends: Option<String>,
     pub fields: Vec<(String, FieldSort)>,
+    /// Optional index signature (product types only).
+    pub index_sig: Option<IndexSig>,
     /// ADT constructors: variant name -> payload fields. Empty for product
     /// types. `None`-vs-`Some` distinguishes a sum type from a product.
     pub variants: Option<Variants>,
@@ -443,6 +455,20 @@ impl Program {
     /// Effective fields of type `name`: the base type's fields (recursively)
     /// overridden/extended by the type's own declarations. Order: base fields
     /// first, then new own fields.
+    /// Effective index signature of a product type (inherited from base if
+    /// the type doesn't declare its own).
+    pub fn index_sig_of(&self, name: &str) -> Option<(FieldSort, FieldSort)> {
+        let mut cur = Some(name);
+        while let Some(n) = cur {
+            let td = self.type_decl(n)?;
+            if let Some(sig) = &td.index_sig {
+                return Some((sig.key_sort.clone(), sig.value_sort.clone()));
+            }
+            cur = td.extends.as_deref();
+        }
+        None
+    }
+
     pub fn effective_fields(&self, name: &str) -> Vec<(String, FieldSort)> {
         let Some(td) = self.type_decl(name) else {
             return Vec::new();

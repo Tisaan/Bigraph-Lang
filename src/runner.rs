@@ -1047,16 +1047,6 @@ impl Runner {
         }
     }
 
-    /// Field name from a `'field` or `"field"` index literal (custom-type indexing).
-    fn index_field_name(idx: &IndexI, what: &str) -> Result<String, String> {
-        match idx {
-            IndexI::Sym(s) | IndexI::Str(s) => Ok(sym::name(*s)),
-            _ => Err(format!(
-                "{what}: custom type index must be a 'field or \"field\" literal naming a declared field"
-            )),
-        }
-    }
-
     /// Resolve a map key to `(prefix, text, interned_field_id)` and check it
     /// against the map's declared key sort (`'sym` or `string`).
     fn map_key(
@@ -1226,6 +1216,9 @@ impl Runner {
                     .map(|(f, _)| f.clone())
                     .collect();
                 self.heap.alloc_typed(n, fields, Some(tname.clone()));
+                if let Some((ks, vs)) = index.index_sig_of(tname) {
+                    self.heap.set_index_sig(n, ks, vs);
+                }
             }
             Ins::AllocTypedCtor(v, ctor) => {
                 let vn = sym::name(*v);
@@ -1455,10 +1448,10 @@ impl Runner {
                         .get(&obj)
                         .is_some_and(|o| o.type_name.is_some() || o.tag.is_some())
                 {
-                    let what = format!("{an}[{:?}]", idx);
-                    let field = Self::index_field_name(idx, &what)?;
-                    let equiv = Ins::Read(*dst, *arr, sym::intern(&field));
-                    return self.exec_ins(&equiv, bc, index, rule_name_id, next_pc);
+                    return Err(format!(
+                        "{an}[{:?}]: type declares no index signature — bracket indexing requires `[key: 'sym]: V` or `[key: string]: V`",
+                        idx
+                    ));
                 }
                 let i = self.array_index(idx)?;
                 // Pointer element: bind dst as a ref to the element's link.
@@ -1513,10 +1506,10 @@ impl Runner {
                         .get(&obj)
                         .is_some_and(|o| o.type_name.is_some() || o.tag.is_some())
                 {
-                    let what = format!("{an}[{:?}] = {}", idx, sym::name(*src));
-                    let field = Self::index_field_name(idx, &what)?;
-                    let equiv = Ins::Write(*arr, sym::intern(&field), *src);
-                    return self.exec_ins(&equiv, bc, index, rule_name_id, next_pc);
+                    return Err(format!(
+                        "{an}[{:?}] = {}: type declares no index signature — bracket indexing requires `[key: 'sym]: V` or `[key: string]: V`",
+                        idx, sym::name(*src)
+                    ));
                 }
                 let i = self.array_index(idx)?;
                 let obj = self.heap.obj_of_var(n).ok_or("array is null")?;
@@ -1559,10 +1552,10 @@ impl Runner {
                         .get(&obj)
                         .is_some_and(|o| o.type_name.is_some() || o.tag.is_some())
                 {
-                    let what = format!("{an}[{:?}] = {val:?}", idx);
-                    let field = Self::index_field_name(idx, &what)?;
-                    let equiv = Ins::WriteLit(*arr, sym::intern(&field), val.clone());
-                    return self.exec_ins(&equiv, bc, index, rule_name_id, next_pc);
+                    return Err(format!(
+                        "{an}[{:?}] = {val:?}: type declares no index signature — bracket indexing requires `[key: 'sym]: V` or `[key: string]: V`",
+                        idx
+                    ));
                 }
                 let i = self.array_index(idx)?;
                 self.heap
@@ -1584,10 +1577,10 @@ impl Runner {
                         .get(&obj)
                         .is_some_and(|o| o.type_name.is_some() || o.tag.is_some())
                 {
-                    let what = format!("{an}[{:?}] = null", idx);
-                    let field = Self::index_field_name(idx, &what)?;
-                    let equiv = Ins::WriteNull(*arr, sym::intern(&field));
-                    return self.exec_ins(&equiv, bc, index, rule_name_id, next_pc);
+                    return Err(format!(
+                        "{an}[{:?}] = null: type declares no index signature — bracket indexing requires `[key: 'sym]: V` or `[key: string]: V`",
+                        idx
+                    ));
                 }
                 let i = self.array_index(idx)?;
                 self.heap

@@ -26,6 +26,8 @@ pub struct ProgramIndex {
     fn_decls: HashMap<String, FnDecl>,
     /// Type name -> effective fields (inherited first, own overrides).
     fields: HashMap<String, Vec<(String, FieldSort)>>,
+    /// Type name -> effective index signature (key sort, value sort).
+    index_sigs: HashMap<String, (FieldSort, FieldSort)>,
     /// Nominal subtyping, fully materialized for declared types.
     subtypes: HashMap<String, HashMap<String, bool>>,
     type_names: HashSet<String>,
@@ -110,12 +112,19 @@ impl ProgramIndex {
             }
         }
 
+        let index_sigs: HashMap<String, (FieldSort, FieldSort)> = program
+            .types
+            .iter()
+            .filter_map(|t| program.index_sig_of(&t.name).map(|s| (t.name.clone(), s)))
+            .collect();
+
         Self {
             #[cfg(test)]
             by_label,
             priority,
             fn_decls,
             fields,
+            index_sigs,
             subtypes,
             type_names,
             ctors,
@@ -127,6 +136,11 @@ impl ProgramIndex {
     #[cfg(test)]
     pub fn candidates(&self, label: &str) -> &[usize] {
         self.by_label.get(label).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Effective index signature of type `name`, if declared.
+    pub fn index_sig_of(&self, name: &str) -> Option<(FieldSort, FieldSort)> {
+        self.index_sigs.get(name).cloned()
     }
 
     /// Explicit priority of `name` at `label`; unlisted rules sort last.
@@ -268,12 +282,14 @@ mod tests {
                     name: "B".into(),
                     extends: None,
                     fields: vec![("v".into(), FieldSort::Int)],
+                    index_sig: None,
                     variants: None,
                 },
                 crate::ast::TypeDecl {
                     name: "D".into(),
                     extends: Some("B".into()),
                     fields: vec![("extra".into(), FieldSort::Str)],
+                    index_sig: None,
                     variants: None,
                 },
             ],

@@ -9,9 +9,9 @@
 - array method: filter, find, sort, count
 - Union and function signature type
 ## 0.2.5
-- More operation
 - Map
 - resizable array
+- index signature
 - numeric grade
 - Deeper link pattern
 ## 0.2.6

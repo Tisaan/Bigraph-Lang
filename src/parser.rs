@@ -1071,24 +1071,35 @@ impl Parser {
         // first block: a following '|' means the ident was the first variant.
         if matches!(self.peek(), Tok::Ident(_)) {
             let first = self.ident()?;
-            let block = self.parse_field_block()?;
+            let (block, index_sig) = self.parse_field_block()?;
             if matches!(self.peek(), Tok::Punct('|')) {
+                if index_sig.is_some() {
+                    return Err(self.err(
+                        "index signature is only allowed on product types, not ADT variants",
+                    ));
+                }
                 // ADT: `first` was the first constructor
                 let mut variants = vec![(first, block)];
                 while matches!(self.peek(), Tok::Punct('|')) {
                     self.next();
                     let vname = self.ident()?;
-                    let fields = if matches!(self.peek(), Tok::Punct('{')) {
+                    let (fields, idx) = if matches!(self.peek(), Tok::Punct('{')) {
                         self.parse_field_block()?
                     } else {
-                        Vec::new()
+                        (Vec::new(), None)
                     };
+                    if idx.is_some() {
+                        return Err(self.err(
+                            "index signature is only allowed on product types, not ADT variants",
+                        ));
+                    }
                     variants.push((vname, fields));
                 }
                 return Ok(TypeDecl {
                     name,
                     extends: None,
                     fields: Vec::new(),
+                    index_sig: None,
                     variants: Some(variants),
                 });
             }
@@ -1097,30 +1108,67 @@ impl Parser {
                 name,
                 extends: Some(first),
                 fields: block,
+                index_sig,
                 variants: None,
             });
         }
-        let fields = self.parse_field_block()?;
+        let (fields, index_sig) = self.parse_field_block()?;
         Ok(TypeDecl {
             name,
             extends: None,
             fields,
+            index_sig,
             variants: None,
         })
     }
 
-    /// `{ field: sort, … }` — a field block (product type or ADT variant payload)
-    fn parse_field_block(&mut self) -> PResult<Vec<(String, FieldSort)>> {
+    /// `{ field: sort, …, [key: 'sym]: V }` — a field block (product type or
+    /// ADT variant payload), optionally with an index signature.
+    fn parse_field_block(
+        &mut self,
+    ) -> PResult<(Vec<(String, FieldSort)>, Option<IndexSig>)> {
         self.eat_punct('{')?;
         let mut fields = Vec::new();
+        let mut index_sig = None;
         loop {
             if matches!(self.peek(), Tok::Punct('}')) {
                 break;
             }
-            let fname = self.ident()?;
-            self.eat_punct(':')?;
-            let sort = self.parse_field_sort()?;
-            fields.push((fname, sort));
+            // `[key: 'sym]: V` or `[key: string]: V`
+            if matches!(self.peek(), Tok::Punct('[')) && index_sig.is_none() {
+                self.next(); // '['
+                let key_name = self.ident()?;
+                self.eat_punct(':')?;
+                let key_loc = self.loc();
+                let key_sort = match self.next() {
+                    Tok::Sym(s) if s == "sym" => FieldSort::Sym,
+                    Tok::Ident(s) if s == "string" || s == "str" => FieldSort::Str,
+                    t => {
+                        return Err(self.err_at(
+                            &key_loc,
+                            format!(
+                                "index signature key must be 'sym or string, got {}",
+                                tok_desc(&t)
+                            ),
+                        ));
+                    }
+                };
+                self.eat_punct(']')?;
+                self.eat_punct(':')?;
+                let value_sort = self.parse_field_sort()?;
+                index_sig = Some(IndexSig {
+                    key_name,
+                    key_sort,
+                    value_sort,
+                });
+            } else if matches!(self.peek(), Tok::Punct('[')) {
+                return Err(self.err("a type declares at most one index signature"));
+            } else {
+                let fname = self.ident()?;
+                self.eat_punct(':')?;
+                let sort = self.parse_field_sort()?;
+                fields.push((fname, sort));
+            }
             if matches!(self.peek(), Tok::Punct(',')) {
                 self.next();
             } else {
@@ -1128,7 +1176,7 @@ impl Parser {
             }
         }
         self.eat_punct('}')?;
-        Ok(fields)
+        Ok((fields, index_sig))
     }
 
     /// `[constraints]` or legacy `[inv: constraints]` — at this position the
@@ -2506,38 +2554,38 @@ state 'mid(m: map['sym, int]) {
     }
 
     #[test]
-    fn custom_type_field_index_parses() {
+    fn index_signature_parses() {
         let p = parse(
-            r#"type Box = { next: @Box, val: int }
+            r#"type SymBox = { next: @SymBox, [key: 'sym]: int }
+type StrBox = { [k: string]: int | bool }
 
 state 'start {
   rule start {
-    alloc(b, Box);
+    alloc(b, SymBox);
     b['val] = 7;
-    b["val"] = 8;
-    b['next] = null;
     v = b['val];
-    w = b["val"];
     goto(end, v)
   }
 }
 "#,
         )
-        .expect("custom type field indexing must parse");
-        let ops = &p.rules[0].effect;
+        .expect("index signatures must parse");
+        let sig = p.types[0].index_sig.as_ref().expect("SymBox index signature");
+        assert_eq!(sig.key_name, "key");
+        assert_eq!(sig.key_sort, FieldSort::Sym);
+        assert_eq!(sig.value_sort, FieldSort::Int);
+        assert_eq!(p.types[1].index_sig.as_ref().unwrap().key_sort, FieldSort::Str);
+        assert_eq!(
+            p.types[1].index_sig.as_ref().unwrap().value_sort,
+            FieldSort::Union(vec![FieldSort::Int, FieldSort::Bool])
+        );
         assert!(
-            ops.iter().any(|op| matches!(
+            p.rules[0].effect.iter().any(|op| matches!(
                 op,
                 Op::ArrayWriteLit { arr, idx: Index::Sym(s), val: Value::Int(7) } if arr == "b" && s == "val"
             )),
-            "expected Index::Sym field write, got: {ops:?}"
-        );
-        assert!(
-            ops.iter().any(|op| matches!(
-                op,
-                Op::ArrayRead { dst, arr, idx: Index::Str(s) } if dst == "w" && arr == "b" && s == "val"
-            )),
-            "expected Index::Str field read, got: {ops:?}"
+            "expected Index::Sym field write, got: {:?}",
+            p.rules[0].effect
         );
     }
 
