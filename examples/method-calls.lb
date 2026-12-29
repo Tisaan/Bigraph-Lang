@@ -1,0 +1,28 @@
+// POSITIVE (v0.2.5): every builtin is callable as a member on its main
+// argument — `m.has(k)`, `m.remove(k)`, `a.filter(f)`, `a.count()`, `h.drop()`,
+// `a.len` — alongside the original `call builtin ...` surface.
+
+fn pos(x: int) -> int { ret x }
+
+state 'start {
+  rule start {
+    alloc(m, map['sym, int]);
+    m['a] = 3;
+    h = m.has('a);           // true
+    m.remove('a);
+    h2 = m.has('a);          // false
+    n = m.len;
+    acc = n;
+    drop(m);
+
+    alloc(a, [int; 3]);
+    a[0] = 5; a[1] = 0; a[2] = 7;
+    f = fn pos;
+    out = a.filter(f);
+    c = out.count();
+    acc += c;                // 0 + 2 = 2 (map entry was removed)
+    a.drop(); out.drop();
+    goto(end, acc)
+  }
+
+}

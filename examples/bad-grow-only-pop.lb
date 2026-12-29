@@ -1,0 +1,12 @@
+// NEGATIVE (compile-time, v0.2.5): `T[>..]` is grow-only, so `.pop()` is only
+// available on grow-shrink `T[>..<]`.
+
+state 'start {
+  rule start {
+    alloc(a, int[>..]);
+    a.push(1);
+    x = a.pop();
+    goto(end, x)
+  }
+
+}

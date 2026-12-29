@@ -1,0 +1,16 @@
+// NEGATIVE (compile-time, v0.2.5): a Goose-style grow-only array of pointers
+// holds real link edges; dropping an element still joined to an array slot is
+// rejected by the §2 exact-link rule.
+
+type Node = { next: @Node, val: int }
+
+state 'start {
+  rule start {
+    alloc(a, Node[>..]);
+    alloc(p, Node);
+    a.push(p);
+    drop(p);
+    goto(end)
+  }
+
+}

@@ -50,8 +50,8 @@ pub enum Builtin {
     MapFilter,
     MapFind,
     Add,
-    VecPush,
-    VecPop,
+    ArrayPush,
+    ArrayPop,
 }
 
 impl Builtin {
@@ -77,8 +77,8 @@ impl Builtin {
             Builtin::MapFilter => "map_filter",
             Builtin::MapFind => "map_find",
             Builtin::Add => "add",
-            Builtin::VecPush => "vec_push",
-            Builtin::VecPop => "vec_pop",
+            Builtin::ArrayPush => "push",
+            Builtin::ArrayPop => "pop",
         }
     }
 
@@ -104,8 +104,8 @@ impl Builtin {
             "map_filter" => Builtin::MapFilter,
             "map_find" => Builtin::MapFind,
             "add" => Builtin::Add,
-            "vec_push" => Builtin::VecPush,
-            "vec_pop" => Builtin::VecPop,
+            "push" => Builtin::ArrayPush,
+            "pop" => Builtin::ArrayPop,
             _ => return None,
         })
     }
@@ -224,13 +224,13 @@ impl Builtin {
                 params: vec![p("dst", VarKind::Const, Some(Sort::Num)), c("rhs")],
                 ret: Some((VarKind::Const, Some(Sort::Num))),
             },
-            // vec_push(arr, src): append a value to a resizable vec
-            Builtin::VecPush => FnSig {
+            // push(arr, src): append to a grow-only/grow-shrink array
+            Builtin::ArrayPush => FnSig {
                 params: vec![p("arr", VarKind::Own, None), c("src")],
-                ret: None,
+                ret: Some((VarKind::Ref, None)),
             },
-            // vec_pop(dst, arr): remove and return the last element (null if empty)
-            Builtin::VecPop => FnSig {
+            // pop(dst, arr): remove and return the last element (grow-shrink)
+            Builtin::ArrayPop => FnSig {
                 params: vec![c("dst"), p("arr", VarKind::Own, None)],
                 ret: Some((VarKind::Const, Some(Sort::Top))),
             },

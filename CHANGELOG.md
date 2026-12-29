@@ -27,19 +27,26 @@ On top of 0.2.4 (v0.2.4 is frozen):
   field name. Index-signature entries reuse the map rules: pointer values
   (`@T`) join real link edges, so a live entry blocks `drop(b)` until removed
   (§2 exact-link rule). Index signatures are not allowed on ADT variants.
-- **Resizable arrays**: `alloc(v, vec[T])` with `call builtin vec_push(v, x)`
-  (literal or var), `dst = call builtin vec_pop(v)` (ref for `vec[@T]`, value
-  otherwise; empty-pop is a runtime error), `len(v)` live length, and `v[i]`
-  indexing with a dynamic bound. Pointer elements join real link edges, so a
-  live element blocks `drop(v)` (§2 exact-link rule).
+- **Builtins as member methods**: every builtin is callable on its main
+  argument — `a.push(v)`, `a.pop()`, `a.filter(f)`, `a.find(f)`, `a.sort(c)`,
+  `a.count()`, `m.has(k)`, `m.remove(k)`, `h.drop()`, `x.add(n)`, `a.len` —
+  while `call builtin …` and first-class `builtin name` stay supported.
+- **Goose-style resizable arrays**: `T[>..]` (grow-only) and `T[>..<]`
+  (grow-shrink), following [Goose](https://github.com/aardappel/goose).
+  Growth never moves existing slots, so references into the array stay
+  valid across pushes; `a.push(node)` on a `@T` array returns a stable ref.
+  `a.pop()` (grow-shrink only) returns the last element; `a.len` / `len(a)`
+  is the live length and `a[i]` has a dynamic bound. Pointer elements join
+  real link edges, so a live element blocks `drop` (§2 exact-link rule).
 - **Deeper link pattern**: `when (link*(x, y)) => …` — §8.1 reachability
   guard, evaluated structurally at runtime (not an SMT constraint).
 - **Numeric grades (R5)**: invariant constraints accept exact counts `[h: 2]`;
   checked against the {0,1,ω} lattice as 0 → null, 1 → linear, n ≥ 2 → ω.
 - New examples: `map-basics.lb`, `custom-index.lb` (positive),
   `bad-map-key.lb`, `bad-map-value.lb`, `bad-custom-index-field.lb`,
-  `vec-basics.lb`, `vec-ptr.lb`, `linkstar.lb`, `bad-vec-pop-empty.lb`.
-  141 unit tests, 66 examples (25 positive exit 0, 41 `bad-*` exit 1).
+  `grow-array.lb`, `grow-array-ptr.lb`, `method-calls.lb`, `linkstar.lb`
+  (positive), `bad-grow-only-pop.lb`, `bad-grow-ptr-drop.lb` (negative).
+  143 unit tests, 68 examples (27 positive exit 0, 41 `bad-*` exit 1).
 - Docs: Maps section + ops table + example index in the language reference,
   README tour / status / releases, guides, safety model, tutorial.
 

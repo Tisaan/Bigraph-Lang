@@ -47,8 +47,8 @@ pub struct Summary {
     pub types: HashMap<String, String>,
     /// var -> (element sort, length) for array handles (join = keep-if-equal)
     pub arrays: HashMap<String, (FieldSort, usize)>,
-    /// var -> element sort for resizable vec handles (v0.2.5)
-    pub vecs: HashMap<String, FieldSort>,
+    /// var -> (element sort, shrinkable) for Goose-style grow arrays (v0.2.5)
+    pub grows: HashMap<String, (FieldSort, bool)>,
     /// var -> (key sort, value sort) for map handles (v0.2.5)
     pub maps: HashMap<String, (FieldSort, FieldSort)>,
     /// var -> (key sort, value sort) for custom types with an index signature
@@ -301,9 +301,9 @@ impl Summary {
         Ok(())
     }
 
-    /// Check an int index against a vec (bounds are dynamic — only the
-    /// negative-literal and sort checks are static).
-    fn check_vec_index(&self, idx: &Index, arr: &str) -> Result<(), String> {
+    /// Check an int index on a grow array (dynamic bound — only negative
+    /// literals and var static sorts are checked statically).
+    fn check_grow_index(&self, idx: &Index, arr: &str) -> Result<(), String> {
         if let Index::Lit(i) = idx
             && *i < 0
         {
@@ -316,17 +316,17 @@ impl Summary {
                 .copied()
                 .or_else(|| self.lit.get(v).map(Sort::of_value))
                 .ok_or_else(|| {
-                    format!("vec index '{v}' has no static sort — assign an int first")
+                    format!("array index '{v}' has no static sort — assign an int first")
                 })?;
             if sort != Sort::Int {
                 return Err(format!(
-                    "vec index '{v}' has sort {}, expected int",
+                    "array index '{v}' has sort {}, expected int",
                     sort.name()
                 ));
             }
             if self.unassigned.contains(v) {
                 return Err(format!(
-                    "vec index '{v}' is declared but never assigned on this path (§9.10)"
+                    "array index '{v}' is declared but never assigned on this path (§9.10)"
                 ));
             }
         }
@@ -1122,9 +1122,9 @@ fn project_goto(ctx: &Summary, args: &[Arg]) -> Summary {
             out.arrays.insert(k.clone(), v.clone());
         }
     }
-    for (k, v) in &ctx.vecs {
+    for (k, v) in &ctx.grows {
         if keep_var(k) {
-            out.vecs.insert(k.clone(), v.clone());
+            out.grows.insert(k.clone(), v.clone());
         }
     }
     for (k, v) in &ctx.tags {
@@ -1251,9 +1251,9 @@ fn join(a: &Summary, b: &Summary) -> Summary {
             out.arrays.insert(k.clone(), v.clone());
         }
     }
-    for (k, v) in a.vecs.iter() {
-        if b.vecs.get(k) == Some(v) {
-            out.vecs.insert(k.clone(), v.clone());
+    for (k, v) in a.grows.iter() {
+        if b.grows.get(k) == Some(v) {
+            out.grows.insert(k.clone(), v.clone());
         }
     }
     for (k, v) in a.maps.iter() {
@@ -1597,7 +1597,7 @@ fn elem_sort(fs: &FieldSort) -> Sort {
             }
             Sort::Union(bits)
         }
-        FieldSort::Ptr(_) | FieldSort::Array(_, _) | FieldSort::Vec(_) => Sort::Top,
+        FieldSort::Ptr(_) | FieldSort::Array(_, _) | FieldSort::Grow(_, _) => Sort::Top,
     }
 }
 
@@ -1717,7 +1717,7 @@ fn check_array_op(
         .ok_or_else(|| format!("{what}: '{arr}' is not an array or map"))?;
     if matches!(
         elem,
-        FieldSort::Ptr(_) | FieldSort::Array(_, _) | FieldSort::Vec(_)
+        FieldSort::Ptr(_) | FieldSort::Array(_, _) | FieldSort::Grow(_, _)
     ) {
         return Err(format!(
             "{what}: higher-order array ops need value elements, got {}",
@@ -2305,7 +2305,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                 ctx.tags
                     .insert(v.clone(), [variant.to_string()].into_iter().collect());
                 ctx.arrays.remove(v);
-                ctx.vecs.remove(v);
+                ctx.grows.remove(v);
                 ctx.index_sigs.remove(v);
                 ctx.grades.insert(v.clone(), 1);
                 ctx.alive.insert(v.clone());
@@ -2410,7 +2410,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             ctx.tags
                 .insert(v.clone(), [variant.to_string()].into_iter().collect());
             ctx.arrays.remove(v);
-            ctx.vecs.remove(v);
+            ctx.grows.remove(v);
             ctx.index_sigs.remove(v);
             ctx.grades.insert(v.clone(), 1);
             ctx.alive.insert(v.clone());
@@ -2433,15 +2433,18 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             ctx.mark_assigned(v);
             Ok(())
         }
-        Op::AllocVec(v, sort) => {
-            let FieldSort::Vec(elem) = sort else {
-                return Err(format!("alloc({v}, {:?}): expected vec[T]", sort.name()));
+        Op::AllocGrow(v, sort) => {
+            let FieldSort::Grow(elem, shrink) = sort else {
+                return Err(format!(
+                    "alloc({v}, {:?}): expected T[>..] or T[>..<]",
+                    sort.name()
+                ));
             };
             let n = ctx.var_num(v, VarKind::Own);
             if ctx.heap.obj_of_var(n).is_none() {
-                ctx.heap.alloc_vec(n, (**elem).clone());
+                ctx.heap.alloc_grow(n, (**elem).clone(), *shrink);
             }
-            ctx.vecs.insert(v.clone(), (**elem).clone());
+            ctx.grows.insert(v.clone(), ((**elem).clone(), *shrink));
             ctx.arrays.remove(v);
             ctx.maps.remove(v);
             ctx.index_sigs.remove(v);
@@ -2451,6 +2454,114 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             ctx.alive.insert(v.clone());
             ctx.lit.remove(v);
             ctx.mark_assigned(v);
+            Ok(())
+        }
+        Op::GrowPush { arr, arg, dst } => {
+            ctx.require_assigned(arr)?;
+            let (elem, _) = ctx
+                .grows
+                .get(arr)
+                .cloned()
+                .ok_or_else(|| format!("{arr}.push(…): {arr} is not a grow array"))?;
+            if ctx.grade_of_var(arr) == 0 {
+                return Err(format!("{arr}.push(…): {arr} is null — allocate it first"));
+            }
+            let elem_clone = elem.clone();
+            match arg {
+                Arg::Lit(val) => {
+                    if let FieldSort::Ptr(_) = elem {
+                        return Err(format!(
+                            "{arr}.push({val:?}): grow array holds pointers — push a var"
+                        ));
+                    }
+                    if !elem.matches_value(val) {
+                        return Err(format!(
+                            "{arr}.push({val:?}): element sort {}, literal sort {}",
+                            elem.name(),
+                            Sort::of_value(val).name()
+                        ));
+                    }
+                }
+                Arg::Var(src) => {
+                    ctx.require_assigned(src)?;
+                    match &elem_clone {
+                        FieldSort::Ptr(pt) => {
+                            if ctx.grade_of_var(src) == 0 {
+                                return Err(format!(
+                                    "{arr}.push({src}): pointer element needs a live object"
+                                ));
+                            }
+                            if let Some(t) = type_of_var(program, ctx, src)
+                                && !program.object_matches_ptr(&t, pt)
+                            {
+                                return Err(format!(
+                                    "{arr}.push({src}): element expects @{pt} (or subtype), but {src} holds {t}"
+                                ));
+                            }
+                            ctx.grades.insert(src.clone(), ctx.grade_of_var(src).max(2));
+                        }
+                        fs => {
+                            let got = ctx
+                                .sorts
+                                .get(src)
+                                .copied()
+                                .or_else(|| ctx.lit.get(src).map(Sort::of_value))
+                                .unwrap_or(Sort::Top);
+                            if !sort_fits(elem_sort(fs), got) {
+                                return Err(format!(
+                                    "{arr}.push({src}): element sort {}, source sort {}",
+                                    fs.name(),
+                                    got.name()
+                                ));
+                            }
+                        }
+                    }
+                }
+                _ => return Err(format!("{arr}.push(…): argument must be a var or literal")),
+            }
+            if let Some(d) = dst {
+                match elem {
+                    FieldSort::Ptr(_) => {
+                        ctx.var_num(d, VarKind::Ref);
+                        ctx.mark_assigned(d);
+                    }
+                    _ => {
+                        return Err(format!(
+                            "{arr}.push(…): data-element push has no stable reference result — only `@T` element pushes return a ref"
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+        Op::GrowPop { dst, arr } => {
+            ctx.require_assigned(arr)?;
+            let (elem, shrink) = ctx
+                .grows
+                .get(arr)
+                .cloned()
+                .ok_or_else(|| format!("{arr}.pop(): {arr} is not a grow array"))?;
+            if !shrink {
+                return Err(format!(
+                    "{arr}.pop(): {arr} is grow-only {} — declare {} for pop",
+                    elem.name(),
+                    FieldSort::Grow(Box::new(elem.clone()), true).name()
+                ));
+            }
+            if ctx.grade_of_var(arr) == 0 {
+                return Err(format!("{arr}.pop(): {arr} is null"));
+            }
+            match elem {
+                FieldSort::Ptr(_) => {
+                    ctx.var_num(dst, VarKind::Ref);
+                }
+                fs => {
+                    ctx.var_num(dst, VarKind::Const);
+                    ctx.set_sort(dst, elem_sort(&fs))?;
+                    ctx.lit.remove(dst);
+                }
+            }
+            ctx.mark_assigned(dst);
             Ok(())
         }
         Op::AllocMap(v, key, val) => {
@@ -2467,7 +2578,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             }
             ctx.maps.insert(v.clone(), (key.clone(), val.clone()));
             ctx.arrays.remove(v);
-            ctx.vecs.remove(v);
+            ctx.grows.remove(v);
             ctx.index_sigs.remove(v);
             ctx.types.remove(v);
             ctx.tags.remove(v);
@@ -2483,9 +2594,9 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             if static_len.is_none()
                 && !ctx.maps.contains_key(arr)
                 && !ctx.index_sigs.contains_key(arr)
-                && !ctx.vecs.contains_key(arr)
+                && !ctx.grows.contains_key(arr)
             {
-                return Err(format!("len({arr}): {arr} is not an array, vec or map"));
+                return Err(format!("len({arr}): {arr} is not an array or map"));
             }
             ctx.mark_assigned(dst);
             let n = ctx.var_num(dst, VarKind::Const);
@@ -2577,109 +2688,6 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             ctx.set_sort(dst, Sort::Int)?;
             Ok(())
         }
-        Op::VecPush { arr, src } => {
-            ctx.require_assigned(arr)?;
-            let elem = ctx
-                .vecs
-                .get(arr)
-                .cloned()
-                .ok_or_else(|| format!("vec_push({arr}, {src}): {arr} is not a vec"))?;
-            if ctx.grade_of_var(arr) == 0 {
-                return Err(format!(
-                    "vec_push({arr}, …): {arr} is null — allocate it first"
-                ));
-            }
-            ctx.require_assigned(src)?;
-            match elem {
-                FieldSort::Ptr(pt) => {
-                    if ctx.grade_of_var(src) == 0 {
-                        return Err(format!(
-                            "vec_push({arr}, {src}): pointer element needs a live object"
-                        ));
-                    }
-                    if let Some(t) = type_of_var(program, ctx, src)
-                        && !program.object_matches_ptr(&t, &pt)
-                    {
-                        return Err(format!(
-                            "vec_push({arr}, {src}): element expects @{pt} (or subtype), but {src} holds {t}"
-                        ));
-                    }
-                }
-                fs => {
-                    let got = ctx
-                        .sorts
-                        .get(src)
-                        .copied()
-                        .or_else(|| ctx.lit.get(src).map(Sort::of_value))
-                        .unwrap_or(Sort::Top);
-                    if !sort_fits(elem_sort(&fs), got) {
-                        return Err(format!(
-                            "vec_push({arr}, {src}): element sort {}, source sort {}",
-                            fs.name(),
-                            got.name()
-                        ));
-                    }
-                }
-            }
-            Ok(())
-        }
-        Op::VecPushLit { arr, val } => {
-            ctx.require_assigned(arr)?;
-            let elem = ctx
-                .vecs
-                .get(arr)
-                .cloned()
-                .ok_or_else(|| format!("vec_push({arr}, {val:?}): {arr} is not a vec"))?;
-            if ctx.grade_of_var(arr) == 0 {
-                return Err(format!(
-                    "vec_push({arr}, …): {arr} is null — allocate it first"
-                ));
-            }
-            match &elem {
-                FieldSort::Ptr(_) => {
-                    return Err(format!(
-                        "vec_push({arr}, {val:?}): vec[@{}] holds pointers — push a var, not a literal",
-                        match &elem {
-                            FieldSort::Ptr(t) => t,
-                            _ => unreachable!(),
-                        }
-                    ));
-                }
-                fs => {
-                    if !fs.matches_value(val) {
-                        return Err(format!(
-                            "vec_push({arr}, {val:?}): element sort {}, literal sort {}",
-                            fs.name(),
-                            Sort::of_value(val).name()
-                        ));
-                    }
-                }
-            }
-            Ok(())
-        }
-        Op::VecPop { dst, arr } => {
-            ctx.require_assigned(arr)?;
-            let elem = ctx
-                .vecs
-                .get(arr)
-                .cloned()
-                .ok_or_else(|| format!("vec_pop({arr}): {arr} is not a vec"))?;
-            if ctx.grade_of_var(arr) == 0 {
-                return Err(format!("vec_pop({arr}): {arr} is null — allocate it first"));
-            }
-            match elem {
-                FieldSort::Ptr(_) => {
-                    ctx.var_num(dst, VarKind::Ref);
-                }
-                fs => {
-                    ctx.var_num(dst, VarKind::Const);
-                    ctx.set_sort(dst, elem_sort(&fs))?;
-                    ctx.lit.remove(dst);
-                }
-            }
-            ctx.mark_assigned(dst);
-            Ok(())
-        }
         Op::ArrayRead { dst, arr, idx } => {
             ctx.require_assigned(arr)?;
             if let Some((key, val)) = ctx
@@ -2709,8 +2717,8 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             if ctx.is_custom_type_handle(arr) {
                 return Err(ctx.no_index_sig_error(program, arr));
             }
-            if let Some(elem) = ctx.vecs.get(arr).cloned() {
-                ctx.check_vec_index(idx, arr)?;
+            if let Some((elem, _)) = ctx.grows.get(arr).cloned() {
+                ctx.check_grow_index(idx, arr)?;
                 if ctx.grade_of_var(arr) == 0 {
                     return Err(format!("{arr}[i]: {arr} is null — allocate it first"));
                 }
@@ -2778,6 +2786,45 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             }
             if ctx.is_custom_type_handle(arr) {
                 return Err(ctx.no_index_sig_error(program, arr));
+            }
+            if let Some((elem, _)) = ctx.grows.get(arr).cloned() {
+                let what = format!("{arr}[{:?}] = {src}", idx);
+                ctx.check_grow_index(idx, arr)?;
+                ctx.require_assigned(src)?;
+                if ctx.grade_of_var(arr) == 0 {
+                    return Err(format!("{what}: {arr} is null"));
+                }
+                match elem {
+                    FieldSort::Ptr(pt) => {
+                        if ctx.grade_of_var(src) == 0 {
+                            return Err(format!("{what}: pointer element needs a live object"));
+                        }
+                        if let Some(t) = type_of_var(program, ctx, src)
+                            && !program.object_matches_ptr(&t, &pt)
+                        {
+                            return Err(format!(
+                                "{what}: element expects @{pt} (or subtype), but {src} holds {t}"
+                            ));
+                        }
+                        ctx.grades.insert(src.clone(), ctx.grade_of_var(src).max(2));
+                    }
+                    fs => {
+                        let got = ctx
+                            .sorts
+                            .get(src)
+                            .copied()
+                            .or_else(|| ctx.lit.get(src).map(Sort::of_value))
+                            .unwrap_or(Sort::Top);
+                        if !sort_fits(elem_sort(&fs), got) {
+                            return Err(format!(
+                                "{what}: element sort {}, source sort {}",
+                                fs.name(),
+                                got.name()
+                            ));
+                        }
+                    }
+                }
+                return Ok(());
             }
             let (elem, len) = ctx
                 .arrays
@@ -2865,6 +2912,24 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             if ctx.is_custom_type_handle(arr) {
                 return Err(ctx.no_index_sig_error(program, arr));
             }
+            if let Some((elem, _)) = ctx.grows.get(arr).cloned() {
+                let what = format!("{arr}[{:?}] = {val:?}", idx);
+                ctx.check_grow_index(idx, arr)?;
+                if ctx.grade_of_var(arr) == 0 {
+                    return Err(format!("{what}: {arr} is null"));
+                }
+                if let FieldSort::Ptr(_) = elem {
+                    return Err(format!("{what}: grow array holds pointers — assign a var"));
+                }
+                if !elem.matches_value(val) {
+                    return Err(format!(
+                        "{what}: element sort {}, literal sort {}",
+                        elem.name(),
+                        Sort::of_value(val).name()
+                    ));
+                }
+                return Ok(());
+            }
             let (elem, len) = ctx
                 .arrays
                 .get(arr)
@@ -2912,15 +2977,15 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             if ctx.is_custom_type_handle(arr) {
                 return Err(ctx.no_index_sig_error(program, arr));
             }
-            if let Some(elem) = ctx.vecs.get(arr).cloned() {
+            if let Some((elem, _)) = ctx.grows.get(arr).cloned() {
                 let what = format!("{arr}[{:?}] = null", idx);
-                ctx.check_vec_index(idx, arr)?;
+                ctx.check_grow_index(idx, arr)?;
                 if ctx.grade_of_var(arr) == 0 {
                     return Err(format!("{what}: {arr} is null"));
                 }
                 if !matches!(elem, FieldSort::Ptr(_)) {
                     return Err(format!(
-                        "{what}: element is data sort {}, not a pointer — use vec_pop to shrink",
+                        "{what}: element is data sort {}, not a pointer — use .pop() to shrink",
                         elem.name()
                     ));
                 }
@@ -3112,7 +3177,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                         let _ = ctx.var_num(dst, VarKind::Ref);
                         return Ok(());
                     }
-                    FieldSort::Array(_, _) | FieldSort::Vec(_) => {
+                    FieldSort::Array(_, _) => {
                         return Err(format!(
                             "read {dst} = {src}.{field}: field '{last_seg}' is an array/vec — read elements with {src}.{last_seg}[i]"
                         ));
@@ -3161,7 +3226,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                 .and_then(|o| field_sort_of(program, &ctx.heap, o, last_seg))
                 .or_else(|| field_sort_of_var(program, ctx, dst, last_seg))
                 .or_else(|| adt_field_sort_of_var(program, ctx, dst, last_seg));
-            if matches!(fsort, Some(FieldSort::Array(_, _) | FieldSort::Vec(_))) {
+            if matches!(fsort, Some(FieldSort::Array(_, _))) {
                 return Err(format!(
                     "write {dst}.{field} = {src}: field '{last_seg}' is an array — write elements with {dst}.{last_seg}[i] = …"
                 ));
@@ -5602,86 +5667,6 @@ state 'start {
     // ---- v0.2.5 remainder: resizable vecs, numeric grades, link* ----
 
     #[test]
-    fn vec_alloc_push_pop_len_check() {
-        check_src(
-            r#"state 'start {
-  rule start {
-    alloc(v, vec[int]);
-    call builtin vec_push(v, 10);
-    x = 5;
-    call builtin vec_push(v, x);
-    n = len(v);
-    a = v[0];
-    b = v[1];
-    acc = a; acc += b; acc += n;
-    last = call builtin vec_pop(v);
-    acc += last;
-    drop(v);
-    goto(end, acc)
-  }
-}
-"#,
-        )
-        .expect("vec ops must check");
-    }
-
-    #[test]
-    fn vec_rejects_wrong_element_sort_and_non_vec() {
-        let err = check_src(
-            r#"state 'start {
-  rule start {
-    alloc(v, vec[int]);
-    call builtin vec_push(v, "oops");
-    goto(end)
-  }
-}
-"#,
-        )
-        .expect_err("string into vec[int] must be rejected");
-        assert!(
-            err.iter().any(|e| e.contains("element sort int")),
-            "got: {err:?}"
-        );
-        let err = check_src(
-            r#"state 'start {
-  rule start {
-    x = 1;
-    call builtin vec_push(x, 2);
-    goto(end)
-  }
-}
-"#,
-        )
-        .expect_err("vec_push on an int must be rejected");
-        assert!(
-            err.iter().any(|e| e.contains("is not a vec")),
-            "got: {err:?}"
-        );
-    }
-
-    #[test]
-    fn vec_ptr_push_pop_and_drop_rule() {
-        check_src(
-            r#"type Node = { next: @Node, val: int }
-state 'start {
-  rule start {
-    alloc(v, vec[@Node]);
-    alloc(a, Node);
-    call builtin vec_push(v, a);
-    n = len(v);
-    r = call builtin vec_pop(v);
-    s = r.val;
-    acc = s; acc += n;
-    drop(v);
-    goto(end, acc)
-  }
-}
-"#,
-        )
-        .expect("vec[@Node] ops must check");
-    }
-
-    #[test]
     fn numeric_grade_inv_accepts_exact_counts() {
         check_src(
             r#"type N = { next: @N }
@@ -5749,5 +5734,96 @@ state 'check {
 "#,
         )
         .expect("link* guard must check");
+    }
+
+    // ---- Goose-style grow arrays + member builtins (v0.2.5) ----
+
+    #[test]
+    fn grow_array_push_len_index_pop_check() {
+        check_src(
+            r#"state 'start {
+  rule start {
+    alloc(a, int[>..]);
+    a.push(10);
+    x = 5;
+    a.push(x);
+    n = a.len;
+    m = len(a);
+    v = a[0];
+    a[1] = 7;
+    acc = n; acc += m; acc += v;
+    drop(a);
+    alloc(s, int[>..<]);
+    s.push(4);
+    last = s.pop();
+    acc += last;
+    drop(s);
+    goto(end, acc)
+  }
+}
+"#,
+        )
+        .expect("grow array ops must check");
+    }
+
+    #[test]
+    fn grow_only_array_rejects_pop() {
+        let err = check_src(
+            r#"state 'start {
+  rule start {
+    alloc(a, int[>..]);
+    a.push(1);
+    x = a.pop();
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect_err("grow-only array must reject pop");
+        assert!(err.iter().any(|e| e.contains("grow-only")), "got: {err:?}");
+    }
+
+    #[test]
+    fn grow_array_push_sort_checks_element_sort() {
+        let err = check_src(
+            r#"state 'start {
+  rule start {
+    alloc(a, int[>..]);
+    a.push("oops");
+    goto(end)
+  }
+}
+"#,
+        )
+        .expect_err("string push into int[>..] must be rejected");
+        assert!(
+            err.iter().any(|e| e.contains("element sort int")),
+            "got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn member_builtin_calls_check() {
+        check_src(
+            r#"fn pos(x: int) -> int { ret x }
+state 'start {
+  rule start {
+    alloc(m, map['sym, int]);
+    m['a] = 3;
+    h = m.has('a);
+    m.remove('a);
+    drop(m);
+    alloc(a, [int; 2]);
+    a[0] = 1;
+    f = fn pos;
+    out = a.filter(f);
+    c = out.count();
+    a.drop(); out.drop();
+    goto(end, c)
+  }
+}
+"#,
+        )
+        .expect("member-style builtin calls must check");
     }
 }

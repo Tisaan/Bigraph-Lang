@@ -312,7 +312,14 @@ impl Runner {
 
     /// Element sort of an array/vec object, from the heap (arrays have no type name).
     fn array_elem_sort(&self, obj_id: Name) -> Option<FieldSort> {
-        self.heap.array_elem_sort(obj_id)
+        self.heap
+            .objs
+            .get(&obj_id)?
+            .array
+            .as_ref()
+            .map(|a| match a {
+                heap::ArrayKind::Fixed(e, _) | heap::ArrayKind::Grow { elem: e, .. } => e.clone(),
+            })
     }
 
     /// Is field `f` of obj_id a pointer field (declared `@T`)?
@@ -1028,10 +1035,11 @@ impl Runner {
             .heap
             .obj_of_var(n)
             .and_then(|id| self.heap.objs.get(&id))
-            .and_then(|o| o.array.clone())
-            .map(|a| match a {
-                heap::ArrayKind::Fixed(e, n) => (e, n),
-                heap::ArrayKind::Vec(e, slots) => (e, slots.len()),
+            .and_then(|o| {
+                o.array.as_ref().map(|a| match a {
+                    heap::ArrayKind::Fixed(e, n) => (e.clone(), *n),
+                    heap::ArrayKind::Grow { elem, slots, .. } => (elem.clone(), slots.len()),
+                })
             })
             .ok_or_else(|| format!("higher-order array op: '{an}' is not an array"))?;
         let mut vals = Vec::with_capacity(len);
@@ -1226,30 +1234,37 @@ impl Runner {
                     self.heap.set_index_sig(n, ks, vs);
                 }
             }
-            Ins::AllocVec(v, sort) => {
+            Ins::AllocGrow(v, sort) => {
                 let vn = sym::name(*v);
-                let FieldSort::Vec(elem) = sort else {
-                    return Err(format!("alloc({vn}, {:?}): expected vec[T]", sort.name()));
+                let FieldSort::Grow(elem, shrink) = sort else {
+                    return Err(format!(
+                        "alloc({vn}, {:?}): expected T[>..] / T[>..<]",
+                        sort.name()
+                    ));
                 };
                 let n = self.var_num(*v);
                 if self.heap.obj_of_var(n).is_none() {
-                    self.heap.alloc_vec(n, (**elem).clone());
+                    self.heap.alloc_grow(n, (**elem).clone(), *shrink);
                 }
             }
-            Ins::VecPush { arr, src } => {
-                let n = self.var_num(*arr);
+            Ins::GrowPush { arr, arg, dst } => {
                 let an = sym::name(*arr);
-                let sn = self.var_num(*src);
-                let sname = sym::name(*src);
+                let n = self.var_num(*arr);
+                let d = dst.map(|x| self.var_num(x));
                 let elem = self
                     .heap
                     .obj_of_var(n)
                     .and_then(|id| self.heap.array_elem_sort(id))
-                    .ok_or_else(|| format!("vec_push({an}, {sname}): {an} is not a vec"))?;
+                    .ok_or_else(|| format!("{an}.push(…): {an} is not a grow array"))?;
                 match elem {
                     FieldSort::Ptr(pt) => {
+                        let ArgI::Var(sv) = arg else {
+                            return Err(format!("{an}.push(…): pointer element needs a var"));
+                        };
+                        let sn = self.var_num(*sv);
+                        let sname = sym::name(*sv);
                         if !self.heap.target_alive(sn, "own") {
-                            return Err(format!("vec_push({an}, {sname}): source is dangling"));
+                            return Err(format!("{an}.push({sname}): source is dangling"));
                         }
                         if let Some(o) = self.heap.obj_of_var(sn)
                             && let Some(t) =
@@ -1257,48 +1272,53 @@ impl Runner {
                             && !index.object_matches_ptr(&t, &pt)
                         {
                             return Err(format!(
-                                "vec_push({an}, {sname}): element expects @{pt}, but {sname} holds {t}"
+                                "{an}.push({sname}): element expects @{pt}, but {sname} holds {t}"
                             ));
                         }
-                        self.heap.vec_push_ptr(n, sn)?;
+                        self.heap.grow_push_ptr(n, sn, d)?;
                     }
-                    _ => {
-                        let v = self.heap.get_value(sn).cloned().ok_or_else(|| {
-                            format!("vec_push({an}, {sname}): source has no value")
-                        })?;
-                        self.heap.vec_push(n, v)?;
+                    fs => {
+                        let v = match arg {
+                            ArgI::Lit(v) => v.clone(),
+                            ArgI::Var(sv) => {
+                                let sn = self.var_num(*sv);
+                                self.heap.get_value(sn).cloned().ok_or_else(|| {
+                                    format!("{an}.push({}): source has no value", sym::name(*sv))
+                                })?
+                            }
+                            _ => return Err(format!("{an}.push(…): invalid argument")),
+                        };
+                        if !fs.matches_value(&v) {
+                            return Err(format!(
+                                "{an}.push({v:?}): element sort {}, literal sort {}",
+                                fs.name(),
+                                Value::sort_name(&v)
+                            ));
+                        }
+                        self.heap.grow_push_value(n, v)?;
                     }
                 }
             }
-            Ins::VecPushLit { arr, val } => {
-                let n = self.var_num(*arr);
-                let an = sym::name(*arr);
-                self.heap
-                    .vec_push(n, val.clone())
-                    .map_err(|e| format!("vec_push({an}, {val:?}): {e}"))?;
-            }
-            Ins::VecPop { dst, arr } => {
+            Ins::GrowPop { dst, arr } => {
                 let n = self.var_num(*arr);
                 let an = sym::name(*arr);
                 let d = self.var_num(*dst);
-                // Decide by element sort: pointer vecs pop as a ref, data
-                // vecs pop as a value.
                 let elem = self
                     .heap
                     .obj_of_var(n)
                     .and_then(|id| self.heap.array_elem_sort(id))
-                    .ok_or_else(|| format!("vec_pop({an}): {an} is not a vec"))?;
+                    .ok_or_else(|| format!("{an}.pop(): {an} is not a grow array"))?;
                 match elem {
                     FieldSort::Ptr(_) => {
                         self.heap
-                            .vec_pop_ref(n, d)
-                            .map_err(|e| format!("vec_pop({an}): {e}"))?;
+                            .grow_pop_ref(n, d)
+                            .map_err(|e| format!("{an}.pop(): {e}"))?;
                     }
                     _ => {
                         let v = self
                             .heap
-                            .vec_pop_value(n)
-                            .map_err(|e| format!("vec_pop({an}): {e}"))?;
+                            .grow_pop_value(n)
+                            .map_err(|e| format!("{an}.pop(): {e}"))?;
                         self.heap.set_value(d, v);
                     }
                 }
@@ -2814,32 +2834,6 @@ state 'start {
     }
 
     #[test]
-    fn vec_push_pop_runs() {
-        let acc = run_acc(
-            r#"state 'start {
-  rule start {
-    alloc(v, vec[int]);
-    call builtin vec_push(v, 10);
-    call builtin vec_push(v, 20);
-    x = 5;
-    call builtin vec_push(v, x);
-    n = len(v);
-    a = v[0];
-    b = v[1];
-    c = v[2];
-    acc = a; acc += b; acc += c; acc += n;
-    last = call builtin vec_pop(v);
-    acc += last;
-    drop(v);
-    goto(end, acc)
-  }
-}
-"#,
-        );
-        assert_eq!(acc, Value::Int(43)); // 10+20+5+3+5
-    }
-
-    #[test]
     fn link_star_guard_dispatches() {
         let acc = run_acc(
             r#"type Node = { next: @Node, val: int }
@@ -2863,5 +2857,66 @@ state 'check {
 "#,
         );
         assert_eq!(acc, Value::Int(42));
+    }
+
+    #[test]
+    fn grow_array_push_len_pop_runs() {
+        let acc = run_acc(
+            r#"state 'start {
+  rule start {
+    alloc(a, int[>..]);
+    a.push(10);
+    a.push(20);
+    x = 5;
+    a.push(x);
+    n = a.len;
+    v = a[0];
+    w = a[2];
+    acc = n; acc += v; acc += w;
+    a[1] = 7;
+    t = a[1]; acc += t;
+    drop(a);
+    alloc(s, int[>..<]);
+    s.push(4); s.push(6);
+    last = s.pop();
+    acc += last;
+    n2 = s.len;
+    acc += n2;
+    drop(s);
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        // 3 + 10 + 5 + 7 + 6 + 1 = 32
+        assert_eq!(acc, Value::Int(32));
+    }
+
+    #[test]
+    fn member_builtin_calls_run() {
+        let acc = run_acc(
+            r#"fn pos(x: int) -> int { ret x }
+state 'start {
+  rule start {
+    alloc(m, map['sym, int]);
+    m['a] = 3;
+    h = m.has('a);
+    m.remove('a);
+    n = m.len;
+    acc = n;
+    drop(m);
+    alloc(a, [int; 3]);
+    a[0] = 5; a[1] = 0; a[2] = 7;
+    f = fn pos;
+    out = a.filter(f);
+    c = out.count();
+    acc += c;
+    a.drop(); out.drop();
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(2));
     }
 }

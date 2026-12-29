@@ -612,6 +612,34 @@ pub fn builtin_call_op(
                 _ => unreachable!(),
             }
         }
+        B::ArrayPush => {
+            // a.push(src) or dst = a.push(src)
+            let arr = var(args);
+            let arg = match args.remove(0) {
+                Arg::Var(v) => Arg::Var(v),
+                Arg::Lit(v) => Arg::Lit(v),
+                other => panic!("push arg must be a var or literal, got {other:?}"),
+            };
+            Op::GrowPush {
+                arr,
+                arg,
+                dst: dst.clone(),
+            }
+        }
+        B::ArrayPop => {
+            // dst = a.pop(), or pop(dst, a)
+            let (d, arr) = if args.len() == 1 {
+                (
+                    dst.clone()
+                        .expect("pop needs a destination var: dst = a.pop()"),
+                    var(args),
+                )
+            } else {
+                (var(args), var(args))
+            };
+            let _ = dst;
+            Op::GrowPop { dst: d, arr }
+        }
         B::Add => {
             // add(rhs) with dst, or add(dst, rhs)
             let d = if args.len() == 1 {
@@ -625,29 +653,6 @@ pub fn builtin_call_op(
                 Arg::Var(src) => Op::AddVar(d, src),
                 other => panic!("add rhs must be a var or literal, got {other:?}"),
             }
-        }
-        B::VecPush => {
-            // vec_push(arr, src) — src var or literal
-            let arr = var(args);
-            match args.remove(0) {
-                Arg::Var(src) => Op::VecPush { arr, src },
-                Arg::Lit(v) => Op::VecPushLit { arr, val: v },
-                other => panic!("vec_push value must be a var or literal, got {other:?}"),
-            }
-        }
-        B::VecPop => {
-            // dst = call builtin vec_pop(arr), or vec_pop(dst, arr)
-            let (d, arr) = if args.len() == 1 {
-                (
-                    dst.clone()
-                        .expect("vec_pop needs a destination var: dst = call builtin vec_pop(arr)"),
-                    var(args),
-                )
-            } else {
-                (var(args), var(args))
-            };
-            let _ = dst;
-            Op::VecPop { dst: d, arr }
         }
     }
 }

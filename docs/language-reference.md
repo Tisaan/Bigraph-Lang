@@ -319,26 +319,42 @@ state 'start {
   rule). `map[K, V]` is not allowed as a custom-type field or array element sort
   (those require link-edge ownership rules of their own).
 
-### Resizable arrays — `vec[T]` (v0.2.5)
+### Goose-style resizable arrays — `T[>..]` / `T[>..<]` (v0.2.5)
 
-`alloc(v, vec[int])` / `alloc(v, vec[@Node])` allocates a **resizable array**
-whose length grows and shrinks at runtime. Indexing `v[i]` / `v[i] = x` works
-like fixed arrays but with a **dynamic** bound (out-of-range is a runtime
-error, not a compile error); `n = len(v)` is the live length.
+Following [Goose](https://github.com/aardappel/goose), a grow-only array is
+`int[>..]` / `Node[>..]` and a grow-shrink array is `int[>..<]`. Growth is
+**append-only and never moves existing slots**, so references into the array
+stay valid across later pushes. Indexing `v[i]` / `v[i] = x` has a dynamic
+bound (out-of-range is a runtime error); `n = len(v)` or `n = v.len` is the
+live length.
 
 ```lb
-alloc(v, vec[int]);
-call builtin vec_push(v, 10);      // literal
-x = 5; call builtin vec_push(v, x); // var
-n = len(v);                        // 2
-last = call builtin vec_pop(v);   // removes + returns the last element
+alloc(a, int[>..]);
+a.push(10);          // literal
+x = 5; a.push(x);    // var
+n = a.len;           // 2
+alloc(s, int[>..<]);
+s.push(4); s.push(6);
+last = s.pop();      // 6 — pop is only allowed on grow-shrink arrays
 ```
 
-- `vec_push(v, src)` appends (value sorts copy; `@T` elements join real link
-  edges, so a live pointer element blocks `drop(v)` — §2 exact-link rule).
-- `vec_pop` returns the last element — a **ref** for `vec[@T]`, a value
-  otherwise; popping an empty vec is a runtime error. `vec[T]` is an `own`
-  handle usable in `var`, fn params/returns and state signatures, like maps.
+- `a.push(v)` appends (value sorts copy; `@T` elements join real link edges,
+  so a live pointer element blocks `drop` on the source — §2 exact-link rule).
+  `dst = a.push(node)` on a `@T` array returns a **stable ref** to the new
+  element (Goose's growth-preserves-references guarantee).
+- `a.pop()` returns the last element — a **ref** for `@T` elements, a value
+  otherwise; `T[>..]` is grow-only and rejects `.pop()` statically.
+- `T[>..]` / `T[>..<]` are `own` handles usable in `var`, fn params/returns
+  and state signatures.
+
+### Builtins as member methods (v0.2.5)
+
+Every builtin is callable as a **member on its main argument**, replacing the
+`call builtin array_push(a, v)` style: `a.push(v)`, `a.pop()`, `a.filter(f)`,
+`a.find(f)`, `a.sort(c)`, `a.count()`, `a.len()` / `a.len`, `m.has(k)`,
+`m.remove(k)`, `m.map_filter(f)`, `m.map_find(f)`, `h.drop()`, `x.add(n)`.
+The `call builtin name(…)` and first-class `builtin name` surfaces remain
+unchanged — both lower to the same operations.
 
 ### Deeper link pattern — `link*(x, y)` (v0.2.5)
 
@@ -545,9 +561,9 @@ A variable may hold **only one sort** in its whole scope:
 | `n = len(a)` | array length |
 | `v = a[i]` / `a[i] = v` / `a[i] = null` | array read/write (int indices, matcher-enforced bounds) |
 | `v = m[k]` / `m[k] = v` / `m[k] = null` | map read/write/delete (`'sym` or `string` key, literal or var); `len(m)` gives the live entry count |
-| `alloc(v, vec[T])` / `call builtin vec_push(v, x)` / `dst = call builtin vec_pop(v)` | resizable array (v0.2.5): grow/shrink, `len(v)` live length, `v[i]` bounds-checked at runtime |
+| `alloc(v, T[>..])` / `alloc(v, T[>..<])` | Goose-style grow-only / grow-shrink array (v0.2.5): `v.push(x)`, `v.pop()`, `v.len`, dynamic-bounds `v[i]` |
+| `x.method(args)` | member-style builtin call (v0.2.5): `a.push(v)`, `a.filter(f)`, `m.has(k)`, `h.drop()`, … |
 | `when (link*(x, y)) =>` | deeper link pattern (v0.2.5): reachability guard — y's object reachable from x's via pointer fields |
-| `alloc(v, vec[T])` / `call builtin vec_push(v, x)` / `dst = call builtin vec_pop(v)` | resizable array (v0.2.5): grow/shrink, `len(v)` live length, `v[i]` bounds-checked at runtime |
 | `when (link*(x, y)) =>` | deeper link pattern (v0.2.5): reachability guard — y's object reachable from x's via pointer fields |
 | `v = b['f]` / `b["f"] = v` / `b['f] = null` | index-signature indexing on a custom type that declares `[key: 'sym]: V` / `[key: string]: V` (read/write/delete); named fields use dot syntax |
 | `call builtin map_has(m, k)` / `map_remove(m, k)` / `map_filter(m, pred)` / `map_find(m, pred)` | map membership, delete, and higher-order filter/find (§v0.2.5) |
@@ -639,11 +655,10 @@ enough even when the body handles `own` values and the loop is followed by
 | `examples/array-hof.lb` | **higher-order array built-ins**: `array_filter` / `array_find` / `array_sort` / `array_count` with `fn` callbacks + var-to-var guards (`a < b`); acc = 20 |
 | `examples/union-sig.lb` | **union types & function-signature types**: `int \| string` in vars/fields/arrays/fn returns, nominal `fn double(…) -> int` and structural `fn(int) -> int`; acc = 2 |
 | `examples/map-basics.lb` | **v0.2.5 maps**: `map['sym, int]` / `map[string, int]`, literal/var indexing, `len`, delete, `map_has`/`map_remove`/`map_filter`/`map_find`; acc = 19 |
-| `examples/vec-basics.lb` | **v0.2.5 vec**: `vec[int]` push/pop/len/index; acc = 45 |
-| `examples/vec-ptr.lb` | **v0.2.5 vec[@Node]**: pointer elements join links (drop blocked until popped); acc = 4 |
+| `examples/grow-array.lb` | **v0.2.5 Goose grow arrays**: `int[>..]` / `int[>..<]`, `.push()`, `.pop()`, `.len`, indexing; acc = 35 |
+| `examples/grow-array-ptr.lb` | **v0.2.5 `Node[>..]`**: pointer elements + stable ref from `.push()`; acc = 2 |
+| `examples/method-calls.lb` | **v0.2.5 member builtins**: `m.has`, `m.remove`, `a.filter`, `a.count`, `a.drop`; acc = 2 |
 | `examples/linkstar.lb` | **v0.2.5 link\*(a, b)**: reachability guard dispatches on the pointer graph; v = 42 |
-| `examples/vec-basics.lb` | **v0.2.5 vec**: `vec[int]` push/pop/len/index; acc = 45 |
-| `examples/vec-ptr.lb` | **v0.2.5 vec[@Node]**: pointer elements join links (drop blocked until popped); acc = 4 |
 | `examples/linkstar.lb` | **v0.2.5 link\*(a, b)**: reachability guard dispatches on the pointer graph; v = 42 |
 | `examples/custom-index.lb` | **v0.2.5 index signatures**: `type Box = { next: @Box, [key: 'sym]: int }` — `b['val]` reads/writes index-signature entries (not named fields); `StrBox` with `[key: string]: int`; acc = 11 |
 | `examples/bad-drop-borrow.lb` | **rejected**: drop with live borrow (static + runtime) |
@@ -686,8 +701,8 @@ enough even when the body handles `own` values and the loop is followed by
 | `examples/bad-fn-signature.lb` | **rejected statically**: assigning `fn other` to a nominal `fn double(…) -> int` type |
 | `examples/bad-map-key.lb` | **rejected statically (v0.2.5)**: `'a` (sym) key used on `map[string, int]` |
 | `examples/bad-map-value.lb` | **rejected statically (v0.2.5)**: `bool` value written into `map['sym, int]` |
-| `examples/bad-vec-pop-empty.lb` | **runtime error (v0.2.5)**: `vec_pop` on an empty vec |
-| `examples/bad-vec-pop-empty.lb` | **runtime error (v0.2.5)**: `vec_pop` on an empty vec |
+| `examples/bad-grow-only-pop.lb` | **rejected statically (v0.2.5)**: `.pop()` on grow-only `int[>..]` |
+| `examples/bad-grow-ptr-drop.lb` | **rejected statically (v0.2.5)**: `drop` blocked by a pointer element still joined to a grow array slot |
 | `examples/bad-custom-index-field.lb` | **rejected statically (v0.2.5)**: `Box` declares no index signature, so `b['val]` is rejected even though `val` is a named field — use dot syntax `b.val` |
 
 ## Architecture

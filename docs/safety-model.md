@@ -189,9 +189,10 @@ validated against the signature's key and value sorts and reuses the map
 entry rules — pointer values join real link edges, so a live entry blocks
 `drop(b)` until removed (`b[k] = null`), exactly like maps.
 
-Resizable arrays (`vec[T]`) reuse the same link-edge discipline: a pointer
-element is a `Field` port on the target's link, so a live element blocks
-`drop(v)` until popped (§2). The deeper link pattern `link*(x, y)` is pure
+Goose-style grow arrays (`T[>..]` / `T[>..<]`) reuse the same link-edge
+discipline: a pointer element is a `Field` port on the target's link, so a
+live element blocks `drop` (§2). Growth never moves slots, so refs returned by
+`a.push(node)` stay valid across pushes. The deeper link pattern `link*(x, y)` is pure
 reachability over those edges — structural, never SMT. Numeric grades
 (`[h: 2]`) are exact-count assertions checked against the {0,1,ω} lattice.
 

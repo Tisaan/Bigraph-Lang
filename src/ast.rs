@@ -222,9 +222,11 @@ pub enum Type {
     Fn(FnSigType),
     /// `map[K, V]` — K is `'sym` or `string`.
     Map(Box<Type>, Box<Type>),
-    /// Resizable array `vec[T]` (v0.2.5): grows with `push`, shrinks with
-    /// `pop`; `len(v)` is dynamic, indices are bounds-checked at runtime.
-    Vec(Box<Type>),
+    /// Goose-style grow-only `T[>..]` or grow-shrink `T[>..<]` (v0.2.5).
+    /// Growth never moves existing slots, so references into it stay stable.
+    Grow(Box<Type>, bool), // bool = shrinkable (`>..<`)
+    /// Named custom type used as a type expression (e.g. `Node[>..]`).
+    Named(String),
     Union(Vec<Type>),
 }
 
@@ -249,7 +251,9 @@ impl Type {
             Type::Array(elem, n) => format!("[{}, {n}]", elem.name()),
             Type::Fn(sig) => sig.name(),
             Type::Map(k, v) => format!("map[{}, {}]", k.name(), v.name()),
-            Type::Vec(e) => format!("vec[{}]", e.name()),
+            Type::Grow(e, false) => format!("{}[>..]", e.name()),
+            Type::Grow(e, true) => format!("{}[>..<]", e.name()),
+            Type::Named(n) => n.clone(),
             Type::Union(ts) => ts.iter().map(|t| t.name()).collect::<Vec<_>>().join(" | "),
         }
     }
@@ -261,7 +265,7 @@ impl Type {
         match self {
             Type::Prim(s) => Ok((Sort::kind_of(*s), Some(*s))),
             Type::Handle(k, _) => Ok((*k, None)),
-            Type::Array(..) | Type::Vec(_) => Ok((VarKind::Own, None)),
+            Type::Array(..) | Type::Grow(_, _) | Type::Named(_) => Ok((VarKind::Own, None)),
             Type::Fn(_) => Ok((VarKind::Fn, Some(Sort::Fn))),
             Type::Map(_, _) => Ok((VarKind::Own, None)),
             Type::Union(ts) => {
@@ -313,6 +317,11 @@ impl Type {
                 Err("bare handle kind (own/ref) is not a field sort — use @TypeName".into())
             }
             Type::Array(elem, n) => Ok(FieldSort::Array(Box::new(elem.to_field_sort()?), *n)),
+            Type::Grow(e, shrink) => Ok(FieldSort::Grow(
+                Box::new(e.to_field_sort()?),
+                *shrink,
+            )),
+            Type::Named(n) => Ok(FieldSort::Ptr(n.clone())),
             Type::Fn(sig) => Ok(FieldSort::Fn(sig.clone())),
             // Maps are owning handles, like `own`/`ref`: declare them in
             // `var`, fn params/returns or state signatures, not as data fields
@@ -320,7 +329,6 @@ impl Type {
             Type::Map(_, _) => Err(
                 "map[K, V] is an owning handle type — use it in `var`, fn params/returns or state signatures, not as a field/array element sort".into()
             ),
-            Type::Vec(elem) => Ok(FieldSort::Vec(Box::new(elem.to_field_sort()?))),
             Type::Union(ts) => Ok(FieldSort::Union(
                 ts.iter()
                     .map(Type::to_field_sort)
@@ -546,8 +554,8 @@ pub enum FieldSort {
     Ptr(String),
     /// Fixed-size array of an element sort (`[int; 4]`, `[@T; 8]`).
     Array(Box<FieldSort>, usize),
-    /// Resizable array of an element sort (`vec[int]`, `vec[@T]`).
-    Vec(Box<FieldSort>),
+    /// Goose-style resizable array element sort (`int[>..]`, `Node[>..<]`).
+    Grow(Box<FieldSort>, bool), // bool = shrinkable
     /// Union type (`int | string`, `@A | @B`, …): a value fits when it fits
     /// at least one member.
     Union(Vec<FieldSort>),
@@ -576,7 +584,8 @@ impl FieldSort {
             FieldSort::Sym => "sym".into(),
             FieldSort::Ptr(t) => format!("@{t}"),
             FieldSort::Array(elem, n) => format!("[{}, {n}]", elem.name()),
-            FieldSort::Vec(elem) => format!("vec[{}]", elem.name()),
+            FieldSort::Grow(elem, false) => format!("{}[>..]", elem.name()),
+            FieldSort::Grow(elem, true) => format!("{}[>..<]", elem.name()),
             FieldSort::Union(ts) => ts.iter().map(|t| t.name()).collect::<Vec<_>>().join(" | "),
             FieldSort::Fn(sig) => sig.name(),
         }
@@ -935,19 +944,21 @@ pub enum Op {
     /// can tell constructor allocs from product-type allocs.)
     AllocTypedCtor(String, String),
     AllocArray(String, FieldSort), // alloc(x, [T; n]) — fixed-size array
-    AllocVec(String, FieldSort),   // alloc(x, vec[T]) — resizable array (v0.2.5)
-    VecPush {
+    /// `alloc(x, T[>..])` / `alloc(x, T[>..<])` — Goose-style grow-only or
+    /// grow-shrink array (v0.2.5).
+    AllocGrow(String, FieldSort),
+    /// `a.push(v)` / `dst = a.push(v)` — append a value or var; on `@T`
+    /// elements `dst` binds a stable ref to the new element (Goose §growth).
+    GrowPush {
         arr: String,
-        src: String,
-    }, // call builtin vec_push(a, v)
-    VecPushLit {
-        arr: String,
-        val: Value,
-    }, // call builtin vec_push(a, lit)
-    VecPop {
+        arg: Arg,
+        dst: Option<String>,
+    },
+    /// `dst = a.pop()` — pop the last element (grow-shrink arrays only).
+    GrowPop {
         dst: String,
         arr: String,
-    }, // dst = call builtin vec_pop(a)
+    },
     ArrayRead {
         dst: String,
         arr: String,

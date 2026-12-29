@@ -10,7 +10,7 @@
 - Union and function signature type
 ## 0.2.5
 - Map
-- resizable array (vec[T], vec_push/vec_pop)
+- resizable array (Goose-style T[>..] / T[>..<], a.push/a.pop, member builtins)
 - index signature
 - numeric grade (R5, [h: n])
 - Deeper link pattern (link*(x, y))

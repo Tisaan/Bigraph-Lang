@@ -426,7 +426,7 @@ fn transfer(program: &Program, effects: &[Op], facts: &mut Facts) -> Transfer {
             | Op::AllocTyped(v, _)
             | Op::AllocTypedCtor(v, _)
             | Op::AllocArray(v, _)
-            | Op::AllocVec(v, _)
+            | Op::AllocGrow(v, _)
             | Op::AllocMap(v, _, _)
             | Op::Drop(v) => {
                 facts.lit.remove(v);
@@ -435,20 +435,22 @@ fn transfer(program: &Program, effects: &[Op], facts: &mut Facts) -> Transfer {
             | Op::ArrayRead { dst, .. }
             | Op::ArrayFilter { dst, .. }
             | Op::ArrayFind { dst, .. }
+            | Op::GrowPop { dst, .. }
             | Op::ArraySort { dst, .. }
             | Op::ArrayCount { dst, .. }
             | Op::MapHas { dst, .. }
-            | Op::MapFind { dst, .. }
-            | Op::VecPop { dst, .. } => {
+            | Op::MapFind { dst, .. } => {
                 facts.lit.remove(dst);
             }
-            Op::ArrayWrite { .. }
+            Op::GrowPush { dst: Some(d), .. } => {
+                facts.lit.remove(d);
+            }
+            Op::GrowPush { dst: None, .. }
+            | Op::ArrayWrite { .. }
             | Op::ArrayWriteLit { .. }
             | Op::ArrayWriteNull { .. }
             | Op::MapRemove { .. }
-            | Op::MapFilter { .. }
-            | Op::VecPush { .. }
-            | Op::VecPushLit { .. } => {}
+            | Op::MapFilter { .. } => {}
             // indirect control flow / calls without a static target carry no
             // facts; field writes don't change scalar literal facts.
             Op::Ret(_)

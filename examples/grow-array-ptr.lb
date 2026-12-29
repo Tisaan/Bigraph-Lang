@@ -1,0 +1,22 @@
+// POSITIVE (v0.2.5): pointer elements in a Goose grow-only array;
+// `r = a.push(node)` returns a stable ref to the new element, and growth
+// never moves existing slots (Goose's reference-stability guarantee).
+// The §2 exact-link drop rule blocks dropping nodes still in the array.
+
+type Node = { next: @Node, val: int }
+
+state 'start {
+  rule start {
+    alloc(a, Node[>..]);
+    alloc(p, Node);
+    p.val = 10;
+    r = a.push(p);
+    alloc(q, Node);
+    q.val = 20;
+    a.push(q);
+    n = a.len;
+    acc = n;
+    goto(end, acc)
+  }
+
+}

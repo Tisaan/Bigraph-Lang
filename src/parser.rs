@@ -790,11 +790,30 @@ impl Parser {
             self.next();
             arms.push(self.parse_type_arm()?);
         }
-        Ok(if arms.len() == 1 {
+        let t = if arms.len() == 1 {
             arms.pop().unwrap()
         } else {
             Type::Union(arms)
-        })
+        };
+        // Goose-style postfix: T[>..] (grow-only) / T[>..<] (grow-shrink)
+        if matches!(self.peek(), Tok::Punct('['))
+            && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct('>')))
+        {
+            self.next(); // '['
+            self.next(); // '>'
+            self.eat_punct('.')?;
+            self.eat_punct('.')?;
+            let shrink = if matches!(self.peek(), Tok::Punct('<')) {
+                self.next();
+                true
+            } else {
+                false
+            };
+            self.eat_punct(']')?;
+            Ok(Type::Grow(Box::new(t), shrink))
+        } else {
+            Ok(t)
+        }
     }
 
     fn parse_type_arm(&mut self) -> PResult<Type> {
@@ -821,19 +840,13 @@ impl Parser {
                 let key = self.parse_type()?;
                 if !matches!(key, Type::Prim(Sort::Sym | Sort::Str)) {
                     return Err(self.err(
-                        "map key must be 'sym or string — e.g. map['sym, int] or map[string, int]"
+                        "map key must be 'sym or string — e.g. map['sym, int] or map[string, int]",
                     ));
                 }
                 self.eat_punct(',')?;
                 let val = self.parse_type()?;
                 self.eat_punct(']')?;
                 Ok(Type::Map(Box::new(key), Box::new(val)))
-            }
-            Tok::Ident(s) if s == "vec" && matches!(self.peek(), Tok::Punct('[')) => {
-                self.next(); // '['
-                let elem = self.parse_type()?;
-                self.eat_punct(']')?;
-                Ok(Type::Vec(Box::new(elem)))
             }
             Tok::Ident(s) => match s.as_str() {
                 "int" => Ok(Type::Prim(Sort::Int)),
@@ -846,14 +859,9 @@ impl Parser {
                     &loc,
                     "unit is only allowed as a function return type (`-> unit`)",
                 )),
-                other => Err(self.err(format!(
-                    "unknown type '{other}' — expected int, float, string, bool, sym, label, const, own, ref, @T, [T; n], fn(T, …) -> T or fn name(…) -> T"
-                ))),
+                other => Ok(Type::Named(other.to_string())),
             },
-            t => Err(self.err_at(
-                &loc,
-                format!("expected a type, got {}", tok_desc(&t)),
-            )),
+            t => Err(self.err_at(&loc, format!("expected a type, got {}", tok_desc(&t)))),
         }
     }
 
@@ -1558,6 +1566,95 @@ impl Parser {
         Ok(ops)
     }
 
+    /// Is the upcoming token sequence `.method(` (a member-style builtin call)?
+    fn is_method_call(&self) -> bool {
+        matches!(self.peek(), Tok::Punct('.'))
+            && matches!(
+                self.toks.get(self.pos + 1),
+                Some(Tok::Ident(_) | Tok::Kw("drop") | Tok::Kw("len"))
+            )
+            && matches!(self.toks.get(self.pos + 2), Some(Tok::Punct('(')))
+    }
+
+    /// Lower `recv.method(args)` (with optional `dst =`) into the corresponding
+    /// historical op via the builtin registry. Every builtin is callable as a
+    /// member on its main argument, e.g. `a.push(v)`, `a.pop()`, `m.has(k)`,
+    /// `a.filter(f)`, `h.drop()`, `n = a.len()`.
+    fn parse_method_call(&mut self, recv: String, dst: Option<String>) -> PResult<Op> {
+        self.eat_punct('.')?;
+        let loc = self.loc();
+        let method = match self.next() {
+            Tok::Ident(m) => m,
+            Tok::Kw("drop") => "drop".to_string(),
+            Tok::Kw("len") => "len".to_string(),
+            t => {
+                return Err(self.err_at(
+                    &loc,
+                    format!("expected a method name after '.', got {}", tok_desc(&t)),
+                ));
+            }
+        };
+        self.eat_punct('(')?;
+        let mut args = Vec::new();
+        if !matches!(self.peek(), Tok::Punct(')')) {
+            loop {
+                args.push(self.parse_arg()?);
+                if matches!(self.peek(), Tok::Punct(',')) {
+                    self.next();
+                } else {
+                    break;
+                }
+            }
+        }
+        self.eat_punct(')')?;
+        let mut all = vec![Arg::Var(recv.clone())];
+        all.extend(args);
+        // `x.add(n)` / `x.add(y)` — add to a numeric var directly
+        if method == "add" && dst.is_none() && all.len() == 2 {
+            let rest = all.remove(1);
+            return Ok(match rest {
+                Arg::Lit(v) => Op::Add(recv, v),
+                Arg::Var(src) => Op::AddVar(recv, src),
+                _ => {
+                    return Err(
+                        self.err_at(&loc, "add argument must be a number or var".to_string())
+                    );
+                }
+            });
+        }
+        // Short member-style aliases for map operations: `m.has(k)` etc.
+        let b = match method.as_str() {
+            "has" => Some(crate::builtins::Builtin::MapHas),
+            "remove" => Some(crate::builtins::Builtin::MapRemove),
+            "filter" => Some(crate::builtins::Builtin::ArrayFilter),
+            "find" => Some(crate::builtins::Builtin::ArrayFind),
+            "sort" => Some(crate::builtins::Builtin::ArraySort),
+            "count" => Some(crate::builtins::Builtin::ArrayCount),
+            "len" => Some(crate::builtins::Builtin::Len),
+            _ => crate::builtins::Builtin::lookup(&method),
+        };
+        let Some(b) = b else {
+            return Err(self.err_at(
+                &loc,
+                format!(
+                    "unknown builtin method '{method}' — known methods: {}",
+                    crate::builtins::Builtin::ALL
+                        .iter()
+                        .map(|b| b.name())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            ));
+        };
+        if matches!(b, crate::builtins::Builtin::Alloc) {
+            return Err(self.err_at(
+                &loc,
+                "alloc is not a method — write `alloc(x, T)`".to_string(),
+            ));
+        }
+        Ok(crate::sugar::builtin_call_op(b, &mut all, dst))
+    }
+
     fn parse_op(&mut self) -> PResult<Op> {
         match self.peek().clone() {
             Tok::Kw("if") => {
@@ -1730,8 +1827,11 @@ impl Parser {
                 let v = self.ident()?;
                 self.eat_punct(',')?;
                 if matches!(self.peek(), Tok::Punct('['))
-                    || (matches!(self.peek(), Tok::Ident(s) if s == "map" || s == "vec")
+                    || (matches!(self.peek(), Tok::Ident(s) if s == "map")
                         && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct('['))))
+                    || (matches!(self.peek(), Tok::Ident(_))
+                        && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct('[')))
+                        && matches!(self.toks.get(self.pos + 2), Some(Tok::Punct('>'))))
                 {
                     let typ = self.parse_type()?;
                     self.eat_punct(')')?;
@@ -1741,10 +1841,9 @@ impl Parser {
                             k.to_field_sort().map_err(|e| self.err(e))?,
                             val.to_field_sort().map_err(|e| self.err(e))?,
                         ),
-                        Type::Vec(e) => Op::AllocVec(
-                            v,
-                            FieldSort::Vec(Box::new(e.to_field_sort().map_err(|e| self.err(e))?)),
-                        ),
+                        Type::Grow(..) => {
+                            Op::AllocGrow(v, typ.to_field_sort().map_err(|e| self.err(e))?)
+                        }
                         other => Op::AllocArray(v, other.to_field_sort().map_err(|e| self.err(e))?),
                     });
                 }
@@ -1810,6 +1909,12 @@ impl Parser {
             }
             Tok::Ident(dst) => {
                 self.next();
+                // member-style builtin call: a.push(v), h.drop(), ...
+                if self.is_method_call() {
+                    return self.parse_method_call(dst, None);
+                }
+                // Goose-style length property: `n = a.len` handled in the '=' arm;
+                // here a bare `a.len` is not a statement.
                 // array write: dst[i] = value | srcvar | null
                 if matches!(self.peek(), Tok::Punct('[')) {
                     let idx = self.parse_index()?;
@@ -1854,6 +1959,30 @@ impl Parser {
                         // dst = src.field  |  dst = move src[|.path]  |  dst = literal
                         let loc = self.loc();
                         match self.peek().clone() {
+                            Tok::Ident(recv) => {
+                                self.next();
+                                if self.is_method_call() {
+                                    return self.parse_method_call(recv, Some(dst));
+                                }
+                                if matches!(self.peek(), Tok::Punct('.'))
+                                    && matches!(self.toks.get(self.pos + 1), Some(Tok::Kw("len")))
+                                    && !matches!(self.toks.get(self.pos + 2), Some(Tok::Punct('(')))
+                                {
+                                    self.next(); // '.'
+                                    self.next(); // 'len'
+                                    return Ok(Op::ArrayLen { dst, arr: recv });
+                                }
+                                if matches!(self.peek(), Tok::Punct('[')) {
+                                    let idx = self.parse_index()?;
+                                    return Ok(Op::ArrayRead { dst, arr: recv, idx });
+                                } else if matches!(self.peek(), Tok::Punct('.')) {
+                                    let f = self.parse_path_tail()?;
+                                    return Ok(Op::Read(dst, recv, f));
+                                }
+                                // plain `dst = src` is a VALUE copy, not an
+                                // ownership move — `move` is only for own handles.
+                                Ok(Op::Copy(dst, recv))
+                            }
                             Tok::Kw("call") => {
                                 self.next();
                                 let (indirect, name, args) = self.parse_call_tail()?;
@@ -1914,24 +2043,6 @@ impl Parser {
                                 let arr = self.ident()?;
                                 self.eat_punct(')')?;
                                 Ok(Op::ArrayLen { dst, arr })
-                            }
-                            Tok::Ident(src) => {
-                                self.next();
-                                // dst = src | dst = src.field.path | dst = src[i]
-                                if matches!(self.peek(), Tok::Punct('[')) {
-                                    let idx = self.parse_index()?;
-                                    Ok(Op::ArrayRead { dst, arr: src, idx })
-                                } else if matches!(self.peek(), Tok::Punct('.')) {
-                                    let f = self.parse_path_tail()?;
-                                    Ok(Op::Read(dst, src, f))
-                                } else {
-                                    // plain `dst = src` is a VALUE copy, not an
-                                    // ownership move — `move` is only for own
-                                    // handles (the checker rejects Move on const
-                                    // vars). §9.9: builtin move lowers to Copy for
-                                    // value vars.
-                                    Ok(Op::Copy(dst, src))
-                                }
                             }
                             Tok::Punct('&') => {
                                 // dst = &src — sugar for borrow(dst, src)

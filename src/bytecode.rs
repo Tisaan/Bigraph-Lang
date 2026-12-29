@@ -46,16 +46,13 @@ pub enum Ins {
     AllocTyped(u32, String), // var, type name (type names stay strings: few, and used for diagnostics)
     AllocTypedCtor(u32, String), // var, ctor name
     AllocArray(u32, FieldSort), // var, [T; n]
-    AllocVec(u32, FieldSort), // var, vec[T] (v0.2.5)
-    VecPush {
+    AllocGrow(u32, FieldSort), // var, T[>..] / T[>..<]
+    GrowPush {
         arr: u32,
-        src: u32,
+        arg: ArgI,
+        dst: Option<u32>,
     },
-    VecPushLit {
-        arr: u32,
-        val: Value,
-    },
-    VecPop {
+    GrowPop {
         dst: u32,
         arr: u32,
     },
@@ -228,6 +225,24 @@ fn lower_guard(g: &Guard, pool: &mut Vec<Atom>, low: &mut Lower) -> usize {
     i
 }
 
+fn lower_arg(a: &Arg, low: &mut Lower) -> ArgI {
+    match a {
+        Arg::Var(v) => ArgI::Var(low.var(v)),
+        Arg::Lit(v) => ArgI::Lit(v.clone()),
+        Arg::All => ArgI::All,
+        Arg::SameAsEntry => ArgI::SameAsEntry,
+    }
+}
+
+fn arg_of(a: &ArgI) -> Arg {
+    match a {
+        ArgI::Var(v) => Arg::Var(sym::name(*v)),
+        ArgI::Lit(v) => Arg::Lit(v.clone()),
+        ArgI::All => Arg::All,
+        ArgI::SameAsEntry => Arg::SameAsEntry,
+    }
+}
+
 fn lower_args(args: &[Arg], low: &mut Lower) -> Vec<ArgI> {
     args.iter()
         .map(|a| match a {
@@ -280,16 +295,13 @@ fn lower_op(op: &Op, low: &mut Lower) -> Ins {
         Op::AllocTyped(v, t) => Ins::AllocTyped(low.var(v), t.clone()),
         Op::AllocTypedCtor(v, c) => Ins::AllocTypedCtor(low.var(v), c.clone()),
         Op::AllocArray(v, s) => Ins::AllocArray(low.var(v), s.clone()),
-        Op::AllocVec(v, s) => Ins::AllocVec(low.var(v), s.clone()),
-        Op::VecPush { arr, src } => Ins::VecPush {
+        Op::AllocGrow(v, s) => Ins::AllocGrow(low.var(v), s.clone()),
+        Op::GrowPush { arr, arg, dst } => Ins::GrowPush {
             arr: low.var(arr),
-            src: low.var(src),
+            arg: lower_arg(arg, low),
+            dst: dst.as_deref().map(|d| low.var(d)),
         },
-        Op::VecPushLit { arr, val } => Ins::VecPushLit {
-            arr: low.var(arr),
-            val: val.clone(),
-        },
-        Op::VecPop { dst, arr } => Ins::VecPop {
+        Op::GrowPop { dst, arr } => Ins::GrowPop {
             dst: low.var(dst),
             arr: low.var(arr),
         },
@@ -489,16 +501,13 @@ pub fn op_to_ast(i: &Ins) -> Op {
         Ins::AllocTyped(v, t) => Op::AllocTyped(sym::name(*v), t.clone()),
         Ins::AllocTypedCtor(v, c) => Op::AllocTypedCtor(sym::name(*v), c.clone()),
         Ins::AllocArray(v, s) => Op::AllocArray(sym::name(*v), s.clone()),
-        Ins::AllocVec(v, s) => Op::AllocVec(sym::name(*v), s.clone()),
-        Ins::VecPush { arr, src } => Op::VecPush {
+        Ins::AllocGrow(v, s) => Op::AllocGrow(sym::name(*v), s.clone()),
+        Ins::GrowPush { arr, arg, dst } => Op::GrowPush {
             arr: sym::name(*arr),
-            src: sym::name(*src),
+            arg: arg_of(arg),
+            dst: dst.map(sym::name),
         },
-        Ins::VecPushLit { arr, val } => Op::VecPushLit {
-            arr: sym::name(*arr),
-            val: val.clone(),
-        },
-        Ins::VecPop { dst, arr } => Op::VecPop {
+        Ins::GrowPop { dst, arr } => Op::GrowPop {
             dst: sym::name(*dst),
             arr: sym::name(*arr),
         },

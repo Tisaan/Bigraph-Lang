@@ -1,0 +1,31 @@
+// POSITIVE (v0.2.5): Goose-style grow-only array `int[>..]` and grow-shrink
+// `int[>..<]`, with member-style builtin calls `a.push(v)` / `a.pop()`.
+
+state 'start {
+  rule start {
+    alloc(a, int[>..]);
+    a.push(10);
+    a.push(20);
+    x = 5;
+    a.push(x);
+    n = a.len;              // 3 (property form of len)
+    m = len(a);             // 3
+    v = a[0];               // 10
+    w = a[2];               // 5
+    acc = v; acc += w; acc += n; acc += m;   // 10 + 5 + 3 + 3 = 21
+    a[1] = 7;
+    t = a[1]; acc += t;     // 28
+    drop(a);
+
+    alloc(s, int[>..<]);
+    s.push(4);
+    s.push(6);
+    last = s.pop();         // 6
+    acc += last;            // 34
+    n2 = s.len;             // 1
+    acc += n2;              // 35
+    drop(s);
+    goto(end, acc)
+  }
+
+}
