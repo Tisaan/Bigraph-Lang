@@ -456,10 +456,16 @@ impl Program {
     /// overridden/extended by the type's own declarations. Order: base fields
     /// first, then new own fields.
     /// Effective index signature of a product type (inherited from base if
-    /// the type doesn't declare its own).
+    /// the type doesn't declare its own). The extends chain is bounded:
+    /// the checker rejects cycles, this is a defensive guard.
     pub fn index_sig_of(&self, name: &str) -> Option<(FieldSort, FieldSort)> {
         let mut cur = Some(name);
+        let mut hops = 0;
         while let Some(n) = cur {
+            hops += 1;
+            if hops > self.types.len() + 1 {
+                return None; // defensive: extends cycles are rejected by the checker
+            }
             let td = self.type_decl(n)?;
             if let Some(sig) = &td.index_sig {
                 return Some((sig.key_sort.clone(), sig.value_sort.clone()));
@@ -470,11 +476,18 @@ impl Program {
     }
 
     pub fn effective_fields(&self, name: &str) -> Vec<(String, FieldSort)> {
+        self.effective_fields_bounded(name, 0)
+    }
+
+    fn effective_fields_bounded(&self, name: &str, depth: usize) -> Vec<(String, FieldSort)> {
+        if depth > self.types.len() + 1 {
+            return Vec::new(); // defensive: extends cycles are rejected by the checker
+        }
         let Some(td) = self.type_decl(name) else {
             return Vec::new();
         };
         let mut out: Vec<(String, FieldSort)> = match &td.extends {
-            Some(base) => self.effective_fields(base),
+            Some(base) => self.effective_fields_bounded(base, depth + 1),
             None => Vec::new(),
         };
         for (f, s) in &td.fields {
