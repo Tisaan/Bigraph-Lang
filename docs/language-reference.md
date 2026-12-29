@@ -354,7 +354,11 @@ Every builtin is callable as a **member on its main argument**, replacing the
 `a.find(f)`, `a.sort(c)`, `a.count()`, `a.len()` / `a.len`, `m.has(k)`,
 `m.remove(k)`, `m.map_filter(f)`, `m.map_find(f)`, `h.drop()`, `x.add(n)`.
 The `call builtin name(…)` and first-class `builtin name` surfaces remain
-unchanged — both lower to the same operations.
+unchanged — both lower to the same operations. All built-in call sites are
+checked uniformly against dependent signatures (`Builtin::call_sig`):
+parameter types such as `ReceiverKey` and `ReceiverElem` are resolved from
+the receiver container, so method calls, `call builtin …` and `call *op`
+agree on key/element sorts and §2 link effects.
 
 ### Deeper link pattern — `link*(x, y)` (v0.2.5)
 

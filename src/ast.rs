@@ -1068,3 +1068,96 @@ pub enum Op {
         arms: Vec<(Option<String>, Vec<Op>)>, // None = wildcard `_` arm
     },
 }
+
+impl Op {
+    /// Canonical built-in call form of a lowered op: `(builtin, args, dst)`.
+    /// Used by the checker to validate all built-in calls uniformly against
+    /// `Builtin::call_sig`. Returns `None` for ops that have no built-in
+    /// surface (control flow, declarations, ownership-only moves).
+    pub fn builtin_form(&self) -> Option<(crate::builtins::Builtin, Vec<Arg>, Option<String>)> {
+        use crate::builtins::Builtin as B;
+        let v = |s: &str| Arg::Var(s.to_string());
+        let lit = |x: Value| Arg::Lit(x);
+        let idx = |i: &Index| match i {
+            Index::Var(s) => v(s),
+            Index::Lit(n) => lit(Value::Int(*n)),
+            Index::Sym(s) => lit(Value::Sym(s.clone())),
+            Index::Str(s) => lit(Value::Str(s.clone())),
+        };
+        Some(match self {
+            Op::AllocTyped(x, t) => (B::Alloc, vec![v(x), lit(Value::Sym(t.clone()))], None),
+            Op::Alloc2(x, fs) => (B::Alloc, vec![v(x), lit(Value::Str(fs.join(",")))], None),
+            Op::AllocArray(x, sort) | Op::AllocGrow(x, sort) => {
+                (B::Alloc, vec![v(x), lit(Value::Str(sort.name()))], None)
+            }
+            Op::AllocMap(x, k, val) => (
+                B::Alloc,
+                vec![
+                    v(x),
+                    lit(Value::Str(format!("map[{}, {}]", k.name(), val.name()))),
+                ],
+                None,
+            ),
+            Op::Borrow(y, x) => (B::Borrow, vec![v(x)], Some(y.clone())),
+            Op::Read(d, x, path) => (
+                B::Read,
+                vec![v(x), lit(Value::Sym(path.clone()))],
+                Some(d.clone()),
+            ),
+            Op::Write(x, path, src) => (
+                B::Write,
+                vec![v(x), lit(Value::Sym(path.clone())), v(src)],
+                None,
+            ),
+            Op::WriteLit(x, path, val) => (
+                B::Write,
+                vec![v(x), lit(Value::Sym(path.clone())), lit(val.clone())],
+                None,
+            ),
+            Op::WriteNull(x, path) => (
+                B::WriteNull,
+                vec![v(x), lit(Value::Sym(path.clone()))],
+                None,
+            ),
+            Op::Drop(x) => (B::Drop, vec![v(x)], None),
+            Op::ArrayLen { dst, arr } => (B::Len, vec![v(arr)], Some(dst.clone())),
+            Op::ArrayRead { dst, arr, idx: i } => {
+                (B::ArrayRead, vec![v(arr), idx(i)], Some(dst.clone()))
+            }
+            Op::ArrayWrite { arr, idx: i, src } => {
+                (B::ArrayWrite, vec![v(arr), idx(i), v(src)], None)
+            }
+            Op::ArrayWriteLit { arr, idx: i, val } => {
+                (B::ArrayWrite, vec![v(arr), idx(i), lit(val.clone())], None)
+            }
+            Op::ArrayWriteNull { arr, idx: i } => {
+                (B::ArrayWrite, vec![v(arr), idx(i), lit(Value::Null)], None)
+            }
+            Op::ArrayFilter { dst, arr, pred } => {
+                (B::ArrayFilter, vec![v(arr), v(pred)], Some(dst.clone()))
+            }
+            Op::ArraySort { dst, arr, cmp } => {
+                (B::ArraySort, vec![v(arr), v(cmp)], Some(dst.clone()))
+            }
+            Op::ArrayFind { dst, arr, pred } => {
+                (B::ArrayFind, vec![v(arr), v(pred)], Some(dst.clone()))
+            }
+            Op::ArrayCount { dst, arr } => (B::ArrayCount, vec![v(arr)], Some(dst.clone())),
+            Op::MapHas { dst, map, key } => (B::MapHas, vec![v(map), idx(key)], Some(dst.clone())),
+            Op::MapRemove { map, key } => (B::MapRemove, vec![v(map), idx(key)], None),
+            Op::MapFilter { dst, map, pred } => {
+                (B::MapFilter, vec![v(map), v(pred)], Some(dst.clone()))
+            }
+            Op::MapFind { dst, map, pred } => {
+                (B::MapFind, vec![v(map), v(pred)], Some(dst.clone()))
+            }
+            Op::Add(x, val) => (B::Add, vec![v(x), lit(val.clone())], None),
+            Op::AddVar(x, src) => (B::Add, vec![v(x), v(src)], None),
+            Op::GrowPush { arr, arg, dst } => {
+                (B::ArrayPush, vec![v(arr), arg.clone()], dst.clone())
+            }
+            Op::GrowPop { dst, arr } => (B::ArrayPop, vec![v(arr)], Some(dst.clone())),
+            _ => return None,
+        })
+    }
+}

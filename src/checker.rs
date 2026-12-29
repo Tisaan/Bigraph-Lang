@@ -260,87 +260,348 @@ impl Summary {
         Ok(())
     }
 
-    /// Validate a value being written into a map / index-signature entry with
-    /// value sort `val`.
-    pub fn check_map_value(
+    /// Uniform dependent-signature check for every built-in call (method
+    /// syntax, `call builtin …`, `call *op`, and lowered ops). Parameter types
+    /// that depend on the receiver container are resolved from the summary,
+    /// so all call sites agree on key/element sorts and link effects.
+    pub fn check_builtin_call(
         &mut self,
         program: &Program,
-        val: &FieldSort,
-        src: &str,
+        b: crate::builtins::Builtin,
+        args: &[Arg],
+        dst: &Option<String>,
         what: &str,
     ) -> Result<(), String> {
-        match val {
-            FieldSort::Ptr(pt) => {
-                if self.grade_of_var(src) == 0 {
-                    return Err(format!("{what}: pointer value needs a live object"));
+        use crate::builtins::ParamType as P;
+        let sig = b.call_sig();
+        if sig.params.len() != args.len() {
+            return Err(format!(
+                "{what}: builtin '{}' expects {} argument(s), got {}",
+                b.name(),
+                sig.params.len(),
+                args.len()
+            ));
+        }
+        // Resolve the receiver container (argument 0) for dependent params.
+        // Alloc's first argument is the destination var, not a receiver.
+        let recv = if b == crate::builtins::Builtin::Alloc {
+            None
+        } else {
+            match args.first() {
+                Some(Arg::Var(r)) => {
+                    if b != crate::builtins::Builtin::Alloc {
+                        self.require_assigned(r).map_err(|_| {
+                            format!("{what}: receiver '{r}' is never assigned on this path")
+                        })?;
+                    }
+                    let key = if self.arrays.contains_key(r) || self.grows.contains_key(r) {
+                        Some(FieldSort::Int)
+                    } else {
+                        self.maps
+                            .get(r)
+                            .or_else(|| self.index_sigs.get(r))
+                            .map(|(k, _)| k.clone())
+                    };
+                    let elem = self
+                        .arrays
+                        .get(r)
+                        .map(|(e, _)| e.clone())
+                        .or_else(|| self.grows.get(r).map(|(e, _)| e.clone()))
+                        .or_else(|| {
+                            self.maps
+                                .get(r)
+                                .or_else(|| self.index_sigs.get(r))
+                                .map(|(_, v)| v.clone())
+                        });
+                    let shrink = self.grows.get(r).map(|(_, sh)| *sh);
+                    let is_index_sig =
+                        self.index_sigs.contains_key(r) && !self.maps.contains_key(r);
+                    Some((key, elem, shrink, is_index_sig, r.clone()))
                 }
-                if let Some(t) = type_of_var(program, self, src)
-                    && !program.object_matches_ptr(&t, pt)
-                {
-                    return Err(format!(
-                        "{what}: value expects @{pt} (or subtype), but {src} holds {t}"
-                    ));
-                }
-                // A pointer entry joins a Field port onto src's link (§2),
-                // so src is now shared and cannot be dropped while present.
-                self.grades
-                    .insert(src.to_string(), self.grade_of_var(src).max(2));
+                _ => None,
             }
-            fs => {
-                let got = self
-                    .sorts
-                    .get(src)
-                    .copied()
-                    .or_else(|| self.lit.get(src).map(Sort::of_value))
-                    .unwrap_or(Sort::Top);
-                if !sort_fits(elem_sort(fs), got) {
-                    return Err(format!(
-                        "{what}: value sort {}, source sort {}",
-                        fs.name(),
-                        got.name()
-                    ));
+        };
+        // Built-in-specific receiver category checks (uniform across all call sites).
+        if let Some((key, elem, _, _, r)) = &recv {
+            use crate::builtins::Builtin as B;
+            let is_map = key.is_some() && elem.is_some() && key != &Some(FieldSort::Int);
+            let is_array = self.arrays.contains_key(r) || self.grows.contains_key(r);
+            if matches!(b, B::MapHas | B::MapRemove | B::MapFilter | B::MapFind) && !is_map {
+                return Err(format!("{what}: '{r}' is not a map"));
+            }
+            if matches!(
+                b,
+                B::ArrayFilter | B::ArrayFind | B::ArraySort | B::ArrayCount
+            ) && !is_array
+            {
+                return Err(format!("{what}: '{r}' is not an array"));
+            }
+        }
+        // If a dependent parameter is used, the receiver must be a container.
+        let needs_container = sig
+            .params
+            .iter()
+            .any(|p| matches!(p, P::ReceiverKey | P::ReceiverElem | P::ReceiverIndex));
+        if needs_container && recv.as_ref().and_then(|r| r.1.clone()).is_none() {
+            let r = match args.first() {
+                Some(Arg::Var(r)) => r.as_str(),
+                _ => "?",
+            };
+            if self.is_custom_type_handle(r) {
+                return Err(self.no_index_sig_error(program, r));
+            }
+            return Err(format!("{what}: '{r}' is not an array, vec or map"));
+        }
+        for (i, (arg, p)) in args.iter().zip(&sig.params).enumerate() {
+            match p {
+                P::Own | P::Handle => {
+                    let Arg::Var(v) = arg else {
+                        return Err(format!("{what}: arg #{i} expects an own handle variable"));
+                    };
+                    if b == crate::builtins::Builtin::Alloc && i == 0 {
+                        continue; // destination var is introduced by alloc
+                    }
+                    self.require_assigned(v).map_err(|_| {
+                        format!("{what}: argument '{v}' is never assigned on this path")
+                    })?;
+                    let have = self.kinds.get(v).copied();
+                    if p == &P::Handle {
+                        if !matches!(have, Some(VarKind::Own | VarKind::Ref)) {
+                            return Err(format!(
+                                "{what}: argument '{v}' has kind {:?}, expected own or ref",
+                                have
+                            ));
+                        }
+                    } else if have != Some(VarKind::Own) {
+                        return Err(format!(
+                            "{what}: argument '{v}' has kind {:?}, expected own",
+                            have
+                        ));
+                    }
+                }
+                P::Ref => {
+                    if !matches!(arg, Arg::Var(_)) {
+                        return Err(format!("{what}: arg #{i} expects a variable"));
+                    }
+                }
+                P::Fn => {
+                    let Arg::Var(v) = arg else {
+                        return Err(format!("{what}: arg #{i} expects a fn variable"));
+                    };
+                    self.require_assigned(v)?;
+                    if self.kinds.get(v) != Some(&VarKind::Fn) {
+                        return Err(format!(
+                            "{what}: callback '{v}' must hold a fn value (`{v} = fn name`)"
+                        ));
+                    }
+                }
+                P::AllocDesc | P::FieldPath => {
+                    if !matches!(arg, Arg::Lit(Value::Sym(_) | Value::Str(_))) {
+                        return Err(format!("{what}: arg #{i} expects a 'sym or string literal"));
+                    }
+                }
+                P::Const(want) => {
+                    if let Some(w) = want {
+                        match arg {
+                            Arg::Lit(val) => {
+                                let got = Sort::of_value(val);
+                                if !sort_fits(*w, got) {
+                                    return Err(format!(
+                                        "{what}: literal {val:?} has sort {}, expected {}",
+                                        got.name(),
+                                        w.name()
+                                    ));
+                                }
+                            }
+                            Arg::Var(v) => {
+                                self.require_assigned(v)?;
+                                let got = self
+                                    .sorts
+                                    .get(v)
+                                    .copied()
+                                    .or_else(|| self.lit.get(v).map(Sort::of_value))
+                                    .unwrap_or(Sort::Top);
+                                if !sort_fits(*w, got) {
+                                    return Err(format!(
+                                        "{what}: argument '{v}' has sort {}, expected {}",
+                                        got.name(),
+                                        w.name()
+                                    ));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                P::ReceiverKey | P::ReceiverIndex => {
+                    let idx: Index = match arg {
+                        Arg::Lit(Value::Int(n)) => Index::Lit(*n),
+                        Arg::Lit(Value::Sym(s)) => Index::Sym(s.clone()),
+                        Arg::Lit(Value::Str(s)) => Index::Str(s.clone()),
+                        Arg::Var(v) => Index::Var(v.clone()),
+                        _ => {
+                            return Err(format!(
+                                "{what}: index must be an int, 'sym or string literal or var"
+                            ));
+                        }
+                    };
+                    let key = recv.as_ref().and_then(|r| r.0.clone()).unwrap();
+                    match key {
+                        FieldSort::Int => self.check_array_index_for_builtin(&idx, what)?,
+                        ks => self.check_map_index(&idx, &ks, what)?,
+                    }
+                }
+                P::ReceiverElem => {
+                    // `m[k] = null` deletes a map/index-signature entry.
+                    if b == crate::builtins::Builtin::ArrayWrite
+                        && matches!(arg, Arg::Lit(Value::Null))
+                    {
+                        continue;
+                    }
+                    let elem = recv.as_ref().and_then(|r| r.1.clone()).unwrap();
+                    let is_map = recv.as_ref().and_then(|r| r.0.clone()) != Some(FieldSort::Int);
+                    let sort_word = if is_map { "value" } else { "element" };
+                    match elem {
+                        FieldSort::Ptr(pt) => {
+                            let Arg::Var(src) = arg else {
+                                return Err(format!(
+                                    "{what}: {sort_word} sort @{} needs a live own handle variable",
+                                    pt
+                                ));
+                            };
+                            self.require_assigned(src)?;
+                            if self.grade_of_var(src) == 0 {
+                                return Err(format!("{what}: pointer element needs a live object"));
+                            }
+                            if let Some(t) = type_of_var(program, self, src)
+                                && !program.object_matches_ptr(&t, &pt)
+                            {
+                                return Err(format!(
+                                    "{what}: element expects @{pt} (or subtype), but {src} holds {t}"
+                                ));
+                            }
+                            // A pointer element joins a Field port onto src's
+                            // link (§2), so src becomes shared and drop is
+                            // rejected statically as well as dynamically.
+                            self.grades
+                                .insert(src.clone(), self.grade_of_var(src).max(2));
+                        }
+                        fs => match arg {
+                            Arg::Lit(val) => {
+                                if !fs.matches_value(val) {
+                                    return Err(format!(
+                                        "{what}: {sort_word} sort {}, literal sort {}",
+                                        fs.name(),
+                                        Sort::of_value(val).name()
+                                    ));
+                                }
+                            }
+                            Arg::Var(v) => {
+                                self.require_assigned(v)?;
+                                let got = self
+                                    .sorts
+                                    .get(v)
+                                    .copied()
+                                    .or_else(|| self.lit.get(v).map(Sort::of_value))
+                                    .unwrap_or(Sort::Top);
+                                if !sort_fits(elem_sort(&fs), got) {
+                                    return Err(format!(
+                                        "{what}: {sort_word} sort {}, source sort {}",
+                                        fs.name(),
+                                        got.name()
+                                    ));
+                                }
+                            }
+                            _ => {}
+                        },
+                    }
                 }
             }
+        }
+        // Grow-only arrays reject pop.
+        if b == crate::builtins::Builtin::ArrayPop
+            && let Some((_, _, Some(false), _, _)) = &recv
+        {
+            return Err(format!(
+                "{what}: array is grow-only — declare T[>..<] for pop"
+            ));
+        }
+        // Result binding type from the dependent return signature.
+        if let Some(d) = dst {
+            let ret_kind = match sig.ret {
+                Some(P::Own) => {
+                    if let Some((_, Some(e), _, _, r)) = &recv {
+                        match self.arrays.get(r) {
+                            Some((_, n)) => {
+                                self.arrays.insert(d.clone(), (e.clone(), *n));
+                            }
+                            None => {
+                                self.grows.insert(d.clone(), (e.clone(), false));
+                            }
+                        }
+                    }
+                    VarKind::Own
+                }
+                Some(P::Ref) => VarKind::Ref,
+                Some(P::Const(s)) => {
+                    if let Some(s) = s {
+                        self.set_sort(d, s)?;
+                    }
+                    VarKind::Const
+                }
+                Some(P::ReceiverElem) => {
+                    let elem = recv.as_ref().and_then(|r| r.1.clone());
+                    match elem {
+                        Some(FieldSort::Ptr(_)) => VarKind::Ref,
+                        Some(fs) => {
+                            self.set_sort(d, elem_sort(&fs))?;
+                            VarKind::Const
+                        }
+                        None => VarKind::Const,
+                    }
+                }
+                _ => VarKind::Const,
+            };
+            self.kinds.insert(d.clone(), ret_kind);
+            self.grades
+                .insert(d.clone(), if ret_kind == VarKind::Own { 1 } else { 0 });
+            self.lit.remove(d);
+            self.mark_assigned(d);
         }
         Ok(())
     }
 
-    /// Check an int index on a grow array (dynamic bound — only negative
-    /// literals and var static sorts are checked statically).
-    fn check_grow_index(&self, idx: &Index, arr: &str) -> Result<(), String> {
+    /// Static int index check used by the unified builtin signature checker.
+    fn check_array_index_for_builtin(&self, idx: &Index, what: &str) -> Result<(), String> {
         match idx {
             Index::Sym(_) | Index::Str(_) => {
-                return Err(format!(
-                    "{arr}[{idx:?}]: array index must be int, got sym/string"
-                ));
+                return Err(format!("{what}: array index must be int, got sym/string"));
+            }
+            Index::Lit(i) if *i < 0 => {
+                return Err(format!("{what}: negative index {i}"));
+            }
+            Index::Var(v) => {
+                let sort = self
+                    .sorts
+                    .get(v)
+                    .copied()
+                    .or_else(|| self.lit.get(v).map(Sort::of_value))
+                    .ok_or_else(|| {
+                        format!("{what}: index '{v}' has no static sort — assign an int first")
+                    })?;
+                if sort != Sort::Int {
+                    return Err(format!(
+                        "{what}: index '{v}' has sort {}, expected int",
+                        sort.name()
+                    ));
+                }
+                if self.unassigned.contains(v) {
+                    return Err(format!(
+                        "{what}: index '{v}' is declared but never assigned on this path (§9.10)"
+                    ));
+                }
             }
             _ => {}
-        }
-        if let Index::Lit(i) = idx
-            && *i < 0
-        {
-            return Err(format!("{arr}[{i}]: negative index"));
-        }
-        if let Index::Var(v) = idx {
-            let sort = self
-                .sorts
-                .get(v)
-                .copied()
-                .or_else(|| self.lit.get(v).map(Sort::of_value))
-                .ok_or_else(|| {
-                    format!("array index '{v}' has no static sort — assign an int first")
-                })?;
-            if sort != Sort::Int {
-                return Err(format!(
-                    "array index '{v}' has sort {}, expected int",
-                    sort.name()
-                ));
-            }
-            if self.unassigned.contains(v) {
-                return Err(format!(
-                    "array index '{v}' is declared but never assigned on this path (§9.10)"
-                ));
-            }
         }
         Ok(())
     }
@@ -2021,6 +2282,10 @@ fn check_builtin_array_call(
 
 fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Result<(), String> {
     let fns = &program.fns;
+    // Uniform dependent-signature check for every built-in call site.
+    if let Some((b, args, dst)) = op.builtin_form() {
+        ctx.check_builtin_call(program, b, &args, &dst, &format!("{op:?}"))?;
+    }
     match op {
         // §9.10: `var x: T` — declare without assigning. The var enters the
         // scope with the declared kind/sort but stays in `unassigned` until
@@ -2115,6 +2380,19 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                 // built-in registry's static signature.
                 Some(Value::Builtin(b)) => {
                     let b = b.clone();
+                    // Canonical dependent-signature check first; legacy explicit
+                    // dst-slot forms fall back to the flat FnSig check.
+                    if let Some(bb) = crate::builtins::Builtin::lookup(&b)
+                        && bb.call_sig().params.len() == args.len()
+                    {
+                        return ctx.check_builtin_call(
+                            program,
+                            bb,
+                            args,
+                            dst,
+                            &format!("call *{var}"),
+                        );
+                    }
                     if check_builtin_array_call(
                         ctx,
                         program,
@@ -2176,6 +2454,19 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             Some(VarKind::Builtin) => match ctx.lit.get(var) {
                 Some(Value::Builtin(b)) => {
                     let b = b.clone();
+                    // Canonical dependent-signature check first; legacy explicit
+                    // dst-slot forms fall back to the flat FnSig check.
+                    if let Some(bb) = crate::builtins::Builtin::lookup(&b)
+                        && bb.call_sig().params.len() == args.len()
+                    {
+                        return ctx.check_builtin_call(
+                            program,
+                            bb,
+                            args,
+                            dst,
+                            &format!("call *{var}"),
+                        );
+                    }
                     if check_builtin_array_call(
                         ctx,
                         program,
@@ -2702,14 +2993,13 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
         }
         Op::ArrayRead { dst, arr, idx } => {
             ctx.require_assigned(arr)?;
-            if let Some((key, val)) = ctx
+            if let Some((_key, val)) = ctx
                 .maps
                 .get(arr)
                 .or_else(|| ctx.index_sigs.get(arr))
                 .cloned()
             {
                 let what = format!("{arr}[{:?}]", idx);
-                ctx.check_map_index(idx, &key, &what)?;
                 if ctx.grade_of_var(arr) == 0 {
                     return Err(format!("{what}: {arr} is null — allocate it first"));
                 }
@@ -2730,7 +3020,6 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                 return Err(ctx.no_index_sig_error(program, arr));
             }
             if let Some((elem, _)) = ctx.grows.get(arr).cloned() {
-                ctx.check_grow_index(idx, arr)?;
                 if ctx.grade_of_var(arr) == 0 {
                     return Err(format!("{arr}[i]: {arr} is null — allocate it first"));
                 }
@@ -2781,19 +3070,11 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
         }
         Op::ArrayWrite { arr, idx, src } => {
             ctx.require_assigned(arr)?;
-            if let Some((key, val)) = ctx
-                .maps
-                .get(arr)
-                .or_else(|| ctx.index_sigs.get(arr))
-                .cloned()
-            {
-                let what = format!("{arr}[{:?}] = {src}", idx);
-                ctx.check_map_index(idx, &key, &what)?;
+            if ctx.maps.contains_key(arr) || ctx.index_sigs.contains_key(arr) {
                 ctx.require_assigned(src)?;
                 if ctx.grade_of_var(arr) == 0 {
-                    return Err(format!("{what}: {arr} is null"));
+                    return Err(format!("{arr}[i] = {src}: {arr} is null"));
                 }
-                ctx.check_map_value(program, &val, src, &what)?;
                 return Ok(());
             }
             if ctx.is_custom_type_handle(arr) {
@@ -2801,7 +3082,6 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             }
             if let Some((elem, _)) = ctx.grows.get(arr).cloned() {
                 let what = format!("{arr}[{:?}] = {src}", idx);
-                ctx.check_grow_index(idx, arr)?;
                 ctx.require_assigned(src)?;
                 if ctx.grade_of_var(arr) == 0 {
                     return Err(format!("{what}: {arr} is null"));
@@ -2893,14 +3173,13 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
         }
         Op::ArrayWriteLit { arr, idx, val } => {
             ctx.require_assigned(arr)?;
-            if let Some((key, v)) = ctx
+            if let Some((_key, v)) = ctx
                 .maps
                 .get(arr)
                 .or_else(|| ctx.index_sigs.get(arr))
                 .cloned()
             {
                 let what = format!("{arr}[{:?}] = {val:?}", idx);
-                ctx.check_map_index(idx, &key, &what)?;
                 if ctx.grade_of_var(arr) == 0 {
                     return Err(format!("{what}: {arr} is null"));
                 }
@@ -2926,7 +3205,6 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             }
             if let Some((elem, _)) = ctx.grows.get(arr).cloned() {
                 let what = format!("{arr}[{:?}] = {val:?}", idx);
-                ctx.check_grow_index(idx, arr)?;
                 if ctx.grade_of_var(arr) == 0 {
                     return Err(format!("{what}: {arr} is null"));
                 }
@@ -2975,15 +3253,13 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
         }
         Op::ArrayWriteNull { arr, idx } => {
             ctx.require_assigned(arr)?;
-            if let Some((key, _)) = ctx
+            if let Some((_key, _)) = ctx
                 .maps
                 .get(arr)
                 .or_else(|| ctx.index_sigs.get(arr))
                 .cloned()
             {
-                let what = format!("{arr}[{:?}] = null", idx);
-                ctx.check_map_index(idx, &key, &what)?;
-                // For maps, `= null` deletes the entry.
+                // For maps, `= null` deletes the entry (key checked by call_sig).
                 return Ok(());
             }
             if ctx.is_custom_type_handle(arr) {
@@ -2991,7 +3267,6 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             }
             if let Some((elem, _)) = ctx.grows.get(arr).cloned() {
                 let what = format!("{arr}[{:?}] = null", idx);
-                ctx.check_grow_index(idx, arr)?;
                 if ctx.grade_of_var(arr) == 0 {
                     return Err(format!("{what}: {arr} is null"));
                 }
@@ -3024,14 +3299,11 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             }
             Ok(())
         }
-        Op::MapHas { dst, map, key } => {
+        Op::MapHas { dst, map, key: _ } => {
             ctx.require_assigned(map)?;
-            let (k, _) = ctx
-                .maps
-                .get(map)
-                .cloned()
-                .ok_or_else(|| format!("map_has({map}, …): {map} is not a map"))?;
-            ctx.check_map_index(key, &k, &format!("map_has({map}, …)"))?;
+            if !ctx.maps.contains_key(map) && !ctx.index_sigs.contains_key(map) {
+                return Err(format!("map_has({map}, …): {map} is not a map"));
+            }
             ctx.mark_assigned(dst);
             let n = ctx.var_num(dst, VarKind::Const);
             ctx.kinds.insert(dst.clone(), VarKind::Const);
@@ -3040,14 +3312,11 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             let _ = n;
             Ok(())
         }
-        Op::MapRemove { map, key } => {
+        Op::MapRemove { map, key: _ } => {
             ctx.require_assigned(map)?;
-            let (k, _) = ctx
-                .maps
-                .get(map)
-                .cloned()
-                .ok_or_else(|| format!("map_remove({map}, …): {map} is not a map"))?;
-            ctx.check_map_index(key, &k, &format!("map_remove({map}, …)"))?;
+            if !ctx.maps.contains_key(map) && !ctx.index_sigs.contains_key(map) {
+                return Err(format!("map_remove({map}, …): {map} is not a map"));
+            }
             Ok(())
         }
         Op::MapFilter { dst, map, pred } => {

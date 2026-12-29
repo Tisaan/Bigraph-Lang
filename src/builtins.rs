@@ -238,6 +238,79 @@ impl Builtin {
     }
 }
 
+/// Dependent signature of a built-in, used by the checker to validate every
+/// call site uniformly (method calls, `call builtin …`, `call *op`).
+/// `ReceiverKey` / `ReceiverElem` / `ReceiverIndex` are resolved from the
+/// container passed as the receiver (argument 0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamType {
+    /// Live, unborrowed own handle (grade 1).
+    Own,
+    /// Ref handle.
+    Ref,
+    /// Own or ref handle (field read / move through a borrowed handle).
+    Handle,
+    /// Const value, with an optional sort constraint.
+    Const(Option<Sort>),
+    /// Declared `fn` value.
+    Fn,
+    /// Allocation descriptor literal (type sym, shape or container sort).
+    AllocDesc,
+    /// Field path literal (`'f` or `"f"`).
+    FieldPath,
+    /// Key of the container at argument 0 (`'sym` or `string`).
+    ReceiverKey,
+    /// Element/value of the container at argument 0.
+    ReceiverElem,
+    /// Index of the container at argument 0: `ReceiverKey` for maps and index
+    /// signatures, static `int` for fixed/grow arrays.
+    ReceiverIndex,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltinSig {
+    pub params: Vec<ParamType>,
+    /// Type of the `dst` binding, if the built-in produces a value/handle.
+    pub ret: Option<ParamType>,
+}
+
+impl Builtin {
+    /// Dependent signature in canonical lowered argument order: params are
+    /// the built-in's arguments (receiver first), `ret` is the optional `dst`.
+    pub fn call_sig(self) -> BuiltinSig {
+        use ParamType as P;
+        let sig = |params: Vec<P>, ret: Option<P>| BuiltinSig { params, ret };
+        match self {
+            Builtin::Alloc => sig(vec![P::Own, P::AllocDesc], None),
+            Builtin::Borrow => sig(vec![P::Own], Some(P::Ref)),
+            Builtin::Read => sig(vec![P::Handle, P::FieldPath], Some(P::Const(None))),
+            Builtin::Write => sig(vec![P::Own, P::FieldPath, P::Const(None)], None),
+            Builtin::WriteNull => sig(vec![P::Own, P::FieldPath], None),
+            Builtin::Move => sig(vec![P::Own], Some(P::Own)),
+            Builtin::MoveField => sig(vec![P::Handle, P::FieldPath], Some(P::Own)),
+            Builtin::Drop => sig(vec![P::Own], None),
+            Builtin::Len => sig(vec![P::Own], Some(P::Const(Some(Sort::Int)))),
+            Builtin::ArrayRead => sig(vec![P::Own, P::ReceiverIndex], Some(P::ReceiverElem)),
+            Builtin::ArrayWrite => sig(vec![P::Own, P::ReceiverIndex, P::ReceiverElem], None),
+            Builtin::ArrayFilter | Builtin::ArraySort | Builtin::MapFilter => {
+                sig(vec![P::Own, P::Fn], Some(P::Own))
+            }
+            Builtin::ArrayFind | Builtin::MapFind => {
+                sig(vec![P::Own, P::Fn], Some(P::ReceiverElem))
+            }
+            Builtin::ArrayCount => sig(vec![P::Own], Some(P::Const(Some(Sort::Int)))),
+            Builtin::MapHas => sig(
+                vec![P::Own, P::ReceiverKey],
+                Some(P::Const(Some(Sort::Bool))),
+            ),
+            Builtin::MapRemove => sig(vec![P::Own, P::ReceiverKey], None),
+            Builtin::Add => sig(vec![P::Const(None), P::Const(None)], None), // numeric check in Add transfer
+            Builtin::ArrayPush => sig(vec![P::Own, P::ReceiverElem], Some(P::Ref)),
+            Builtin::ArrayPop => sig(vec![P::Own], Some(P::ReceiverElem)),
+        }
+    }
+}
+
 /// All registered built-ins, in declaration order.
 impl Builtin {
     /// Every registered built-in, in declaration order.
