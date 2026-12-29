@@ -974,8 +974,11 @@ impl Parser {
                     ));
                 }
             };
-            if crate::builtins::lookup(&name).is_none() {
-                let known: Vec<&str> = crate::builtins::ALL.iter().map(|b| b.name()).collect();
+            if crate::builtins::Builtin::lookup(&name).is_none() {
+                let known: Vec<&str> = crate::builtins::Builtin::ALL
+                    .iter()
+                    .map(|b| b.name())
+                    .collect();
                 return Err(self.err(format!(
                     "unknown builtin '{name}' — known builtins: {}",
                     known.join(", ")
@@ -1327,8 +1330,8 @@ impl Parser {
                         ));
                     }
                 };
-                if crate::builtins::lookup(&n).is_none() {
-                    let known: Vec<&str> = crate::builtins::ALL.iter().map(|b| b.name()).collect();
+                if crate::builtins::Builtin::lookup(&n).is_none() {
+                    let known: Vec<&str> = crate::builtins::Builtin::ALL.iter().map(|b| b.name()).collect();
                     return Err(self.err_at(
                         &loc,
                         format!(
@@ -1634,8 +1637,8 @@ impl Parser {
                 } else if let Some(bname) = name.strip_prefix("builtin:") {
                     // §9.9: direct built-in call — lower immediately to the
                     // historical op (the desugarer would do the same).
-                    let b =
-                        crate::builtins::lookup(bname).expect("parser validated the builtin name");
+                    let b = crate::builtins::Builtin::lookup(bname)
+                        .expect("parser validated the builtin name");
                     let mut args = args;
                     Ok(crate::sugar::builtin_call_op(b, &mut args, None))
                 } else {
@@ -1817,7 +1820,7 @@ impl Parser {
                                 } else if let Some(bname) = name.strip_prefix("builtin:") {
                                     // §9.9: `dst = call(builtin name, …)` —
                                     // lower to the historical op with dst.
-                                    let b = crate::builtins::lookup(bname)
+                                    let b = crate::builtins::Builtin::lookup(bname)
                                         .expect("parser validated the builtin name");
                                     let mut args = args;
                                     let op = crate::sugar::builtin_call_op(

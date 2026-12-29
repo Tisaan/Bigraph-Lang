@@ -223,37 +223,42 @@ impl Builtin {
 }
 
 /// All registered built-ins, in declaration order.
-pub const ALL: &[Builtin] = &[
-    Builtin::Alloc,
-    Builtin::Borrow,
-    Builtin::Read,
-    Builtin::Write,
-    Builtin::WriteNull,
-    Builtin::Move,
-    Builtin::MoveField,
-    Builtin::Drop,
-    Builtin::Len,
-    Builtin::ArrayRead,
-    Builtin::ArrayWrite,
-    Builtin::ArrayFilter,
-    Builtin::ArrayFind,
-    Builtin::ArraySort,
-    Builtin::ArrayCount,
-    Builtin::MapHas,
-    Builtin::MapRemove,
-    Builtin::MapFilter,
-    Builtin::MapFind,
-    Builtin::Add,
-];
-
-/// Look up a built-in by its surface name.
-pub fn lookup(name: &str) -> Option<Builtin> {
-    Builtin::from_name(name)
+impl Builtin {
+    /// Every registered built-in, in declaration order.
+    pub const ALL: &[Builtin] = &[
+        Builtin::Alloc,
+        Builtin::Borrow,
+        Builtin::Read,
+        Builtin::Write,
+        Builtin::WriteNull,
+        Builtin::Move,
+        Builtin::MoveField,
+        Builtin::Drop,
+        Builtin::Len,
+        Builtin::ArrayRead,
+        Builtin::ArrayWrite,
+        Builtin::ArrayFilter,
+        Builtin::ArrayFind,
+        Builtin::ArraySort,
+        Builtin::ArrayCount,
+        Builtin::MapHas,
+        Builtin::MapRemove,
+        Builtin::MapFilter,
+        Builtin::MapFind,
+        Builtin::Add,
+    ];
 }
 
-/// The static signature of a built-in by name (`None` if not a built-in).
-pub fn sig_of(name: &str) -> Option<FnSig> {
-    lookup(name).map(Builtin::sig)
+impl Builtin {
+    /// Look up a built-in by its surface name.
+    pub fn lookup(name: &str) -> Option<Builtin> {
+        Builtin::from_name(name)
+    }
+
+    /// The static signature of a built-in by name (`None` if not a built-in).
+    pub fn sig_of(name: &str) -> Option<FnSig> {
+        Builtin::lookup(name).map(Builtin::sig)
+    }
 }
 
 #[cfg(test)]
@@ -262,35 +267,38 @@ mod tests {
 
     #[test]
     fn every_builtin_has_a_unique_name_and_a_sig() {
-        let names: Vec<&str> = ALL.iter().map(|b| b.name()).collect();
+        let names: Vec<&str> = Builtin::ALL.iter().map(|b| b.name()).collect();
         let mut sorted = names.clone();
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(names.len(), sorted.len(), "duplicate built-in names");
-        for b in ALL {
-            assert_eq!(lookup(b.name()), Some(*b));
+        for b in Builtin::ALL {
+            assert_eq!(Builtin::lookup(b.name()), Some(*b));
             let sig = b.sig();
             assert!(!sig.params.is_empty());
         }
-        assert!(lookup("goto").is_none(), "goto stays a special instruction");
-        assert!(lookup("ret").is_none());
-        assert!(lookup("call").is_none());
+        assert!(
+            Builtin::lookup("goto").is_none(),
+            "goto stays a special instruction"
+        );
+        assert!(Builtin::lookup("ret").is_none());
+        assert!(Builtin::lookup("call").is_none());
     }
 
     #[test]
     fn higher_order_array_builtins_are_registered() {
         for name in ["array_filter", "array_find", "array_sort", "array_count"] {
-            let b = lookup(name).unwrap_or_else(|| panic!("{name} must be registered"));
+            let b = Builtin::lookup(name).unwrap_or_else(|| panic!("{name} must be registered"));
             assert_eq!(b.name(), name);
-            assert!(ALL.contains(&b));
+            assert!(Builtin::ALL.contains(&b));
             let sig = b.sig();
             assert_eq!(sig.params[0].0, "arr");
             assert_eq!(sig.params[0].1, VarKind::Own);
         }
         for name in ["map_has", "map_remove", "map_filter", "map_find"] {
-            let b = lookup(name).unwrap_or_else(|| panic!("{name} must be registered"));
+            let b = Builtin::lookup(name).unwrap_or_else(|| panic!("{name} must be registered"));
             assert_eq!(b.name(), name);
-            assert!(ALL.contains(&b));
+            assert!(Builtin::ALL.contains(&b));
             assert_eq!(b.sig().params[0].0, "map");
         }
     }

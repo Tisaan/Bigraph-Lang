@@ -2037,7 +2037,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                     )? {
                         return Ok(());
                     }
-                    let Some(sig) = crate::builtins::sig_of(&b) else {
+                    let Some(sig) = crate::builtins::Builtin::sig_of(&b) else {
                         return Err(format!(
                             "call *{var}: holds builtin '{b}' which is not registered"
                         ));
@@ -2098,7 +2098,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                     )? {
                         return Ok(());
                     }
-                    let Some(sig) = crate::builtins::sig_of(&b) else {
+                    let Some(sig) = crate::builtins::Builtin::sig_of(&b) else {
                         return Err(format!(
                             "call *{var}: holds builtin '{b}' which is not registered"
                         ));
@@ -3178,9 +3178,12 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             // §9.9: a builtin name must resolve to the registry (the parser
             // already validates it; this is the backstop for hand-built ASTs).
             if let Value::Builtin(b) = val
-                && crate::builtins::lookup(b).is_none()
+                && crate::builtins::Builtin::lookup(b).is_none()
             {
-                let known: Vec<&str> = crate::builtins::ALL.iter().map(|x| x.name()).collect();
+                let known: Vec<&str> = crate::builtins::Builtin::ALL
+                    .iter()
+                    .map(|x| x.name())
+                    .collect();
                 return Err(format!(
                     "{v} = builtin {b}: unknown builtin — known builtins: {}",
                     known.join(", ")

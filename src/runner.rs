@@ -1155,7 +1155,7 @@ impl Runner {
                     // equivalent historical op, in the CURRENT frame (no
                     // call frame: built-ins are not user fns).
                     Some(Value::Builtin(b)) => {
-                        let builtin = crate::builtins::lookup(b)
+                        let builtin = crate::builtins::Builtin::lookup(b)
                             .ok_or_else(|| format!("call *{vn}: unknown builtin '{b}'"))?;
                         // convert interned args back to AST args, build the
                         // historical op, re-lower it and run it in place

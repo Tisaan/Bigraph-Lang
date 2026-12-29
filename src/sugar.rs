@@ -308,8 +308,8 @@ fn lower_builtin_calls(ops: &mut [Op]) {
             match op {
                 Op::Call { name, args, dst } if name.starts_with("builtin:") => {
                     let bname = &name["builtin:".len()..];
-                    let b =
-                        crate::builtins::lookup(bname).expect("parser validated the builtin name");
+                    let b = crate::builtins::Builtin::lookup(bname)
+                        .expect("parser validated the builtin name");
                     let mut args = std::mem::take(args);
                     let dst = dst.take();
                     *op = builtin_call_op(b, &mut args, dst);
