@@ -195,6 +195,27 @@ impl FnSigType {
     }
 }
 
+impl FnSig {
+    /// Convert a user-defined function signature into the unified call
+    /// signature used by `Summary::check_call` for both user functions and
+    /// built-ins. Own parameters are consumed (`OwnMove`); others map to
+    /// `Kind(kind, sort)`.
+    pub fn call_sig(&self) -> crate::builtins::CallSig {
+        use crate::builtins::ParamType as P;
+        crate::builtins::CallSig {
+            params: self
+                .params
+                .iter()
+                .map(|(_, k, s)| match k {
+                    VarKind::Own => P::OwnMove,
+                    _ => P::Kind(*k, *s),
+                })
+                .collect(),
+            ret: self.ret.map(|(k, s)| P::Kind(k, s)),
+        }
+    }
+}
+
 impl From<&FnSig> for FnSigType {
     fn from(sig: &FnSig) -> Self {
         FnSigType {

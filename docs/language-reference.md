@@ -358,7 +358,9 @@ unchanged — both lower to the same operations. All built-in call sites are
 checked uniformly against dependent signatures (`Builtin::call_sig`):
 parameter types such as `ReceiverKey` and `ReceiverElem` are resolved from
 the receiver container, so method calls, `call builtin …` and `call *op`
-agree on key/element sorts and §2 link effects.
+agree on key/element sorts and §2 link effects. User-defined `fn` calls use
+the same checker via `FnSig::call_sig` (`Kind` / `OwnMove` parameter types),
+and the old coarse flat `Builtin::sig()` has been removed.
 
 ### Deeper link pattern — `link*(x, y)` (v0.2.5)
 

@@ -264,36 +264,37 @@ impl Summary {
     /// syntax, `call builtin …`, `call *op`, and lowered ops). Parameter types
     /// that depend on the receiver container are resolved from the summary,
     /// so all call sites agree on key/element sorts and link effects.
-    pub fn check_builtin_call(
+    /// Unified call checker for user functions and built-ins alike: every
+    /// argument is matched against its parameter type in `sig` (plain kinds
+    /// and sorts for user fns, dependent container types for built-ins).
+    pub fn check_call(
         &mut self,
         program: &Program,
-        b: crate::builtins::Builtin,
+        b: Option<crate::builtins::Builtin>,
+        sig: &crate::builtins::CallSig,
         args: &[Arg],
         dst: &Option<String>,
         what: &str,
     ) -> Result<(), String> {
+        use crate::builtins::Builtin as B;
         use crate::builtins::ParamType as P;
-        let sig = b.call_sig();
         if sig.params.len() != args.len() {
             return Err(format!(
-                "{what}: builtin '{}' expects {} argument(s), got {}",
-                b.name(),
+                "{what}: call expects {} argument(s), got {}",
                 sig.params.len(),
                 args.len()
             ));
         }
         // Resolve the receiver container (argument 0) for dependent params.
         // Alloc's first argument is the destination var, not a receiver.
-        let recv = if b == crate::builtins::Builtin::Alloc {
+        let recv = if b.is_none() || b == Some(B::Alloc) {
             None
         } else {
             match args.first() {
                 Some(Arg::Var(r)) => {
-                    if b != crate::builtins::Builtin::Alloc {
-                        self.require_assigned(r).map_err(|_| {
-                            format!("{what}: receiver '{r}' is never assigned on this path")
-                        })?;
-                    }
+                    self.require_assigned(r).map_err(|_| {
+                        format!("{what}: receiver '{r}' is never assigned on this path")
+                    })?;
                     let key = if self.arrays.contains_key(r) || self.grows.contains_key(r) {
                         Some(FieldSort::Int)
                     } else {
@@ -322,8 +323,9 @@ impl Summary {
             }
         };
         // Built-in-specific receiver category checks (uniform across all call sites).
-        if let Some((key, elem, _, _, r)) = &recv {
-            use crate::builtins::Builtin as B;
+        if let Some((key, elem, _, _, r)) = &recv
+            && let Some(b) = b
+        {
             let is_map = key.is_some() && elem.is_some() && key != &Some(FieldSort::Int);
             let is_array = self.arrays.contains_key(r) || self.grows.contains_key(r);
             if matches!(b, B::MapHas | B::MapRemove | B::MapFilter | B::MapFind) && !is_map {
@@ -354,11 +356,104 @@ impl Summary {
         }
         for (i, (arg, p)) in args.iter().zip(&sig.params).enumerate() {
             match p {
+                P::Kind(want_kind, want_sort) => {
+                    let (want_kind, want_sort) = (*want_kind, *want_sort);
+                    match arg {
+                        Arg::All | Arg::SameAsEntry => {
+                            return Err(format!(
+                                "{what}: '*' and '@' are only valid in a goto, not a call"
+                            ));
+                        }
+                        Arg::Lit(v) => {
+                            let have = match v {
+                                Value::Label(_) => VarKind::Label,
+                                Value::Fn(_) => VarKind::Fn,
+                                Value::Builtin(_) => VarKind::Builtin,
+                                _ => VarKind::Const,
+                            };
+                            if have != want_kind {
+                                return Err(format!(
+                                    "{what}: literal {v:?} has kind {:?}, expected {want_kind:?} for argument #{i}",
+                                    have
+                                ));
+                            }
+                            if let Some(w) = want_sort {
+                                let got = Sort::of_value(v);
+                                if !sort_fits(w, got) {
+                                    return Err(format!(
+                                        "{what}: literal {v:?} has sort {}, expected {}",
+                                        got.name(),
+                                        w.name()
+                                    ));
+                                }
+                            }
+                        }
+                        Arg::Var(a) => {
+                            self.require_assigned(a).map_err(|_| {
+                                format!("{what}: argument '{a}' is never assigned on this path")
+                            })?;
+                            let have = self.kinds.get(a).copied().ok_or_else(|| {
+                                format!("{what}: argument '{a}' is never assigned on this path")
+                            })?;
+                            if have != want_kind {
+                                return Err(format!(
+                                    "{what}: argument '{a}' has kind {have:?}, expected {want_kind:?} for argument #{i}"
+                                ));
+                            }
+                            if want_kind == VarKind::Own {
+                                if self.grade_of_var(a) != 1 || !self.alive.contains(a) {
+                                    return Err(format!(
+                                        "{what}: argument '{a}' must be a live, unborrowed own handle (grade 1)"
+                                    ));
+                                }
+                                // Own params of user functions are consumed.
+                                self.grades.insert(a.clone(), 0);
+                                self.alive.remove(a);
+                                self.types.remove(a);
+                                self.tags.remove(a);
+                            } else if let Some(w) = want_sort {
+                                let got = self
+                                    .sorts
+                                    .get(a)
+                                    .copied()
+                                    .or_else(|| self.lit.get(a).map(Sort::of_value))
+                                    .unwrap_or(Sort::Top);
+                                if !sort_fits(w, got) {
+                                    return Err(format!(
+                                        "{what}: argument '{a}' has static sort {}, expected {}",
+                                        got.name(),
+                                        w.name()
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                P::OwnMove => {
+                    let Arg::Var(a) = arg else {
+                        return Err(format!("{what}: arg #{i} expects an own handle variable"));
+                    };
+                    self.require_assigned(a).map_err(|_| {
+                        format!("{what}: argument '{a}' is never assigned on this path")
+                    })?;
+                    if self.kinds.get(a).copied() != Some(VarKind::Own)
+                        || self.grade_of_var(a) != 1
+                        || !self.alive.contains(a)
+                    {
+                        return Err(format!(
+                            "{what}: argument '{a}' must be a live, unborrowed own handle (grade 1)"
+                        ));
+                    }
+                    self.grades.insert(a.clone(), 0);
+                    self.alive.remove(a);
+                    self.types.remove(a);
+                    self.tags.remove(a);
+                }
                 P::Own | P::Handle => {
                     let Arg::Var(v) = arg else {
                         return Err(format!("{what}: arg #{i} expects an own handle variable"));
                     };
-                    if b == crate::builtins::Builtin::Alloc && i == 0 {
+                    if b == Some(B::Alloc) && i == 0 {
                         continue; // destination var is introduced by alloc
                     }
                     self.require_assigned(v).map_err(|_| {
@@ -453,9 +548,7 @@ impl Summary {
                 }
                 P::ReceiverElem => {
                     // `m[k] = null` deletes a map/index-signature entry.
-                    if b == crate::builtins::Builtin::ArrayWrite
-                        && matches!(arg, Arg::Lit(Value::Null))
-                    {
+                    if b == Some(B::ArrayWrite) && matches!(arg, Arg::Lit(Value::Null)) {
                         continue;
                     }
                     let elem = recv.as_ref().and_then(|r| r.1.clone()).unwrap();
@@ -518,8 +611,25 @@ impl Summary {
                 }
             }
         }
+        // Higher-order callbacks must match the operation's fn signature
+        // (uniform across method calls, call builtin, and call *op).
+        if let Some(b) = b
+            && let (Some(arr), Some(cb)) = (args.first(), args.get(1))
+            && let (Arg::Var(arr), Arg::Var(cb)) = (arr, cb)
+            && matches!(
+                b,
+                B::ArrayFilter | B::ArrayFind | B::ArraySort | B::MapFilter | B::MapFind
+            )
+        {
+            let (arity, kind) = match b {
+                B::ArraySort => (2, "cmp"),
+                B::ArrayFilter | B::ArrayFind | B::MapFilter | B::MapFind => (1, "pred"),
+                _ => unreachable!(),
+            };
+            check_array_op(self, program, arr, Some(cb), arity, kind, what)?;
+        }
         // Grow-only arrays reject pop.
-        if b == crate::builtins::Builtin::ArrayPop
+        if b == Some(B::ArrayPop)
             && let Some((_, _, Some(false), _, _)) = &recv
         {
             return Err(format!(
@@ -529,6 +639,21 @@ impl Summary {
         // Result binding type from the dependent return signature.
         if let Some(d) = dst {
             let ret_kind = match sig.ret {
+                Some(P::Kind(k, s)) => {
+                    self.kinds.insert(d.clone(), k);
+                    self.grades.remove(d);
+                    self.alive.remove(d);
+                    self.types.remove(d);
+                    self.tags.remove(d);
+                    if let Some(s) = s {
+                        self.set_sort(d, s)?;
+                    } else {
+                        self.sorts.remove(d);
+                    }
+                    self.lit.remove(d);
+                    self.mark_assigned(d);
+                    return Ok(());
+                }
                 Some(P::Own) => {
                     if let Some((_, Some(e), _, _, r)) = &recv {
                         match self.arrays.get(r) {
@@ -2088,203 +2213,27 @@ fn check_array_index(ctx: &Summary, idx: &Index, len: usize) -> Result<(), Strin
 /// transfer ownership of `own` handles, and bind the result into `dst`.
 fn apply_call(
     ctx: &mut Summary,
+    program: &Program,
     sig: &FnSig,
     args: &[Arg],
     dst: &Option<String>,
     what: &str,
 ) -> Result<(), String> {
-    if sig.params.len() != args.len() {
-        return Err(format!(
-            "{what}: expects {} argument(s), got {}",
-            sig.params.len(),
-            args.len()
-        ));
-    }
-    for (arg, (pname, pkind, psort)) in args.iter().zip(&sig.params) {
-        match arg {
-            Arg::All => {
-                return Err(format!(
-                    "{what}: '*' (whole scope) is only valid in a goto, not a call"
-                ));
-            }
-            Arg::SameAsEntry => {
-                return Err(format!(
-                    "{what}: '@' (same entry interface) is only valid in a goto, not a call"
-                ));
-            }
-            Arg::Lit(v) => {
-                let have = match v {
-                    Value::Label(_) => VarKind::Label,
-                    Value::Fn(_) => VarKind::Fn,
-                    Value::Builtin(_) => VarKind::Builtin,
-                    Value::Null => VarKind::Const,
-                    _ => VarKind::Const,
-                };
-                if have != *pkind {
-                    return Err(format!(
-                        "{what}: literal {v:?} has kind {have:?}, expected {pkind:?} for parameter '{pname}'"
-                    ));
-                }
-                if let Some(want) = psort {
-                    let got = Sort::of_value(v);
-                    if !sort_fits(*want, got) {
-                        return Err(format!(
-                            "{what}: literal {v:?} has sort {}, expected {}",
-                            got.name(),
-                            want.name()
-                        ));
-                    }
-                }
-            }
-            Arg::Var(a) => {
-                ctx.require_assigned(a).map_err(|_| {
-                    format!("{what}: argument '{a}' is never assigned on this path")
-                })?;
-                let have = ctx.kinds.get(a).copied().ok_or_else(|| {
-                    format!("{what}: argument '{a}' is never assigned on this path")
-                })?;
-                if have != *pkind {
-                    return Err(format!(
-                        "{what}: argument '{a}' has kind {have:?}, expected {pkind:?} for parameter '{pname}'"
-                    ));
-                }
-                match pkind {
-                    VarKind::Own => {
-                        if ctx.grade_of_var(a) != 1 || !ctx.alive.contains(a) {
-                            return Err(format!(
-                                "{what}: argument '{a}' must be a live, unborrowed own handle (grade 1)"
-                            ));
-                        }
-                        ctx.grades.insert(a.clone(), 0);
-                        ctx.alive.remove(a);
-                        ctx.types.remove(a);
-                        ctx.tags.remove(a);
-                    }
-                    VarKind::Ref => {
-                        ctx.grades.insert(a.clone(), 2);
-                    }
-                    VarKind::Const | VarKind::Label | VarKind::Fn | VarKind::Builtin => {
-                        if let Some(want) = psort {
-                            let got = ctx
-                                .sorts
-                                .get(a)
-                                .copied()
-                                .or_else(|| ctx.lit.get(a).map(Sort::of_value))
-                                .unwrap_or(Sort::Top);
-                            if !sort_fits(*want, got) {
-                                return Err(format!(
-                                    "{what}: argument '{a}' has static sort {}, expected {}",
-                                    got.name(),
-                                    want.name()
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if let Some(d) = dst {
-        match &sig.ret {
-            Some((kind, sort)) => {
-                ctx.kinds.insert(d.clone(), *kind);
-                ctx.grades.remove(d);
-                ctx.alive.remove(d);
-                ctx.types.remove(d);
-                ctx.tags.remove(d);
-                ctx.lit.remove(d);
-                if let Some(s) = sort {
-                    ctx.set_sort(d, *s)?;
-                } else {
-                    ctx.sorts.remove(d);
-                }
-                ctx.mark_assigned(d);
-            }
-            None => {
-                return Err(format!(
-                    "{what}: function returns unit; cannot assign its result"
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// §9.10 (v0.2.4): check a first-class higher-order array built-in called via
-/// `call *op(…)`. Unlike `apply_call`, the source array is borrowed (not
-/// consumed), and the result carries the array's element sort/length.
-/// Returns `true` when `b` is one of those built-ins.
-fn check_builtin_array_call(
-    ctx: &mut Summary,
-    program: &Program,
-    b: &str,
-    args: &[Arg],
-    dst: &Option<String>,
-    what: &str,
-) -> Result<bool, String> {
-    if !matches!(
-        b,
-        "array_filter" | "array_find" | "array_sort" | "array_count"
-    ) {
-        return Ok(false);
-    }
-    let mut it = args.iter();
-    let arr = match it.next() {
-        Some(Arg::Var(v)) => v.as_str(),
-        _ => return Err(format!("{what}: first argument must be an array var")),
-    };
-    let cb = match b {
-        "array_filter" | "array_find" | "array_sort" => match it.next() {
-            Some(Arg::Var(v)) => Some(v.as_str()),
-            _ => return Err(format!("{what}: callback must be a fn var")),
-        },
-        _ => None,
-    };
-    let (arity, kind) = match b {
-        "array_sort" => (2, "cmp"),
-        "array_count" => (0, "count"),
-        _ => (1, "pred"),
-    };
-    let (elem, len, _) = check_array_op(ctx, program, arr, cb, arity, kind, what)?;
-    if let Some(d) = dst {
-        match b {
-            "array_filter" | "array_sort" => {
-                ctx.var_num(d, VarKind::Own);
-                ctx.kinds.insert(d.clone(), VarKind::Own);
-                ctx.arrays.insert(d.clone(), (elem, len));
-                ctx.grades.insert(d.clone(), 1);
-                ctx.alive.insert(d.clone());
-                ctx.types.remove(d);
-                ctx.tags.remove(d);
-                ctx.lit.remove(d);
-                ctx.sorts.remove(d);
-            }
-            "array_find" => {
-                ctx.var_num(d, VarKind::Const);
-                ctx.kinds.insert(d.clone(), VarKind::Const);
-                ctx.set_sort(d, elem_sort(&elem))?;
-                ctx.lit.remove(d);
-            }
-            "array_count" => {
-                ctx.mark_assigned(d);
-                let n = ctx.var_num(d, VarKind::Const);
-                ctx.kinds.insert(d.clone(), VarKind::Const);
-                ctx.heap.set_value(n, Value::Int(0));
-                ctx.lit.remove(d);
-                ctx.set_sort(d, Sort::Int)?;
-            }
-            _ => unreachable!(),
-        }
-        ctx.mark_assigned(d);
-    }
-    Ok(true)
+    ctx.check_call(program, None, &sig.call_sig(), args, dst, what)
 }
 
 fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Result<(), String> {
     let fns = &program.fns;
     // Uniform dependent-signature check for every built-in call site.
     if let Some((b, args, dst)) = op.builtin_form() {
-        ctx.check_builtin_call(program, b, &args, &dst, &format!("{op:?}"))?;
+        ctx.check_call(
+            program,
+            Some(b),
+            &b.call_sig(),
+            &args,
+            &dst,
+            &format!("{op:?}"),
+        )?;
     }
     match op {
         // §9.10: `var x: T` — declare without assigning. The var enters the
@@ -2364,7 +2313,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                     }
                 ));
             };
-            apply_call(ctx, &decl.sig, args, dst, &format!("call({name})"))
+            apply_call(ctx, program, &decl.sig, args, dst, &format!("call({name})"))
         }
         Op::CallVar { var, args, dst } => match ctx.kinds.get(var).copied() {
             Some(VarKind::Fn) => match ctx.lit.get(var) {
@@ -2374,7 +2323,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                             "call *{var}: holds fn '{f}' but no 'fn {f}(...) -> T' declaration exists"
                         ));
                     };
-                    apply_call(ctx, &decl.sig, args, dst, &format!("call *{var}"))
+                    apply_call(ctx, program, &decl.sig, args, dst, &format!("call *{var}"))
                 }
                 // §9.9: a first-class built-in value — checked against the
                 // built-in registry's static signature.
@@ -2385,30 +2334,21 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                     if let Some(bb) = crate::builtins::Builtin::lookup(&b)
                         && bb.call_sig().params.len() == args.len()
                     {
-                        return ctx.check_builtin_call(
+                        return ctx.check_call(
                             program,
-                            bb,
+                            Some(bb),
+                            &bb.call_sig(),
                             args,
                             dst,
                             &format!("call *{var}"),
                         );
                     }
-                    if check_builtin_array_call(
-                        ctx,
-                        program,
-                        &b,
-                        args,
-                        dst,
-                        &format!("call *{var}"),
-                    )? {
-                        return Ok(());
-                    }
-                    let Some(sig) = crate::builtins::Builtin::sig_of(&b) else {
-                        return Err(format!(
-                            "call *{var}: holds builtin '{b}' which is not registered"
-                        ));
-                    };
-                    apply_call(ctx, &sig, args, dst, &format!("call *{var}"))
+                    Err(format!(
+                        "call *{var}: unsupported argument form for builtin '{b}' — expected {} argument(s)",
+                        crate::builtins::Builtin::lookup(&b)
+                            .map(|bb| bb.call_sig().params.len())
+                            .unwrap_or(0)
+                    ))
                 }
                 // Target unknown: if the var has a declared function-signature
                 // type, check the call against it; otherwise degrade all
@@ -2459,30 +2399,21 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                     if let Some(bb) = crate::builtins::Builtin::lookup(&b)
                         && bb.call_sig().params.len() == args.len()
                     {
-                        return ctx.check_builtin_call(
+                        return ctx.check_call(
                             program,
-                            bb,
+                            Some(bb),
+                            &bb.call_sig(),
                             args,
                             dst,
                             &format!("call *{var}"),
                         );
                     }
-                    if check_builtin_array_call(
-                        ctx,
-                        program,
-                        &b,
-                        args,
-                        dst,
-                        &format!("call *{var}"),
-                    )? {
-                        return Ok(());
-                    }
-                    let Some(sig) = crate::builtins::Builtin::sig_of(&b) else {
-                        return Err(format!(
-                            "call *{var}: holds builtin '{b}' which is not registered"
-                        ));
-                    };
-                    apply_call(ctx, &sig, args, dst, &format!("call *{var}"))
+                    Err(format!(
+                        "call *{var}: unsupported argument form for builtin '{b}' — expected {} argument(s)",
+                        crate::builtins::Builtin::lookup(&b)
+                            .map(|bb| bb.call_sig().params.len())
+                            .unwrap_or(0)
+                    ))
                 }
                 _ => Ok(()), // unknown target: allow dynamic dispatch
             },
