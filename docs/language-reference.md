@@ -388,11 +388,13 @@ such as `when (a.next != null)` (or by comparing a ref to an object); the
 evaluated by a bounded BFS over the heap's link partition at runtime
 (`Heap::link_star`) and is **not** encoded in z3 exclusivity checks — like
 nullness and ADT tags, it is a structural heap fact, not an arithmetic one.
-Syntactic Boolean complements are still proved exclusive without priority:
-`when (link*(a, b))` and `when (!(link*(a, b)))` (or complementary conjuncts
-in `And` guards) can never both hold, so `check_exclusivity` accepts them by
-propositional logic. Non-complementary structural pairs are conservatively
-treated as overlapping and need `priority`.
+Complementary conjuncts are proved exclusive by propositional logic without
+priority: `p` / `!p` (including `link*(a, b)` / `!(link*(a, b))`), flipped
+comparisons (`x < n` / `x >= n`, `x <= n` / `x > n`, also var-to-var),
+`x == v` / `x != v`, and `x == null` / `x != null` — on any operand pair,
+even alongside unmodeled structural atoms. Non-complementary structural pairs
+(e.g. `link*(a, b)` / `link*(b, a)`) are conservatively treated as overlapping
+and need `priority`.
 
 ### Numeric grades (v0.2.5, R5)
 

@@ -4539,20 +4539,63 @@ fn conjuncts(g: &Guard, out: &mut Vec<Guard>) {
     }
 }
 
-/// Boolean complement is provable without z3, even for structural atoms
-/// that SMT does not model (e.g. `link*(x, y)`): `p` and `!p` can never both
-/// hold. Also detects complementary conjuncts in `And` guards.
+fn flip_cmp(op: CmpOp) -> CmpOp {
+    match op {
+        CmpOp::Lt => CmpOp::Ge,
+        CmpOp::Le => CmpOp::Gt,
+        CmpOp::Gt => CmpOp::Le,
+        CmpOp::Ge => CmpOp::Lt,
+    }
+}
+
+/// Complementary atom pairs: any two predicates that partition their domain
+/// into disjoint halves can never both hold, regardless of other conjuncts.
+/// This includes structural atoms z3 cannot encode (e.g. `link*(x, y)`),
+/// and lets the common data complements be proved without invoking z3.
+fn atoms_complementary(p: &Guard, q: &Guard) -> bool {
+    use Guard::*;
+    // Exact negation (either side), including double negation.
+    fn norm(g: &Guard) -> &Guard {
+        match g {
+            Not(inner) => match inner.as_ref() {
+                Not(x) => x.as_ref(),
+                _ => g,
+            },
+            _ => g,
+        }
+    }
+    let (np, nq) = (norm(p), norm(q));
+    if let Not(x) = np
+        && x.as_ref() == nq
+    {
+        return true;
+    }
+    if let Not(y) = nq
+        && y.as_ref() == np
+    {
+        return true;
+    }
+    // Flipped comparisons on the same operands (totality of <, <=, >, >=).
+    match (np, nq) {
+        (Cmp(v, op1, n1), Cmp(w, op2, n2)) => v == w && n1 == n2 && flip_cmp(*op1) == *op2,
+        (CmpVar(v, op1, w1), CmpVar(x, op2, z)) => v == x && w1 == z && flip_cmp(*op1) == *op2,
+        // Equality vs inequality on the same var/path and value.
+        (Eq(v, val1), Ne(w, val2)) | (Ne(w, val2), Eq(v, val1)) => v == w && val1 == val2,
+        // Nullness complement on the same var/path.
+        (IsNull(v), NotNull(w)) | (NotNull(w), IsNull(v)) => v == w,
+        _ => false,
+    }
+}
+
+/// Prove exclusivity by propositional logic over complementary conjuncts
+/// (no z3 needed), including structural atoms like `link*(x, y)`.
 fn syntactically_exclusive(a: &Rule, b: &Rule) -> bool {
     let mut ca = Vec::new();
     let mut cb = Vec::new();
     conjuncts(&a.guard, &mut ca);
     conjuncts(&b.guard, &mut cb);
-    ca.iter().any(|p| {
-        cb.iter().any(|q| match (p, q) {
-            (Guard::Not(inner), other) | (other, Guard::Not(inner)) => inner.as_ref() == other,
-            _ => false,
-        })
-    })
+    ca.iter()
+        .any(|p| cb.iter().any(|q| atoms_complementary(p, q)))
 }
 
 fn guards_exclusive(a: &Rule, b: &Rule) -> bool {
@@ -6352,5 +6395,95 @@ state 'check {
             err.iter().any(|e| e.contains("both guard at(check)")),
             "got: {err:?}"
         );
+    }
+
+    #[test]
+    fn other_complementary_atom_pairs_are_exclusive() {
+        // Flipped comparisons, eq/ne, null/notnull — all complementary by
+        // totality / law of excluded middle, no priority needed.
+        check_src(
+            r#"state 'start {
+  rule start {
+    x = 3; k = 'a; goto(check, x, k)
+  }
+}
+state 'check (x: int, k: sym) {
+  rule lt {
+    when (x < 4) =>
+    goto(end)
+  }
+  rule ge {
+    when (x >= 4) =>
+    goto(end)
+  }
+}
+"#,
+        )
+        .expect("x < 4 and x >= 4 must be exclusive");
+        check_src(
+            r#"state 'start {
+  rule start {
+    k = 'a; goto(check, k)
+  }
+}
+state 'check (k: sym) {
+  rule eq {
+    when (k == 'a) =>
+    goto(end)
+  }
+  rule ne {
+    when (k != 'a) =>
+    goto(end)
+  }
+}
+"#,
+        )
+        .expect("k == 'a and k != 'a must be exclusive");
+        check_src(
+            r#"state 'start {
+  rule start {
+    alloc(h, next); goto(check, h)
+  }
+}
+state 'check {
+  rule nul {
+    when (h.next == null) =>
+    goto(end)
+  }
+  rule non {
+    when (h.next != null) =>
+    goto(end)
+  }
+}
+"#,
+        )
+        .expect("h.next == null and != null must be exclusive");
+    }
+
+    #[test]
+    fn complementary_data_atom_overrides_unmodeled_link_star() {
+        // Even though link* is not in z3, the flipped cmp pair alone proves
+        // the two rules exclusive.
+        check_src(
+            r#"type Node = { next: @Node }
+state 'start {
+  rule start {
+    alloc(a, Node); alloc(b, Node); a.next = b; x = 1;
+    goto(check, a, b, x)
+  }
+}
+state 'check (a: @Node, b: @Node, x: int) {
+  rule lt {
+    when (x < 2) && (link*(a, b)) =>
+    goto(end)
+  }
+  rule ge {
+    when (x >= 2) =>
+    goto(end)
+  }
+}
+"#,
+        )
+        .expect("flipped comparison conjuncts must prove exclusivity");
     }
 }
