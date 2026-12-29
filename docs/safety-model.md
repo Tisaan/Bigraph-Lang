@@ -193,8 +193,15 @@ Goose-style grow arrays (`T[>..]` / `T[>..<]`) reuse the same link-edge
 discipline: a pointer element is a `Field` port on the target's link, so a
 live element blocks `drop` (§2). Growth never moves slots, so refs returned by
 `a.push(node)` stay valid across pushes. The deeper link pattern `link*(x, y)` is pure
-reachability over those edges — structural, never SMT. Numeric grades
-(`[h: 2]`) are exact-count assertions checked against the {0,1,ω} lattice.
+reachability over those edges — structural, never SMT. Recall the §8.1
+distinction: **`link(x, y)`** is the direct one-edge relation (`x` holds a
+link to `y`'s object; this is the exact-link condition `{own, selfOf}` that
+licenses `drop`), while **`link*(x, y)`** is its reflexive-transitive closure
+(0 or more `@T` field hops), used as a structural guard in `when`. Numeric
+grades (`[h: 2]`) are exact-count assertions checked against the {0,1,ω}
+lattice. The unified call checker (`Summary::check_call`) applies the link
+effect of pointer-valued container writes uniformly across method calls,
+`call builtin`, and `call *op` by raising the source handle's grade to ω.
 
 Maps (`map['sym, V]`, `map[string, V]`) are `own` handles with kind-coherent
 keys checked statically and at runtime; pointer-valued entries join real

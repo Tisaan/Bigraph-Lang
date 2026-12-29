@@ -349,8 +349,7 @@ last = s.pop();      // 6 — pop is only allowed on grow-shrink arrays
 
 ### Builtins as member methods (v0.2.5)
 
-Every builtin is callable as a **member on its main argument**, replacing the
-`call builtin array_push(a, v)` style: `a.push(v)`, `a.pop()`, `a.filter(f)`,
+Every builtin is callable as a **member on its main argument**: `a.push(v)`, `a.pop()`, `a.filter(f)`,
 `a.find(f)`, `a.sort(c)`, `a.count()`, `a.len()` / `a.len`, `m.has(k)`,
 `m.remove(k)`, `m.map_filter(f)`, `m.map_find(f)`, `h.drop()`, `x.add(n)`.
 The `call builtin name(…)` and first-class `builtin name` surfaces remain
@@ -362,13 +361,33 @@ agree on key/element sorts and §2 link effects. User-defined `fn` calls use
 the same checker via `FnSig::call_sig` (`Kind` / `OwnMove` parameter types),
 and the old coarse flat `Builtin::sig()` has been removed.
 
-### Deeper link pattern — `link*(x, y)` (v0.2.5)
+### Link patterns — `link()` and `link*(x, y)` (§8.1, v0.2.5)
 
-§8.1 reachability guard: `when (link*(a, b)) => …` fires when the object
-behind `b` is reachable from the object behind `a` through zero or more
-pointer-field hops (`x` itself counts: `link*(a, a)` is true when `a` is
-live). It is a structural (heap) test, not an SMT constraint — it is evaluated
-at runtime by the matcher and is not encoded in z3 exclusivity checks.
+In the bigraph model (`ideas/bigraph-memory-safety.md` §8.1), a **link** is a
+named edge joining every port that references the same heap object: the
+object's `self` port plus its `own`/`ref` handles and any `@T` field ports
+pointing to it. Link patterns refine how ports are connected:
+
+| Pattern (§8.1 notation) | Meaning in this implementation |
+| --- | --- |
+| `?x ⊥` | `x` is null (`when (x == null)` / `[x: 0]`). |
+| `?x ~ ?y` | `x` and `y` share a link — e.g. `borrow(y, x)` or `b.f = x` joins them. |
+| `link(?x, ?s)` | **Direct link**: the handle `x` references the object at address `s` — the one-hop edge created by `alloc(x, T)`, `borrow(y, x)`, or `p.f = x`. Its exact-link condition `{own(x), selfOf(s)}` is what licenses `drop(x)` (§2): any extra `ref` or field port on the same link blocks the drop. |
+| `link*(?x, ?s)` | **Reachability**: a path of ≥ 0 direct links from `x`'s object to `s`'s object through pointer fields — exposed in v0.2.5 as `when (link*(x, y)) => …`. Since ≥ 0 hops includes the empty path, `link*(a, a)` holds when `a` is live. |
+| `?x : 1 / ω / 0` | Grade refinement: linear / shared / null (`[h: 1]`, `[h: w]`, `[h: 0]`, or numeric `[h: 2]`). |
+
+`link(x, y)` is the *local* relation (one edge); `link*(x, y)` is its
+**reflexive-transitive closure** (any number of edges). For example, with
+`a.next = b; b.next = c`, both `link(a, b)` and `link(b, c)` hold, so
+`link*(a, c)` holds too; `link(a, c)` does not.
+
+The surface language exposes `link*(x, y)` as a structural guard in `when`
+conditions and `if`/`while`. Direct `link(x, y)` is tested with path guards
+such as `when (a.next != null)` (or by comparing a ref to an object); the
+`drop` rule checks the exact single-link condition automatically. `link*` is
+evaluated by a bounded BFS over the heap's link partition at runtime
+(`Heap::link_star`) and is **not** encoded in z3 exclusivity checks — like
+nullness and ADT tags, it is a structural heap fact, not an arithmetic one.
 
 ### Numeric grades (v0.2.5, R5)
 
@@ -570,7 +589,6 @@ A variable may hold **only one sort** in its whole scope:
 | `alloc(v, T[>..])` / `alloc(v, T[>..<])` | Goose-style grow-only / grow-shrink array (v0.2.5): `v.push(x)`, `v.pop()`, `v.len`, dynamic-bounds `v[i]` |
 | `x.method(args)` | member-style builtin call (v0.2.5): `a.push(v)`, `a.filter(f)`, `m.has(k)`, `h.drop()`, … |
 | `when (link*(x, y)) =>` | deeper link pattern (v0.2.5): reachability guard — y's object reachable from x's via pointer fields |
-| `when (link*(x, y)) =>` | deeper link pattern (v0.2.5): reachability guard — y's object reachable from x's via pointer fields |
 | `v = b['f]` / `b["f"] = v` / `b['f] = null` | index-signature indexing on a custom type that declares `[key: 'sym]: V` / `[key: string]: V` (read/write/delete); named fields use dot syntax |
 | `call builtin map_has(m, k)` / `map_remove(m, k)` / `map_filter(m, pred)` / `map_find(m, pred)` | map membership, delete, and higher-order filter/find (§v0.2.5) |
 | `match x { C { … } \| _ { … } }` | **sugar** — desugars to `x is C` guarded dispatch rules; checked exhaustive statically |
@@ -717,7 +735,7 @@ enough even when the body handles `own` values and the loop is followed by
 src/ast.rs       AST: Program { rules, fns, types, priorities, paths, path_uses, state_sigs, matches }
 src/parser.rs    hand-rolled lexer + parser (rule sugar: optional at(name), parens; §9.9 builtin forms)
 src/sugar.rs     desugaring: if/while/match → rules, implicit end + goto(end), call-builtin lowering
-src/builtins.rs  §9.9 built-in registry: Builtin enum + static FnSig per built-in
+src/builtins.rs  §9.9 built-in registry: Builtin enum + dependent CallSig/ParamType
 src/heap.rs      the bigraph: frames stack, objs, dense link partition; drop = exact-link match
 src/checker.rs   static checker: kinds + grades, z3 guard exclusivity, named paths, state sigs
 src/bytecode.rs  flat instruction arena (Ins) over interned u32 operands

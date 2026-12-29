@@ -406,6 +406,12 @@ methods (`a.push(v)`, `a.pop()`, `a.len`), member-style builtins on all values
 and numeric invariant grades `[h: 2]` are also in v0.2.5 — see
 `examples/grow-array.lb`, `examples/method-calls.lb`, `examples/linkstar.lb`.
 
+Recall §8.1: `link(x, y)` is the underlying one-hop edge (`x` points directly
+at `y`'s object, the exact-link condition checked by `drop`), while
+`link*(x, y)` is its reflexive-transitive closure over `@T` fields. All `fn`
+and built-in calls are checked against dependent parameter types (`CallSig`),
+so argument sorts and §2 link effects are validated uniformly.
+
 ## 9. Control flow with `if` / `while` sugar
 
 ```text

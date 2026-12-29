@@ -40,6 +40,13 @@ On top of 0.2.4 (v0.2.4 is frozen):
   real link edges, so a live element blocks `drop` (§2 exact-link rule).
 - **Deeper link pattern**: `when (link*(x, y)) => …` — §8.1 reachability
   guard, evaluated structurally at runtime (not an SMT constraint).
+  `link(x, y)` is the direct one-edge relation (`x` references `y`'s object);
+  `link*(x, y)` is its reflexive-transitive closure through pointer fields.
+- **Unified call checking**: `CallSig` / `ParamType` (dependent parameter
+  types `ReceiverKey`, `ReceiverElem`, `ReceiverIndex`, plus `Kind` /
+  `OwnMove` for user functions) replace per-op checks; `Builtin::sig()` /
+  `sig_of()` are removed, and `FnSig::call_sig` brings user `fn` calls under
+  the same `Summary::check_call`.
 - **Numeric grades (R5)**: invariant constraints accept exact counts `[h: 2]`;
   checked against the {0,1,ω} lattice as 0 → null, 1 → linear, n ≥ 2 → ω.
 - New examples: `map-basics.lb`, `custom-index.lb` (positive),

@@ -443,7 +443,9 @@ See `examples/custom-index.lb`. Goose-style arrays `int[>..]` / `int[>..<]` with
 `a.len`, member-style builtins (`m.has(k)`, `a.filter(f)`, `h.drop()`),
 `link*(x, y)` reachability guards and numeric grades `[h: 2]` are covered by
 `examples/grow-array.lb`, `examples/method-calls.lb` and
-`examples/linkstar.lb`.
+`examples/linkstar.lb`. `link(x, y)` is the one-hop edge (`x` references
+`y`'s object); `link*(x, y)` asks whether such edges form a path of ≥ 0 hops
+from `x` to `y`.
 
 ## Step 10 — subtyping
 

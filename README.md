@@ -82,10 +82,12 @@ state 'sum {
   signature's key/value sorts; types without one reject bracket indexing.
 - **Goose-style resizable arrays, link* guards, numeric grades (v0.2.5)**:
   `T[>..]` / `T[>..<]` with `a.push(v)` / `a.pop()` / `a.len` (growth never
-  moves slots, so refs stay stable), `link*(x, y)` reachability guards (§8.1),
+  moves slots, so refs stay stable), `link*(x, y)` reachability guards (§8.1:
+  `link` is one direct edge, `link*` its reflexive-transitive closure),
   and exact-count invariant grades `[h: 2]` (R5). Builtins are callable as
   member methods on their main argument (`a.push(v)`, `a.filter(f)`,
-  `m.has(k)`, `h.drop()`).
+  `m.has(k)`, `h.drop()`). All user `fn` and built-in calls share one
+  dependent-signature checker (`CallSig` / `ParamType`) in the compiler.
 - **Declaration-only variables (§9.10)**: `var x: T` declares `x` with a type
   but no value; it must be assigned on every path before any read or
   cross-state `goto` (definite-assignment check, compile-time).
