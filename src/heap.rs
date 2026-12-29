@@ -1279,4 +1279,62 @@ mod tests {
             b.port_link.get(&pb).map(|_| a.port_link[&pa]).as_ref()
         );
     }
+
+    // ---- v0.2.5 grow-array / link* heap tests ----
+
+    #[test]
+    fn grow_array_push_len_pop_and_shrink_flag() {
+        let mut h = Heap::default();
+        let a = h.fresh();
+        h.alloc_grow(a, FieldSort::Int, false);
+        assert_eq!(h.array_len(a), Some(0));
+        assert!(!h.array_shrinkable(a));
+        h.grow_push_value(a, Value::Int(3)).unwrap();
+        h.grow_push_value(a, Value::Int(4)).unwrap();
+        assert_eq!(h.array_len(a), Some(2));
+        assert!(h.grow_pop_value(a).is_err()); // grow-only: rejects pop
+        let s = h.fresh();
+        h.alloc_grow(s, FieldSort::Int, true);
+        h.grow_push_value(s, Value::Int(9)).unwrap();
+        assert!(h.array_shrinkable(s));
+        assert_eq!(h.grow_pop_value(s).unwrap(), Value::Int(9));
+        assert_eq!(h.array_len(s), Some(0));
+    }
+
+    #[test]
+    fn grow_array_ptr_ref_stability() {
+        let mut h = Heap::default();
+        let arr = h.fresh();
+        h.alloc_grow(arr, FieldSort::Ptr("N".into()), false);
+        let p = h.fresh();
+        h.alloc(p, vec!["v".into()]);
+        let r = h.fresh();
+        h.grow_push_ptr(arr, p, Some(r)).unwrap();
+        // push more elements — the earlier ref stays on p's link
+        let p2 = h.fresh();
+        h.alloc(p2, vec!["v".into()]);
+        h.grow_push_ptr(arr, p2, None).unwrap();
+        assert_eq!(h.array_len(arr), Some(2));
+        assert_eq!(h.link_of(&Port::Ref(r)), h.link_of(&Port::Own(p)));
+        assert!(h.drop(p).is_err()); // exact-link rule blocks drop
+    }
+
+    #[test]
+    fn link_star_walks_multihop_and_cycles() {
+        let mut h = Heap::default();
+        let a = h.fresh();
+        let b = h.fresh();
+        let c = h.fresh();
+        let oa = h.alloc(a, vec!["next".into()]);
+        let ob = h.alloc(b, vec!["next".into()]);
+        let oc = h.alloc(c, vec!["next".into()]);
+        h.set_ptr_field(oa, "next", b);
+        h.set_ptr_field(ob, "next", c);
+        assert!(h.link_star(a, c));
+        assert!(h.link_star(a, a));
+        assert!(!h.link_star(c, a));
+        // cycle: c.next = a — terminates
+        h.set_ptr_field(oc, "next", a);
+        assert!(h.link_star(c, b));
+    }
 }

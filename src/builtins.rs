@@ -318,4 +318,14 @@ mod tests {
             assert_eq!(b.sig().params[0].0, "map");
         }
     }
+
+    #[test]
+    fn push_and_pop_builtins_have_signatures() {
+        assert_eq!(Builtin::lookup("push"), Some(Builtin::ArrayPush));
+        assert_eq!(Builtin::lookup("pop"), Some(Builtin::ArrayPop));
+        assert_eq!(Builtin::ArrayPush.name(), "push");
+        assert_eq!(Builtin::ArrayPop.name(), "pop");
+        assert_eq!(Builtin::sig_of("push"), Some(Builtin::ArrayPush.sig()));
+        assert_eq!(Builtin::ArrayPop.sig().params.len(), 2);
+    }
 }

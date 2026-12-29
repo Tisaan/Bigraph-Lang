@@ -68,7 +68,7 @@ state 'done {
 "#,
     ),
     (
-        "double-drop (must fail)",
+        "double-drop (must fail statically)",
         r#"state 'start {
   rule start {
     alloc(h, next); drop(h); drop(h); goto(done)
@@ -173,6 +173,198 @@ state 'done {
 }
 "#,
     ),
+    (
+        "map literal/var indexing + member methods (ok)",
+        r#"state 'start {
+  rule start {
+    alloc(m, map['sym, int]);
+    m['a] = 7;
+    k = 'a;
+    v = m[k];
+    h = m.has('a);
+    b = call(n2int, h); acc = v; acc += b;
+    m.remove('a);
+    n = m.len;
+    drop(m);
+    goto(end, n)
+  }
+}
+
+fn n2int(b: bool) -> int { if (b == true) { ret 1 }; ret 0 }
+"#,
+    ),
+    (
+        "index signature bracket indexing + drop (ok)",
+        r#"type Box = { next: @Box, [key: 'sym]: int }
+state 'start {
+  rule start {
+    alloc(b, Box);
+    alloc(t, Box);
+    b['val] = 7;
+    t['val] = 3;
+    b.next = t;
+    x = b['val];
+    y = t['val];
+    acc = x; acc += y;
+    b['val] = null;
+    drop(b);
+    goto(end, acc)
+  }
+}
+"#,
+    ),
+    (
+        "Goose grow-only / grow-shrink arrays + member calls (ok)",
+        r#"state 'start {
+  rule start {
+    alloc(a, int[>..]);
+    a.push(10);
+    x = 5; a.push(x);
+    n = a.len;
+    v = a[0];
+    acc = n; acc += v;
+    drop(a);
+    alloc(s, int[>..<]);
+    s.push(4); s.push(6);
+    last = s.pop();
+    acc += last;
+    drop(s);
+    goto(end, acc)
+  }
+}
+"#,
+    ),
+    (
+        "stable pointer refs across grow pushes (ok)",
+        r#"type Node = { next: @Node, val: int }
+state 'start {
+  rule start {
+    alloc(a, Node[>..]);
+    alloc(p, Node);
+    p.val = 9;
+    r = a.push(p);
+    alloc(q, Node);
+    a.push(q);
+    alloc(u, Node);
+    a.push(u);
+    v = r.val;
+    goto(end, v)
+  }
+}
+"#,
+    ),
+    (
+        "link*(x, y) reachability guard (ok)",
+        r#"type Node = { next: @Node, val: int }
+state 'start {
+  rule start {
+    alloc(a, Node);
+    alloc(b, Node);
+    alloc(c, Node);
+    a.next = b;
+    b.next = c;
+    a.val = 42;
+    goto(check, a, c)
+  }
+}
+state 'check {
+  rule reachable {
+    when (link*(a, c)) =>
+    v = a.val;
+    goto(end, v)
+  }
+}
+"#,
+    ),
+    (
+        "numeric grade invariant (ok)",
+        r#"type N = { next: @N }
+state 'start {
+  rule start {
+    alloc(h, N);
+    r = &h;
+    goto(check, h)
+  }
+}
+state 'check {
+  rule c [h: 2] {
+    goto(end)
+  }
+}
+"#,
+    ),
+    (
+        "map key sort mismatch (must fail statically)",
+        r#"state 'start {
+  rule start {
+    alloc(m, map[string, int]);
+    m['a] = 1;
+    goto(end)
+  }
+}
+"#,
+    ),
+    (
+        "bracket indexing without index signature (must fail statically)",
+        r#"type Box = { val: int }
+state 'start {
+  rule start {
+    alloc(b, Box);
+    b['val] = 1;
+    goto(end)
+  }
+}
+"#,
+    ),
+    (
+        "pop on grow-only array (must fail statically)",
+        r#"state 'start {
+  rule start {
+    alloc(a, int[>..]);
+    a.push(1);
+    x = a.pop();
+    goto(end, x)
+  }
+}
+"#,
+    ),
+    (
+        "drop with live grow-array pointer element (must fail statically)",
+        r#"type Node = { next: @Node, val: int }
+state 'start {
+  rule start {
+    alloc(a, Node[>..]);
+    alloc(p, Node);
+    a.push(p);
+    drop(p);
+    goto(end)
+  }
+}
+"#,
+    ),
+    (
+        "pop on empty grow-shrink array (must fail dynamically)",
+        r#"state 'start {
+  rule start {
+    alloc(a, int[>..<]);
+    x = a.pop();
+    goto(end, x)
+  }
+}
+"#,
+    ),
+    (
+        "grow array out-of-bounds index (must fail dynamically)",
+        r#"state 'start {
+  rule start {
+    alloc(a, int[>..]);
+    a.push(1);
+    v = a[1];
+    goto(end, v)
+  }
+}
+"#,
+    ),
 ];
 
 fn main() -> ExitCode {
@@ -216,8 +408,9 @@ fn main() -> ExitCode {
                 check.as_ref().map(|_| ()).map_err(|e| e.len())
             );
         }
-        let should_pass = !name.contains("must fail");
-        match (&check, should_pass) {
+        let expect_static_ok = !name.contains("must fail statically");
+        let expect_dynamic_ok = !name.contains("must fail");
+        match (&check, expect_static_ok) {
             (Ok(()), true) => println!("  static: OK"),
             (Err(errs), false) => {
                 println!("  static: rejected as expected:");
@@ -239,22 +432,25 @@ fn main() -> ExitCode {
                 continue;
             }
         }
-        if should_pass {
-            let mut r = runner::Runner::new("start");
-            match r.run(&program, 1000) {
-                Ok(msg) => println!("  dynamic: {msg}"),
-                Err(e) => {
-                    println!("  dynamic: ERROR {e}");
-                    failed += 1;
-                }
-            }
-        } else {
-            // negative cases must ALSO be unmatchable at runtime (matcher-enforced safety, §4)
+        if !expect_static_ok && !expect_dynamic_ok {
+            // Static rejection is already confirmed; negative cases must ALSO
+            // be unmatchable at runtime (matcher-enforced safety, §4).
             let mut r = runner::Runner::new("start");
             match r.run(&program, 1000) {
                 Err(e) => println!("  dynamic: rejected at runtime as expected: {e}"),
                 Ok(msg) => {
                     println!("  dynamic: UNEXPECTEDLY RAN: {msg}");
+                    failed += 1;
+                }
+            }
+            continue;
+        }
+        if expect_dynamic_ok {
+            let mut r = runner::Runner::new("start");
+            match r.run(&program, 1000) {
+                Ok(msg) => println!("  dynamic: {msg}"),
+                Err(e) => {
+                    println!("  dynamic: ERROR {e}");
                     failed += 1;
                 }
             }

@@ -11,7 +11,7 @@ Current version: **v0.2.4** (see [`../CHANGELOG.md`](../CHANGELOG.md)).
 ## Build & run
 
 ```sh
-./build.sh                 # builds and runs the built-in test suite (6 cases)
+./build.sh                 # builds and runs the built-in test suite (18 cases)
 
 # run a single example file (after build):
 ./target/debug/lambda_bigraph run examples/list-sum.lb        # ok

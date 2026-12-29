@@ -2919,4 +2919,139 @@ state 'start {
         );
         assert_eq!(acc, Value::Int(2));
     }
+
+    // ---- v0.2.5 deeper runner tests ----
+
+    #[test]
+    fn grow_array_ref_stability_across_pushes() {
+        // Goose guarantee: a ref returned by push on a @T array stays valid
+        // after many later pushes (slots never move).
+        let acc = run_acc(
+            r#"type Node = { next: @Node, val: int }
+state 'start {
+  rule start {
+    alloc(a, Node[>..]);
+    alloc(p, Node);
+    p.val = 9;
+    r = a.push(p);
+    alloc(q1, Node); a.push(q1);
+    alloc(q2, Node); a.push(q2);
+    alloc(q3, Node); a.push(q3);
+    v = r.val;
+    acc = v;
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(9));
+    }
+
+    #[test]
+    fn grow_array_pop_ptr_and_empty_errors() {
+        let err = run_err(
+            r#"state 'start {
+  rule start {
+    alloc(a, int[>..<]);
+    x = a.pop();
+    goto(end, x)
+  }
+}
+"#,
+        );
+        assert!(err.contains("pop on empty array"), "got: {err}");
+        let err = run_err(
+            r#"state 'start {
+  rule start {
+    alloc(a, int[>..]);
+    a.push(1);
+    v = a[3];
+    goto(end, v)
+  }
+}
+"#,
+        );
+        assert!(err.contains("out of bounds"), "got: {err}");
+        let err = run_err(
+            r#"state 'start {
+  rule start {
+    alloc(a, int[>..<]);
+    a.push(1);
+    x = a.pop();
+    y = a.pop();
+    goto(end, y)
+  }
+}
+"#,
+        );
+        assert!(err.contains("pop on empty array"), "got: {err}");
+    }
+
+    #[test]
+    fn link_star_multihop_and_nonreachable() {
+        let acc = run_acc(
+            r#"type Node = { next: @Node, val: int }
+state 'start {
+  rule start {
+    alloc(a, Node);
+    alloc(b, Node);
+    alloc(c, Node);
+    a.next = b;
+    b.next = c;
+    a.val = 1;
+    c.val = 2;
+    goto(check, a, b, c)
+  }
+}
+state 'check {
+  rule far {
+    when (link*(a, c)) =>
+    acc = 100;
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(100));
+        let acc = run_acc(
+            r#"type Node = { next: @Node, val: int }
+state 'start {
+  rule start {
+    alloc(a, Node);
+    alloc(b, Node);
+    a.val = 7;
+    b.val = 8;
+    goto(check, a, b)
+  }
+}
+state 'check {
+  rule near {
+    when (link*(a, a)) =>
+    acc = a.val;
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(7));
+    }
+
+    #[test]
+    fn member_builtins_map_find_and_array_find() {
+        let acc = run_acc(
+            r#"fn is_big(x: int) -> int { if (x >= 10) { ret 1 }; ret 0 }
+state 'start {
+  rule start {
+    alloc(a, [int; 3]);
+    a[0] = 2; a[1] = 12; a[2] = 3;
+    f = fn is_big;
+    v = a.find(f);
+    acc = v;
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(12));
+    }
 }

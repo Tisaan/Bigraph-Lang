@@ -46,7 +46,9 @@ On top of 0.2.4 (v0.2.4 is frozen):
   `bad-map-key.lb`, `bad-map-value.lb`, `bad-custom-index-field.lb`,
   `grow-array.lb`, `grow-array-ptr.lb`, `method-calls.lb`, `linkstar.lb`
   (positive), `bad-grow-only-pop.lb`, `bad-grow-ptr-drop.lb` (negative).
-  143 unit tests, 68 examples (27 positive exit 0, 41 `bad-*` exit 1).
+  162 unit tests + 18-case suite, 68 examples (27 positive exit 0, 41 `bad-*` exit 1).
+  The suite now covers maps, index signatures, Goose grow arrays, stable
+  pointer refs, `link*`, numeric grades, and static + dynamic negative cases.
 - Docs: Maps section + ops table + example index in the language reference,
   README tour / status / releases, guides, safety model, tutorial.
 

@@ -2769,4 +2769,110 @@ state 'start {
             );
         }
     }
+
+    // ---- v0.2.5 deeper parser tests ----
+
+    #[test]
+    fn grow_array_types_and_alloc_parse() {
+        let p = parse(
+            r#"type Node = { next: @Node, val: int }
+state 'start {
+  rule start {
+    alloc(a, int[>..]);
+    alloc(s, Node[>..<]);
+    a.push(1);
+    x = a.len;
+    y = s.pop();
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect("grow array types and methods must parse");
+        let ops = &p.rules[0].effect;
+        assert!(
+            matches!(ops[0], Op::AllocGrow(_, FieldSort::Grow(_, false))),
+            "expected grow-only AllocGrow, got: {:?}",
+            ops[0]
+        );
+        assert!(
+            matches!(ops[1], Op::AllocGrow(_, FieldSort::Grow(_, true))),
+            "expected grow-shrink AllocGrow, got: {:?}",
+            ops[1]
+        );
+        assert!(matches!(ops[2], Op::GrowPush { .. }), "got: {:?}", ops[2]);
+        assert!(matches!(ops[3], Op::ArrayLen { .. }), "got: {:?}", ops[3]);
+        assert!(matches!(ops[4], Op::GrowPop { .. }), "got: {:?}", ops[4]);
+    }
+
+    #[test]
+    fn member_builtin_calls_parse_all_forms() {
+        let p = parse(
+            r#"fn id(x: int) -> int { ret x }
+state 'start {
+  rule start {
+    alloc(m, map['sym, int]);
+    m['a] = 1;
+    h = m.has('a);
+    m.remove('a);
+    n = m.len;
+    f = fn id;
+    out = call builtin array_filter(a, f);
+    c = a.count();
+    h.drop();
+    x.add(2);
+    goto(end, n)
+  }
+}
+"#,
+        )
+        .expect("member-style builtin calls must parse");
+        let ops = &p.rules[0].effect;
+        assert!(ops.iter().any(|o| matches!(o, Op::MapHas { .. })));
+        assert!(ops.iter().any(|o| matches!(o, Op::MapRemove { .. })));
+        assert!(ops.iter().any(|o| matches!(o, Op::ArrayCount { .. })));
+        assert!(ops.iter().any(|o| matches!(o, Op::Drop(..))));
+        assert!(ops.iter().any(|o| matches!(o, Op::Add(..))));
+    }
+
+    #[test]
+    fn link_star_and_numeric_grade_parse() {
+        let p = parse(
+            r#"type N = { next: @N }
+state 'start {
+  rule start {
+    goto(check, x, y)
+  }
+}
+state 'check {
+  rule c [h: 3] {
+    when (link*(x, y)) =>
+    goto(end)
+  }
+}
+"#,
+        )
+        .expect("link* and numeric grade must parse");
+        let c = p.rules.iter().find(|r| r.name == "c").unwrap();
+        assert!(format!("{:?}", c.guard).contains("LinkStar"));
+        assert!(format!("{:?}", c.inv).contains("Num(3)"));
+    }
+
+    #[test]
+    fn unknown_method_and_bad_grow_syntax_are_parse_errors() {
+        assert!(
+            parse(
+                "state 'start { rule start { a.frobnicate(1); goto(end) } }
+"
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                "state 'start { rule start { alloc(a, int[>..x]); goto(end) } }
+"
+            )
+            .is_err()
+        );
+    }
 }

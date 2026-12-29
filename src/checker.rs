@@ -263,7 +263,7 @@ impl Summary {
     /// Validate a value being written into a map / index-signature entry with
     /// value sort `val`.
     pub fn check_map_value(
-        &self,
+        &mut self,
         program: &Program,
         val: &FieldSort,
         src: &str,
@@ -281,6 +281,10 @@ impl Summary {
                         "{what}: value expects @{pt} (or subtype), but {src} holds {t}"
                     ));
                 }
+                // A pointer entry joins a Field port onto src's link (§2),
+                // so src is now shared and cannot be dropped while present.
+                self.grades
+                    .insert(src.to_string(), self.grade_of_var(src).max(2));
             }
             fs => {
                 let got = self
@@ -304,6 +308,14 @@ impl Summary {
     /// Check an int index on a grow array (dynamic bound — only negative
     /// literals and var static sorts are checked statically).
     fn check_grow_index(&self, idx: &Index, arr: &str) -> Result<(), String> {
+        match idx {
+            Index::Sym(_) | Index::Str(_) => {
+                return Err(format!(
+                    "{arr}[{idx:?}]: array index must be int, got sym/string"
+                ));
+            }
+            _ => {}
+        }
         if let Index::Lit(i) = idx
             && *i < 0
         {
@@ -5825,5 +5837,210 @@ state 'start {
 "#,
         )
         .expect("member-style builtin calls must check");
+    }
+
+    // ---- v0.2.5 deeper checker tests ----
+
+    #[test]
+    fn grow_array_index_and_push_sort_errors() {
+        let err = check_src(
+            r#"state 'start {
+  rule start {
+    alloc(a, int[>..]);
+    a.push(1);
+    v = a["x"];
+    goto(end, v)
+  }
+}
+"#,
+        )
+        .expect_err("string index into grow array must be rejected");
+        assert!(
+            err.iter().any(|e| e.contains("array index must be int")),
+            "got: {err:?}"
+        );
+        let err = check_src(
+            r#"state 'start {
+  rule start {
+    alloc(a, int[>..]);
+    a[-1] = 7;
+    goto(end)
+  }
+}
+"#,
+        )
+        .expect_err("negative literal index must be rejected");
+        assert!(
+            err.iter().any(|e| e.contains("negative index")),
+            "got: {err:?}"
+        );
+        let err = check_src(
+            r#"type Node = { next: @Node }
+type Other = { v: int }
+state 'start {
+  rule start {
+    alloc(a, Node[>..]);
+    alloc(x, Other);
+    a.push(x);
+    goto(end)
+  }
+}
+"#,
+        )
+        .expect_err("wrong pointer element must be rejected");
+        assert!(
+            err.iter().any(|e| e.contains("element expects @Node")),
+            "got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn member_builtins_reject_wrong_receiver() {
+        let err = check_src(
+            r#"state 'start {
+  rule start {
+    alloc(m, map['sym, int]);
+    m.push(1);
+    goto(end)
+  }
+}
+"#,
+        )
+        .expect_err("push on a map must be rejected");
+        assert!(
+            err.iter().any(|e| e.contains("is not a grow array")),
+            "got: {err:?}"
+        );
+        let err = check_src(
+            r#"state 'start {
+  rule start {
+    alloc(a, [int; 2]);
+    h = a.has('x);
+    goto(end, h)
+  }
+}
+"#,
+        )
+        .expect_err("has on an array must be rejected");
+        assert!(
+            err.iter().any(|e| e.contains("is not a map")),
+            "got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn member_drop_respects_borrow_rule() {
+        let err = check_src(
+            r#"state 'start {
+  rule start {
+    alloc(h, next);
+    r = &h;
+    h.drop();
+    goto(end)
+  }
+}
+"#,
+        )
+        .expect_err("member drop with live borrow must be rejected");
+        assert!(
+            err.iter().any(|e| e.contains("link grade is")),
+            "got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn index_signature_inherited_and_adt_rejected_in_parser() {
+        check_src(
+            r#"type Base = { [key: 'sym]: int }
+type Child = Base { name: string }
+state 'start {
+  rule start {
+    alloc(c, Child);
+    c['x] = 5;
+    v = c['x];
+    c.name = "n";
+    goto(end, v)
+  }
+}
+"#,
+        )
+        .expect("inherited index signature must check");
+    }
+
+    #[test]
+    fn index_signature_pointer_value_drop_rule() {
+        let err = check_src(
+            r#"type Node = { next: @Node }
+type Box = { [key: 'sym]: @Node }
+state 'start {
+  rule start {
+    alloc(b, Box);
+    alloc(n, Node);
+    b['k] = n;
+    drop(n);
+    goto(end)
+  }
+}
+"#,
+        )
+        .expect_err("drop blocked by live pointer entry in an index signature");
+        assert!(
+            err.iter().any(|e| e.contains("link grade is")),
+            "got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn numeric_grade_zero_and_one_checks() {
+        check_src(
+            r#"state 'start {
+  rule start {
+    alloc(h, next);
+    goto(check, h)
+  }
+}
+state 'check {
+  rule c [h: 1] {
+    goto(end)
+  }
+}
+"#,
+        )
+        .expect("numeric grade 1 must check on a linear own handle");
+        check_src(
+            r#"state 'start {
+  rule start {
+    alloc(h, next);
+    drop(h);
+    goto(check, h)
+  }
+}
+state 'check {
+  rule c [h: 0] {
+    goto(end)
+  }
+}
+"#,
+        )
+        .expect("numeric grade 0 must check on a null own handle");
+    }
+
+    #[test]
+    fn numeric_grade_zero_on_null_and_one_on_linear() {
+        check_src(
+            r#"state 'start {
+  rule start {
+    alloc(h, next);
+    goto(check, h)
+  }
+}
+state 'check {
+  rule c [h: 1] {
+    goto(end)
+  }
+}
+"#,
+        )
+        .expect("numeric grade 1 must check on a linear own handle");
     }
 }
