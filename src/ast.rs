@@ -222,6 +222,9 @@ pub enum Type {
     Fn(FnSigType),
     /// `map[K, V]` — K is `'sym` or `string`.
     Map(Box<Type>, Box<Type>),
+    /// Resizable array `vec[T]` (v0.2.5): grows with `push`, shrinks with
+    /// `pop`; `len(v)` is dynamic, indices are bounds-checked at runtime.
+    Vec(Box<Type>),
     Union(Vec<Type>),
 }
 
@@ -246,6 +249,7 @@ impl Type {
             Type::Array(elem, n) => format!("[{}, {n}]", elem.name()),
             Type::Fn(sig) => sig.name(),
             Type::Map(k, v) => format!("map[{}, {}]", k.name(), v.name()),
+            Type::Vec(e) => format!("vec[{}]", e.name()),
             Type::Union(ts) => ts.iter().map(|t| t.name()).collect::<Vec<_>>().join(" | "),
         }
     }
@@ -257,7 +261,7 @@ impl Type {
         match self {
             Type::Prim(s) => Ok((Sort::kind_of(*s), Some(*s))),
             Type::Handle(k, _) => Ok((*k, None)),
-            Type::Array(..) => Ok((VarKind::Own, None)),
+            Type::Array(..) | Type::Vec(_) => Ok((VarKind::Own, None)),
             Type::Fn(_) => Ok((VarKind::Fn, Some(Sort::Fn))),
             Type::Map(_, _) => Ok((VarKind::Own, None)),
             Type::Union(ts) => {
@@ -316,6 +320,7 @@ impl Type {
             Type::Map(_, _) => Err(
                 "map[K, V] is an owning handle type — use it in `var`, fn params/returns or state signatures, not as a field/array element sort".into()
             ),
+            Type::Vec(elem) => Ok(FieldSort::Vec(Box::new(elem.to_field_sort()?))),
             Type::Union(ts) => Ok(FieldSort::Union(
                 ts.iter()
                     .map(Type::to_field_sort)
@@ -541,6 +546,8 @@ pub enum FieldSort {
     Ptr(String),
     /// Fixed-size array of an element sort (`[int; 4]`, `[@T; 8]`).
     Array(Box<FieldSort>, usize),
+    /// Resizable array of an element sort (`vec[int]`, `vec[@T]`).
+    Vec(Box<FieldSort>),
     /// Union type (`int | string`, `@A | @B`, …): a value fits when it fits
     /// at least one member.
     Union(Vec<FieldSort>),
@@ -569,6 +576,7 @@ impl FieldSort {
             FieldSort::Sym => "sym".into(),
             FieldSort::Ptr(t) => format!("@{t}"),
             FieldSort::Array(elem, n) => format!("[{}, {n}]", elem.name()),
+            FieldSort::Vec(elem) => format!("vec[{}]", elem.name()),
             FieldSort::Union(ts) => ts.iter().map(|t| t.name()).collect::<Vec<_>>().join(" | "),
             FieldSort::Fn(sig) => sig.name(),
         }
@@ -810,6 +818,9 @@ pub enum Guard {
     /// ADT constructor test: `x is Circle` / `x is not Circle`
     /// (desugared match arms use this; `Circle` is a declared variant).
     IsCtor(String, String),
+    /// Deeper link pattern (§8.1, v0.2.5): `link*(x, y)` — y is reachable
+    /// from x through ≥ 0 link hops (path in the pointer graph).
+    LinkStar(String, String),
 }
 
 /// An index: array `int` literal/var, or map `'sym` / `"string"` literal/var.
@@ -890,6 +901,8 @@ impl VarKind {
 pub enum Grade {
     Linear, // : 1
     Shared, // : ω
+    /// Numeric grade (v0.2.5, R5): exactly n referencing ports.
+    Num(u32),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -922,6 +935,19 @@ pub enum Op {
     /// can tell constructor allocs from product-type allocs.)
     AllocTypedCtor(String, String),
     AllocArray(String, FieldSort), // alloc(x, [T; n]) — fixed-size array
+    AllocVec(String, FieldSort),   // alloc(x, vec[T]) — resizable array (v0.2.5)
+    VecPush {
+        arr: String,
+        src: String,
+    }, // call builtin vec_push(a, v)
+    VecPushLit {
+        arr: String,
+        val: Value,
+    }, // call builtin vec_push(a, lit)
+    VecPop {
+        dst: String,
+        arr: String,
+    }, // dst = call builtin vec_pop(a)
     ArrayRead {
         dst: String,
         arr: String,

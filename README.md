@@ -80,6 +80,9 @@ state 'sum {
   **index signature** (`type Box = { next: @Box, [key: 'sym]: int }`) can be
   bracket-indexed (`b['val]`, `b[k] = v`, `b['val] = null`) with the
   signature's key/value sorts; types without one reject bracket indexing.
+- **Resizable arrays, link* guards, numeric grades (v0.2.5)**: `vec[T]` with
+  `vec_push` / `vec_pop` / `len`, `link*(x, y)` reachability guards (§8.1),
+  and exact-count invariant grades `[h: 2]` (R5).
 - **Declaration-only variables (§9.10)**: `var x: T` declares `x` with a type
   but no value; it must be assigned on every path before any read or
   cross-state `goto` (definite-assignment check, compile-time).
@@ -118,8 +121,8 @@ runner executes a flat bytecode IR over an interned (`u32`-id) dense heap
 (`src/bytecode.rs`, `src/sym.rs`): no per-step string/clone allocation, O(1)
 exact-link `drop` check, semantics and error output unchanged. Comptime dispatch
 specialization (`src/compile.rs`) prunes statically false guards and dispatches
-directly when one candidate remains. **133 unit tests + 6-case suite + 62 examples**
-(21 positive exit 0, 41 `bad-*` exit 1).
+directly when one candidate remains. **141 unit tests + 6-case suite + 66 examples**
+(25 positive exit 0, 41 `bad-*` exit 1).
 
 Not yet done: machine-checked (Rocq) proof of the core calculus, SMT-inferred loop
 invariants, I/O, concurrency, resizable arrays, cycle GC. See §10 of the idea doc
@@ -139,7 +142,8 @@ and `docs/language-reference.md` → Known v1 limitations.
   governed by the signature's sorts; named fields stay dot-only and types
   without a signature reject bracket indexing. New examples:
   `map-basics.lb`, `bad-map-key.lb`, `bad-map-value.lb`, `custom-index.lb`,
-  `bad-custom-index-field.lb`. 133 tests, 62 examples.
+  `bad-custom-index-field.lb`, plus `vec-basics.lb`, `vec-ptr.lb`,
+  `linkstar.lb`, `bad-vec-pop-empty.lb`. 141 tests, 66 examples.
 - **v0.2.4** (2026-12-23, retagged) — the v0.2.4 tag now points here (supersedes
   the earlier v0.2.4 commit; includes v0.2.5's §9.10 work):
   - **Higher-order array built-ins**: `array_filter(a, pred)` /

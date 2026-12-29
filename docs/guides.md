@@ -400,6 +400,10 @@ signature's sorts (named fields like `next` still use dot syntax). A type
 without an index signature rejects bracket indexing entirely. See
 `examples/custom-index.lb`, `examples/bad-custom-index-field.lb`.
 
+Resizable arrays `vec[T]` (`alloc(v, vec[int])`, `vec_push`, `vec_pop`, `len`),
+the `link*(x, y)` reachability guard, and numeric invariant grades `[h: 2]` are
+also in v0.2.5 — see `examples/vec-basics.lb`, `examples/linkstar.lb`.
+
 ## 9. Control flow with `if` / `while` sugar
 
 ```text

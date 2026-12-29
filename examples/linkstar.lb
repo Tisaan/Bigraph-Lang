@@ -1,0 +1,24 @@
+// POSITIVE (v0.2.5): deeper link pattern link*(x, y) — a guard testing that
+// y's object is reachable from x's object through pointer fields (≥ 0 hops).
+// Here b is reachable from a via a.next, so the `reachable` rule fires and
+// returns b.val = 42.
+
+type Node = { next: @Node, val: int }
+
+state 'start {
+  rule start {
+    alloc(a, Node);
+    alloc(b, Node);
+    a.next = b;
+    goto(check, a, b)
+  }
+}
+
+state 'check {
+  rule reachable {
+    when (link*(a, b)) =>
+    a.val = 42;
+    v = a.val;
+    goto(end, v)
+  }
+}

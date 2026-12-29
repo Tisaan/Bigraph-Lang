@@ -49,6 +49,13 @@ pub enum Port {
     Field(Name, u32), // obj id, interned field id
 }
 
+/// Array payload of an object: fixed-size `[T; n]` or resizable `vec[T]`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ArrayKind {
+    Fixed(FieldSort, usize),
+    Vec(FieldSort, Vec<u32>), // element sort, live slot field ids (len = capacity used)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Obj {
     pub id: Name,
@@ -61,8 +68,8 @@ pub struct Obj {
     /// ADT constructor tag, if allocated via `alloc(x, C)` where `C` is a
     /// variant of a sum type. Immutable after allocation.
     pub tag: Option<(String, String)>, // (adt, variant)
-    /// Array element sort and length, if this is `[T; n]`.
-    pub array: Option<(FieldSort, usize)>,
+    /// Array payload: fixed `[T; n]` or resizable `vec[T]` (v0.2.5).
+    pub array: Option<ArrayKind>,
     /// Map key sort, value sort, and live keys → interned field ids.
     pub map: Option<(FieldSort, FieldSort, BTreeMap<String, u32>)>,
 }
@@ -434,7 +441,7 @@ impl Heap {
                 fields: field_ids.clone(),
                 type_name: None,
                 tag: None,
-                array: Some((elem, len)),
+                array: Some(ArrayKind::Fixed(elem, len)),
                 map: None,
             },
         );
@@ -446,11 +453,174 @@ impl Heap {
         id
     }
 
-    /// Length of an array object (None for ordinary objects).
+    /// Length of an array object (None for ordinary objects). For a vec,
+    /// the live element count.
     pub fn array_len(&self, var: Name) -> Option<usize> {
         self.obj_of_var(var)
             .and_then(|id| self.objs.get(&id))
-            .and_then(|o| o.array.as_ref().map(|(_, n)| *n))
+            .and_then(|o| {
+                o.array.as_ref().map(|a| match a {
+                    ArrayKind::Fixed(_, n) => *n,
+                    ArrayKind::Vec(_, slots) => slots.len(),
+                })
+            })
+    }
+
+    /// Element sort of an array/vec object.
+    pub fn array_elem_sort(&self, obj: Name) -> Option<FieldSort> {
+        self.objs.get(&obj)?.array.as_ref().map(|a| match a {
+            ArrayKind::Fixed(e, _) | ArrayKind::Vec(e, _) => e.clone(),
+        })
+    }
+
+    /// Allocate a resizable vec. Slots are allocated lazily by vec_push.
+    pub fn alloc_vec(&mut self, var: Name, elem: FieldSort) -> Name {
+        let id = self.fresh();
+        self.objs.insert(
+            id,
+            Obj {
+                id,
+                fields: Vec::new(),
+                type_name: None,
+                tag: None,
+                array: Some(ArrayKind::Vec(elem, Vec::new())),
+                map: None,
+            },
+        );
+        self.new_link_with([Port::Own(var), Port::SelfOf(id)]);
+        self.frame_mut().owns.insert(var);
+        id
+    }
+
+    /// Append a data value to a vec (grows the slot list).
+    pub fn vec_push(&mut self, var: Name, v: Value) -> Result<(), String> {
+        let id = self.obj_of_var(var).ok_or("vec is null")?;
+        let fi = {
+            let obj = self.objs.get_mut(&id).ok_or("vec object gone")?;
+            match &mut obj.array {
+                Some(ArrayKind::Vec(_, slots)) => {
+                    let fi = sym::intern_num(slots.len() as i64);
+                    slots.push(fi);
+                    fi
+                }
+                _ => return Err("variable is not a vec".into()),
+            }
+        };
+        self.write_field(id, fi, v);
+        Ok(())
+    }
+
+    /// Append a pointer element to a vec (joins the field port to target's link).
+    pub fn vec_push_ptr(&mut self, var: Name, target: Name) -> Result<(), String> {
+        let id = self.obj_of_var(var).ok_or("vec is null")?;
+        let fi = {
+            let obj = self.objs.get_mut(&id).ok_or("vec object gone")?;
+            match &mut obj.array {
+                Some(ArrayKind::Vec(_, slots)) => {
+                    let fi = sym::intern_num(slots.len() as i64);
+                    slots.push(fi);
+                    fi
+                }
+                _ => return Err("variable is not a vec".into()),
+            }
+        };
+        if let Some(li) = self.link_of(&Port::Own(target)) {
+            self.join(Port::Field(id, fi), li);
+        } else {
+            self.remove_from_link(&Port::Field(id, fi));
+        }
+        Ok(())
+    }
+
+    /// Pop the last slot id of a vec, or error on empty/non-vec.
+    fn vec_pop_slot(&mut self, var: Name) -> Result<(Name, u32), String> {
+        let id = self.obj_of_var(var).ok_or("vec is null")?;
+        let obj = self.objs.get_mut(&id).ok_or("vec object gone")?;
+        match &mut obj.array {
+            Some(ArrayKind::Vec(_, slots)) => {
+                let fi = slots.pop().ok_or("vec_pop on empty vec")?;
+                Ok((id, fi))
+            }
+            _ => Err("variable is not a vec".into()),
+        }
+    }
+
+    /// Restore a popped slot (used when the pop turns out to be the wrong kind).
+    fn vec_push_slot_back(&mut self, id: Name, fi: u32) {
+        if let Some(obj) = self.objs.get_mut(&id)
+            && let Some(ArrayKind::Vec(_, slots)) = &mut obj.array
+        {
+            slots.push(fi);
+        }
+    }
+
+    /// Pop the last element of a vec as a data value. Errors on empty vec or
+    /// when the slot holds a pointer.
+    pub fn vec_pop_value(&mut self, var: Name) -> Result<Value, String> {
+        let (id, fi) = self.vec_pop_slot(var)?;
+        let is_ptr = self
+            .link_of(&Port::Field(id, fi))
+            .is_some_and(|li| self.links[li].self_of.is_some());
+        if is_ptr {
+            self.vec_push_slot_back(id, fi);
+            return Err("vec_pop: top element is a pointer — use a ref destination".into());
+        }
+        let val = self.read_field(id, fi).cloned();
+        self.field_values.remove(&(id, fi));
+        self.remove_from_link(&Port::Field(id, fi));
+        val.ok_or_else(|| "vec_pop: top element has no value".to_string())
+    }
+
+    /// Pop the last element of a vec as a ref: binds `dst`'s ref port onto
+    /// the popped pointer slot's link. Errors on empty vec or data slot.
+    pub fn vec_pop_ref(&mut self, var: Name, dst: Name) -> Result<(), String> {
+        let (id, fi) = self.vec_pop_slot(var)?;
+        let li = self.link_of(&Port::Field(id, fi));
+        let is_ptr = li.is_some_and(|li| self.links[li].self_of.is_some());
+        if !is_ptr {
+            self.vec_push_slot_back(id, fi);
+            return Err("vec_pop: top element is a data slot, not a pointer".into());
+        }
+        let li = li.unwrap();
+        self.remove_from_link(&Port::Field(id, fi));
+        self.join(Port::Ref(dst), li);
+        self.frame_mut().refs.insert(dst);
+        Ok(())
+    }
+
+    /// Reachability in the link graph (§8.1 link*(x, y)): is the object
+    /// behind var `y` reachable from the object behind var `x` through ≥ 0
+    /// pointer-field hops? x == y (same object) counts as reachable.
+    pub fn link_star(&self, x: Name, y: Name) -> bool {
+        let Some(cur) = self.obj_of_var(x) else {
+            return false;
+        };
+        let Some(goal) = self.obj_of_var(y) else {
+            return false;
+        };
+        if cur == goal {
+            return true;
+        }
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(cur);
+        let mut stack = vec![cur];
+        while let Some(id) = stack.pop() {
+            let Some(obj) = self.objs.get(&id) else {
+                continue;
+            };
+            for f in &obj.fields {
+                if let Some(li) = self.link_of(&Port::Field(id, *f))
+                    && let Some(next) = self.links[li].self_of
+                    && seen.insert(next)
+                {
+                    if next == goal {
+                        return true;
+                    }
+                    stack.push(next);
+                }
+            }
+        }
+        false
     }
 
     fn array_obj_and_index(&self, var: Name, i: i64) -> Result<(Name, u32), String> {
@@ -458,7 +628,11 @@ impl Heap {
         let len = self
             .objs
             .get(&id)
-            .and_then(|o| o.array.as_ref().map(|(_, n)| *n))
+            .and_then(|o| o.array.as_ref())
+            .map(|a| match a {
+                ArrayKind::Fixed(_, n) => *n,
+                ArrayKind::Vec(_, slots) => slots.len(),
+            })
             .ok_or("variable is not an array")?;
         if i < 0 || i as usize >= len {
             return Err(format!("array index {i} out of bounds (len {len})"));

@@ -1,0 +1,25 @@
+// POSITIVE (v0.2.5): vec of pointers vec[@Node] — push allocs, pop returns a
+// ref, and the §2 exact-link drop rule still applies: a live element blocks
+// drop(v) until it is popped.
+
+type Node = { next: @Node, val: int }
+
+state 'start {
+  rule start {
+    alloc(v, vec[@Node]);
+    alloc(a, Node);
+    alloc(b, Node);
+    a.val = 1;
+    b.val = 2;
+    call builtin vec_push(v, a);
+    call builtin vec_push(v, b);
+    n = len(v);               // 2
+    r = call builtin vec_pop(v);   // ref to b
+    s = r.val;                // 2
+    acc = s; acc += n;        // 4
+    junk = call builtin vec_pop(v);   // pop ref to a (unused)
+    drop(v);
+    goto(end, acc)
+  }
+
+}

@@ -310,14 +310,9 @@ impl Runner {
             .map(|(_, s)| s.clone())
     }
 
-    /// Element sort of an array object, from the heap (arrays have no type name).
+    /// Element sort of an array/vec object, from the heap (arrays have no type name).
     fn array_elem_sort(&self, obj_id: Name) -> Option<FieldSort> {
-        self.heap
-            .objs
-            .get(&obj_id)?
-            .array
-            .as_ref()
-            .map(|(elem, _)| elem.clone())
+        self.heap.array_elem_sort(obj_id)
     }
 
     /// Is field `f` of obj_id a pointer field (declared `@T`)?
@@ -644,6 +639,13 @@ impl Runner {
                     Some((_, variant)) => &variant == c,
                     None => false, // not an ADT object (or null) → test fails
                 }
+            }
+            // §8.1 deeper link pattern: link*(x, y) — y's object reachable
+            // from x's object through pointer fields (≥ 0 hops).
+            Atom::LinkStar(x, y) => {
+                let xn = self.var_num_at(label, *x);
+                let yn = self.var_num_at(label, *y);
+                self.heap.link_star(xn, yn)
             }
         };
         if cache.len() <= i {
@@ -1027,6 +1029,10 @@ impl Runner {
             .obj_of_var(n)
             .and_then(|id| self.heap.objs.get(&id))
             .and_then(|o| o.array.clone())
+            .map(|a| match a {
+                heap::ArrayKind::Fixed(e, n) => (e, n),
+                heap::ArrayKind::Vec(e, slots) => (e, slots.len()),
+            })
             .ok_or_else(|| format!("higher-order array op: '{an}' is not an array"))?;
         let mut vals = Vec::with_capacity(len);
         for i in 0..len {
@@ -1218,6 +1224,83 @@ impl Runner {
                 self.heap.alloc_typed(n, fields, Some(tname.clone()));
                 if let Some((ks, vs)) = index.index_sig_of(tname) {
                     self.heap.set_index_sig(n, ks, vs);
+                }
+            }
+            Ins::AllocVec(v, sort) => {
+                let vn = sym::name(*v);
+                let FieldSort::Vec(elem) = sort else {
+                    return Err(format!("alloc({vn}, {:?}): expected vec[T]", sort.name()));
+                };
+                let n = self.var_num(*v);
+                if self.heap.obj_of_var(n).is_none() {
+                    self.heap.alloc_vec(n, (**elem).clone());
+                }
+            }
+            Ins::VecPush { arr, src } => {
+                let n = self.var_num(*arr);
+                let an = sym::name(*arr);
+                let sn = self.var_num(*src);
+                let sname = sym::name(*src);
+                let elem = self
+                    .heap
+                    .obj_of_var(n)
+                    .and_then(|id| self.heap.array_elem_sort(id))
+                    .ok_or_else(|| format!("vec_push({an}, {sname}): {an} is not a vec"))?;
+                match elem {
+                    FieldSort::Ptr(pt) => {
+                        if !self.heap.target_alive(sn, "own") {
+                            return Err(format!("vec_push({an}, {sname}): source is dangling"));
+                        }
+                        if let Some(o) = self.heap.obj_of_var(sn)
+                            && let Some(t) =
+                                self.heap.objs.get(&o).and_then(|ob| ob.type_name.clone())
+                            && !index.object_matches_ptr(&t, &pt)
+                        {
+                            return Err(format!(
+                                "vec_push({an}, {sname}): element expects @{pt}, but {sname} holds {t}"
+                            ));
+                        }
+                        self.heap.vec_push_ptr(n, sn)?;
+                    }
+                    _ => {
+                        let v = self.heap.get_value(sn).cloned().ok_or_else(|| {
+                            format!("vec_push({an}, {sname}): source has no value")
+                        })?;
+                        self.heap.vec_push(n, v)?;
+                    }
+                }
+            }
+            Ins::VecPushLit { arr, val } => {
+                let n = self.var_num(*arr);
+                let an = sym::name(*arr);
+                self.heap
+                    .vec_push(n, val.clone())
+                    .map_err(|e| format!("vec_push({an}, {val:?}): {e}"))?;
+            }
+            Ins::VecPop { dst, arr } => {
+                let n = self.var_num(*arr);
+                let an = sym::name(*arr);
+                let d = self.var_num(*dst);
+                // Decide by element sort: pointer vecs pop as a ref, data
+                // vecs pop as a value.
+                let elem = self
+                    .heap
+                    .obj_of_var(n)
+                    .and_then(|id| self.heap.array_elem_sort(id))
+                    .ok_or_else(|| format!("vec_pop({an}): {an} is not a vec"))?;
+                match elem {
+                    FieldSort::Ptr(_) => {
+                        self.heap
+                            .vec_pop_ref(n, d)
+                            .map_err(|e| format!("vec_pop({an}): {e}"))?;
+                    }
+                    _ => {
+                        let v = self
+                            .heap
+                            .vec_pop_value(n)
+                            .map_err(|e| format!("vec_pop({an}): {e}"))?;
+                        self.heap.set_value(d, v);
+                    }
                 }
             }
             Ins::AllocTypedCtor(v, ctor) => {
@@ -2728,5 +2811,57 @@ state 'start {
 "#,
         );
         assert_eq!(acc, Value::Int(18));
+    }
+
+    #[test]
+    fn vec_push_pop_runs() {
+        let acc = run_acc(
+            r#"state 'start {
+  rule start {
+    alloc(v, vec[int]);
+    call builtin vec_push(v, 10);
+    call builtin vec_push(v, 20);
+    x = 5;
+    call builtin vec_push(v, x);
+    n = len(v);
+    a = v[0];
+    b = v[1];
+    c = v[2];
+    acc = a; acc += b; acc += c; acc += n;
+    last = call builtin vec_pop(v);
+    acc += last;
+    drop(v);
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(43)); // 10+20+5+3+5
+    }
+
+    #[test]
+    fn link_star_guard_dispatches() {
+        let acc = run_acc(
+            r#"type Node = { next: @Node, val: int }
+state 'start {
+  rule start {
+    alloc(a, Node);
+    alloc(b, Node);
+    a.next = b;
+    a.val = 42;
+    goto(check, a, b)
+  }
+}
+state 'check {
+  rule reachable {
+    when (link*(a, b)) =>
+    v = a.val;
+    acc = v;
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(42));
     }
 }

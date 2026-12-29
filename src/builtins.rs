@@ -50,6 +50,8 @@ pub enum Builtin {
     MapFilter,
     MapFind,
     Add,
+    VecPush,
+    VecPop,
 }
 
 impl Builtin {
@@ -75,6 +77,8 @@ impl Builtin {
             Builtin::MapFilter => "map_filter",
             Builtin::MapFind => "map_find",
             Builtin::Add => "add",
+            Builtin::VecPush => "vec_push",
+            Builtin::VecPop => "vec_pop",
         }
     }
 
@@ -100,6 +104,8 @@ impl Builtin {
             "map_filter" => Builtin::MapFilter,
             "map_find" => Builtin::MapFind,
             "add" => Builtin::Add,
+            "vec_push" => Builtin::VecPush,
+            "vec_pop" => Builtin::VecPop,
             _ => return None,
         })
     }
@@ -217,6 +223,16 @@ impl Builtin {
             Builtin::Add => FnSig {
                 params: vec![p("dst", VarKind::Const, Some(Sort::Num)), c("rhs")],
                 ret: Some((VarKind::Const, Some(Sort::Num))),
+            },
+            // vec_push(arr, src): append a value to a resizable vec
+            Builtin::VecPush => FnSig {
+                params: vec![p("arr", VarKind::Own, None), c("src")],
+                ret: None,
+            },
+            // vec_pop(dst, arr): remove and return the last element (null if empty)
+            Builtin::VecPop => FnSig {
+                params: vec![c("dst"), p("arr", VarKind::Own, None)],
+                ret: Some((VarKind::Const, Some(Sort::Top))),
             },
         }
     }

@@ -10,12 +10,12 @@
 - Union and function signature type
 ## 0.2.5
 - Map
-- resizable array
+- resizable array (vec[T], vec_push/vec_pop)
 - index signature
-- numeric grade
-- Deeper link pattern
+- numeric grade (R5, [h: n])
+- Deeper link pattern (link*(x, y))
 ## 0.2.6
-- Counterexample-driven error messages (Z-3)
+- Counterexample-driven error messages (Z-3), colored error message
 - path-sensitive join pruning with z3
 - SMT-inferred loop invariants 
 ## 0.3.X

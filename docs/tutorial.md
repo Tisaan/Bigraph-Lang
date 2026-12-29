@@ -439,7 +439,9 @@ Also `map_remove(m, k)`, `map_filter(m, pred)` and `map_find(m, pred)` take
 Custom types can declare an index signature to enable bracket indexing: with
 `type Box = { next: @Box, [key: 'sym]: int }`, `b['val] = 7` and `x = b["val"]`
 read/write index-signature entries (named fields like `next` use dot syntax).
-See `examples/custom-index.lb`.
+See `examples/custom-index.lb`. Resizable arrays `vec[T]` (push/pop/len),
+`link*(x, y)` reachability guards and numeric grades `[h: 2]` are covered by
+`examples/vec-basics.lb` and `examples/linkstar.lb`.
 
 ## Step 10 — subtyping
 

@@ -626,6 +626,29 @@ pub fn builtin_call_op(
                 other => panic!("add rhs must be a var or literal, got {other:?}"),
             }
         }
+        B::VecPush => {
+            // vec_push(arr, src) — src var or literal
+            let arr = var(args);
+            match args.remove(0) {
+                Arg::Var(src) => Op::VecPush { arr, src },
+                Arg::Lit(v) => Op::VecPushLit { arr, val: v },
+                other => panic!("vec_push value must be a var or literal, got {other:?}"),
+            }
+        }
+        B::VecPop => {
+            // dst = call builtin vec_pop(arr), or vec_pop(dst, arr)
+            let (d, arr) = if args.len() == 1 {
+                (
+                    dst.clone()
+                        .expect("vec_pop needs a destination var: dst = call builtin vec_pop(arr)"),
+                    var(args),
+                )
+            } else {
+                (var(args), var(args))
+            };
+            let _ = dst;
+            Op::VecPop { dst: d, arr }
+        }
     }
 }
 

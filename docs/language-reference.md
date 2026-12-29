@@ -319,6 +319,43 @@ state 'start {
   rule). `map[K, V]` is not allowed as a custom-type field or array element sort
   (those require link-edge ownership rules of their own).
 
+### Resizable arrays — `vec[T]` (v0.2.5)
+
+`alloc(v, vec[int])` / `alloc(v, vec[@Node])` allocates a **resizable array**
+whose length grows and shrinks at runtime. Indexing `v[i]` / `v[i] = x` works
+like fixed arrays but with a **dynamic** bound (out-of-range is a runtime
+error, not a compile error); `n = len(v)` is the live length.
+
+```lb
+alloc(v, vec[int]);
+call builtin vec_push(v, 10);      // literal
+x = 5; call builtin vec_push(v, x); // var
+n = len(v);                        // 2
+last = call builtin vec_pop(v);   // removes + returns the last element
+```
+
+- `vec_push(v, src)` appends (value sorts copy; `@T` elements join real link
+  edges, so a live pointer element blocks `drop(v)` — §2 exact-link rule).
+- `vec_pop` returns the last element — a **ref** for `vec[@T]`, a value
+  otherwise; popping an empty vec is a runtime error. `vec[T]` is an `own`
+  handle usable in `var`, fn params/returns and state signatures, like maps.
+
+### Deeper link pattern — `link*(x, y)` (v0.2.5)
+
+§8.1 reachability guard: `when (link*(a, b)) => …` fires when the object
+behind `b` is reachable from the object behind `a` through zero or more
+pointer-field hops (`x` itself counts: `link*(a, a)` is true when `a` is
+live). It is a structural (heap) test, not an SMT constraint — it is evaluated
+at runtime by the matcher and is not encoded in z3 exclusivity checks.
+
+### Numeric grades (v0.2.5, R5)
+
+Invariant constraints accept an exact reference count: `[h: 2]` means
+"exactly 2 referencing ports on h's link". The static lattice stays
+{0, 1, ω}, so `n` is checked as `0 → null`, `1 → linear`, `n ≥ 2 → shared (ω)`
+— exact counts beyond the lattice are accepted as assertions and verified
+against the counted grade, per R5.
+
 ### Index signatures on custom types (v0.2.5)
 
 Bracket indexing on a custom type is allowed **only when the type declares an
@@ -508,6 +545,10 @@ A variable may hold **only one sort** in its whole scope:
 | `n = len(a)` | array length |
 | `v = a[i]` / `a[i] = v` / `a[i] = null` | array read/write (int indices, matcher-enforced bounds) |
 | `v = m[k]` / `m[k] = v` / `m[k] = null` | map read/write/delete (`'sym` or `string` key, literal or var); `len(m)` gives the live entry count |
+| `alloc(v, vec[T])` / `call builtin vec_push(v, x)` / `dst = call builtin vec_pop(v)` | resizable array (v0.2.5): grow/shrink, `len(v)` live length, `v[i]` bounds-checked at runtime |
+| `when (link*(x, y)) =>` | deeper link pattern (v0.2.5): reachability guard — y's object reachable from x's via pointer fields |
+| `alloc(v, vec[T])` / `call builtin vec_push(v, x)` / `dst = call builtin vec_pop(v)` | resizable array (v0.2.5): grow/shrink, `len(v)` live length, `v[i]` bounds-checked at runtime |
+| `when (link*(x, y)) =>` | deeper link pattern (v0.2.5): reachability guard — y's object reachable from x's via pointer fields |
 | `v = b['f]` / `b["f"] = v` / `b['f] = null` | index-signature indexing on a custom type that declares `[key: 'sym]: V` / `[key: string]: V` (read/write/delete); named fields use dot syntax |
 | `call builtin map_has(m, k)` / `map_remove(m, k)` / `map_filter(m, pred)` / `map_find(m, pred)` | map membership, delete, and higher-order filter/find (§v0.2.5) |
 | `match x { C { … } \| _ { … } }` | **sugar** — desugars to `x is C` guarded dispatch rules; checked exhaustive statically |
@@ -598,6 +639,12 @@ enough even when the body handles `own` values and the loop is followed by
 | `examples/array-hof.lb` | **higher-order array built-ins**: `array_filter` / `array_find` / `array_sort` / `array_count` with `fn` callbacks + var-to-var guards (`a < b`); acc = 20 |
 | `examples/union-sig.lb` | **union types & function-signature types**: `int \| string` in vars/fields/arrays/fn returns, nominal `fn double(…) -> int` and structural `fn(int) -> int`; acc = 2 |
 | `examples/map-basics.lb` | **v0.2.5 maps**: `map['sym, int]` / `map[string, int]`, literal/var indexing, `len`, delete, `map_has`/`map_remove`/`map_filter`/`map_find`; acc = 19 |
+| `examples/vec-basics.lb` | **v0.2.5 vec**: `vec[int]` push/pop/len/index; acc = 45 |
+| `examples/vec-ptr.lb` | **v0.2.5 vec[@Node]**: pointer elements join links (drop blocked until popped); acc = 4 |
+| `examples/linkstar.lb` | **v0.2.5 link\*(a, b)**: reachability guard dispatches on the pointer graph; v = 42 |
+| `examples/vec-basics.lb` | **v0.2.5 vec**: `vec[int]` push/pop/len/index; acc = 45 |
+| `examples/vec-ptr.lb` | **v0.2.5 vec[@Node]**: pointer elements join links (drop blocked until popped); acc = 4 |
+| `examples/linkstar.lb` | **v0.2.5 link\*(a, b)**: reachability guard dispatches on the pointer graph; v = 42 |
 | `examples/custom-index.lb` | **v0.2.5 index signatures**: `type Box = { next: @Box, [key: 'sym]: int }` — `b['val]` reads/writes index-signature entries (not named fields); `StrBox` with `[key: string]: int`; acc = 11 |
 | `examples/bad-drop-borrow.lb` | **rejected**: drop with live borrow (static + runtime) |
 | `examples/bad-double-drop.lb` | **rejected**: double free (static + runtime) |
@@ -639,6 +686,8 @@ enough even when the body handles `own` values and the loop is followed by
 | `examples/bad-fn-signature.lb` | **rejected statically**: assigning `fn other` to a nominal `fn double(…) -> int` type |
 | `examples/bad-map-key.lb` | **rejected statically (v0.2.5)**: `'a` (sym) key used on `map[string, int]` |
 | `examples/bad-map-value.lb` | **rejected statically (v0.2.5)**: `bool` value written into `map['sym, int]` |
+| `examples/bad-vec-pop-empty.lb` | **runtime error (v0.2.5)**: `vec_pop` on an empty vec |
+| `examples/bad-vec-pop-empty.lb` | **runtime error (v0.2.5)**: `vec_pop` on an empty vec |
 | `examples/bad-custom-index-field.lb` | **rejected statically (v0.2.5)**: `Box` declares no index signature, so `b['val]` is rejected even though `val` is a named field — use dot syntax `b.val` |
 
 ## Architecture

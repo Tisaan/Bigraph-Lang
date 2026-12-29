@@ -221,6 +221,8 @@ fn guard_truth_in(g: &Guard, label: &str, facts: &Facts) -> Option<bool> {
         // Var-to-var comparisons depend on two runtime values (and nullness /
         // ADT tags are heap state), so no static truth is available.
         Guard::CmpVar(_, _, _) | Guard::IsNull(_) | Guard::NotNull(_) | Guard::IsCtor(_, _) => None,
+        // link*(x, y) is heap reachability — no static truth
+        Guard::LinkStar(..) => None,
     }
 }
 
@@ -235,6 +237,10 @@ fn guard_reads(g: &Guard, vars: &mut HashSet<String>, fields: &mut HashSet<Strin
         Guard::Not(inner) => guard_reads(inner, vars, fields),
         Guard::Eq(v, _) | Guard::Ne(v, _) | Guard::Cmp(v, _, _) | Guard::IsCtor(v, _) => {
             vars.insert(v.clone());
+        }
+        Guard::LinkStar(x, y) => {
+            vars.insert(x.clone());
+            vars.insert(y.clone());
         }
         Guard::CmpVar(v, _, w) => {
             vars.insert(v.clone());
@@ -420,6 +426,7 @@ fn transfer(program: &Program, effects: &[Op], facts: &mut Facts) -> Transfer {
             | Op::AllocTyped(v, _)
             | Op::AllocTypedCtor(v, _)
             | Op::AllocArray(v, _)
+            | Op::AllocVec(v, _)
             | Op::AllocMap(v, _, _)
             | Op::Drop(v) => {
                 facts.lit.remove(v);
@@ -431,14 +438,17 @@ fn transfer(program: &Program, effects: &[Op], facts: &mut Facts) -> Transfer {
             | Op::ArraySort { dst, .. }
             | Op::ArrayCount { dst, .. }
             | Op::MapHas { dst, .. }
-            | Op::MapFind { dst, .. } => {
+            | Op::MapFind { dst, .. }
+            | Op::VecPop { dst, .. } => {
                 facts.lit.remove(dst);
             }
             Op::ArrayWrite { .. }
             | Op::ArrayWriteLit { .. }
             | Op::ArrayWriteNull { .. }
             | Op::MapRemove { .. }
-            | Op::MapFilter { .. } => {}
+            | Op::MapFilter { .. }
+            | Op::VecPush { .. }
+            | Op::VecPushLit { .. } => {}
             // indirect control flow / calls without a static target carry no
             // facts; field writes don't change scalar literal facts.
             Op::Ret(_)

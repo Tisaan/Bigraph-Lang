@@ -46,6 +46,19 @@ pub enum Ins {
     AllocTyped(u32, String), // var, type name (type names stay strings: few, and used for diagnostics)
     AllocTypedCtor(u32, String), // var, ctor name
     AllocArray(u32, FieldSort), // var, [T; n]
+    AllocVec(u32, FieldSort), // var, vec[T] (v0.2.5)
+    VecPush {
+        arr: u32,
+        src: u32,
+    },
+    VecPushLit {
+        arr: u32,
+        val: Value,
+    },
+    VecPop {
+        dst: u32,
+        arr: u32,
+    },
     ArrayRead {
         dst: u32,
         arr: u32,
@@ -142,6 +155,7 @@ pub enum Atom {
     Eq(u32, Value),
     Ne(u32, Value),
     IsCtor(u32, String), // var, ctor name (ctor names stay strings: compared against heap tag)
+    LinkStar(u32, u32),  // x, y — link*(x, y) reachability guard (v0.2.5)
 }
 
 /// A compiled rule: flat guard expression + instruction range.
@@ -207,6 +221,7 @@ fn lower_guard(g: &Guard, pool: &mut Vec<Atom>, low: &mut Lower) -> usize {
         Guard::Eq(v, val) => Atom::Eq(low.var(v), val.clone()),
         Guard::Ne(v, val) => Atom::Ne(low.var(v), val.clone()),
         Guard::IsCtor(v, c) => Atom::IsCtor(low.var(v), c.clone()),
+        Guard::LinkStar(x, y) => Atom::LinkStar(low.var(x), low.var(y)),
     };
     let i = pool.len();
     pool.push(atom);
@@ -265,6 +280,19 @@ fn lower_op(op: &Op, low: &mut Lower) -> Ins {
         Op::AllocTyped(v, t) => Ins::AllocTyped(low.var(v), t.clone()),
         Op::AllocTypedCtor(v, c) => Ins::AllocTypedCtor(low.var(v), c.clone()),
         Op::AllocArray(v, s) => Ins::AllocArray(low.var(v), s.clone()),
+        Op::AllocVec(v, s) => Ins::AllocVec(low.var(v), s.clone()),
+        Op::VecPush { arr, src } => Ins::VecPush {
+            arr: low.var(arr),
+            src: low.var(src),
+        },
+        Op::VecPushLit { arr, val } => Ins::VecPushLit {
+            arr: low.var(arr),
+            val: val.clone(),
+        },
+        Op::VecPop { dst, arr } => Ins::VecPop {
+            dst: low.var(dst),
+            arr: low.var(arr),
+        },
         Op::ArrayRead { dst, arr, idx } => Ins::ArrayRead {
             dst: low.var(dst),
             arr: low.var(arr),
@@ -461,6 +489,19 @@ pub fn op_to_ast(i: &Ins) -> Op {
         Ins::AllocTyped(v, t) => Op::AllocTyped(sym::name(*v), t.clone()),
         Ins::AllocTypedCtor(v, c) => Op::AllocTypedCtor(sym::name(*v), c.clone()),
         Ins::AllocArray(v, s) => Op::AllocArray(sym::name(*v), s.clone()),
+        Ins::AllocVec(v, s) => Op::AllocVec(sym::name(*v), s.clone()),
+        Ins::VecPush { arr, src } => Op::VecPush {
+            arr: sym::name(*arr),
+            src: sym::name(*src),
+        },
+        Ins::VecPushLit { arr, val } => Op::VecPushLit {
+            arr: sym::name(*arr),
+            val: val.clone(),
+        },
+        Ins::VecPop { dst, arr } => Op::VecPop {
+            dst: sym::name(*dst),
+            arr: sym::name(*arr),
+        },
         Ins::ArrayRead { dst, arr, idx } => Op::ArrayRead {
             dst: sym::name(*dst),
             arr: sym::name(*arr),

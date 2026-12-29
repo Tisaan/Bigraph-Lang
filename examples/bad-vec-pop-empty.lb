@@ -1,0 +1,10 @@
+// NEGATIVE (runtime, v0.2.5): popping an empty vec is a dynamic error.
+
+state 'start {
+  rule start {
+    alloc(v, vec[int]);
+    x = call builtin vec_pop(v);
+    goto(end, x)
+  }
+
+}

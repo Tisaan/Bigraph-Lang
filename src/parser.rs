@@ -829,6 +829,12 @@ impl Parser {
                 self.eat_punct(']')?;
                 Ok(Type::Map(Box::new(key), Box::new(val)))
             }
+            Tok::Ident(s) if s == "vec" && matches!(self.peek(), Tok::Punct('[')) => {
+                self.next(); // '['
+                let elem = self.parse_type()?;
+                self.eat_punct(']')?;
+                Ok(Type::Vec(Box::new(elem)))
+            }
             Tok::Ident(s) => match s.as_str() {
                 "int" => Ok(Type::Prim(Sort::Int)),
                 "float" => Ok(Type::Prim(Sort::Float)),
@@ -1257,6 +1263,7 @@ impl Parser {
                 Tok::Kw("null") => out.push(InvConstraint::Null(v)),
                 Tok::Kw("notnull") => out.push(InvConstraint::NotNull(v)),
                 Tok::Int(1) => out.push(InvConstraint::Grade(v, Grade::Linear)),
+                Tok::Int(n) => out.push(InvConstraint::Grade(v, Grade::Num(n as u32))),
                 Tok::Ident(s) if s == "w" || s == "omega" => {
                     out.push(InvConstraint::Grade(v, Grade::Shared))
                 }
@@ -1264,7 +1271,7 @@ impl Parser {
                     return Err(self.err_at(
                         &loc,
                         format!(
-                            "bad inv constraint for '{v}': expected own | ref | const | label | null | notnull | 1 | w, got {}",
+                            "bad inv constraint for '{v}': expected own | ref | const | label | null | notnull | <n> (numeric grade) | 1 | w, got {}",
                             tok_desc(&t)
                         ),
                     ))
@@ -1381,15 +1388,33 @@ impl Parser {
             return Ok(Guard::At(String::new()));
         }
         let mut g = self.parse_cond_atom()?;
-        while matches!(self.peek(), Tok::Punct('&')) {
-            self.next();
-            let a = self.parse_cond_atom()?;
-            g = Guard::And(Box::new(g), Box::new(a));
+        loop {
+            if matches!(self.peek(), Tok::Punct('&')) {
+                self.next();
+                let a = self.parse_cond_atom()?;
+                g = Guard::And(Box::new(g), Box::new(a));
+            } else {
+                break;
+            }
         }
         Ok(g)
     }
 
     fn parse_cond_atom(&mut self) -> PResult<Guard> {
+        // Deeper link pattern (§8.1): `link*(x, y)` — reachability guard.
+        // Checked before '!' so `!link*(x, y)` negates the reachability test.
+        if matches!(self.peek(), Tok::Ident(s) if s == "link")
+            && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct('*')))
+        {
+            self.next(); // link
+            self.next(); // *
+            self.eat_punct('(')?;
+            let x = self.ident()?;
+            self.eat_punct(',')?;
+            let y = self.ident()?;
+            self.eat_punct(')')?;
+            return Ok(Guard::LinkStar(x, y));
+        }
         // optional '!' negation
         if matches!(self.peek(), Tok::Punct('!')) {
             self.next();
@@ -1401,6 +1426,23 @@ impl Parser {
         let had_paren = matches!(self.peek(), Tok::Punct('('));
         if had_paren {
             self.next();
+        }
+        if matches!(self.peek(), Tok::Ident(s) if s == "link")
+            && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct('*')))
+        {
+            self.next(); // link
+            self.next(); // *
+            self.eat_punct('(')?;
+            let x = self.ident()?;
+            self.eat_punct(',')?;
+            let y = self.ident()?;
+            self.eat_punct(')')?;
+            return Ok(if had_paren {
+                self.eat_punct(')')?;
+                Guard::LinkStar(x, y)
+            } else {
+                Guard::LinkStar(x, y)
+            });
         }
         let path = self.parse_path()?;
         let head = path[0].clone();
@@ -1688,7 +1730,7 @@ impl Parser {
                 let v = self.ident()?;
                 self.eat_punct(',')?;
                 if matches!(self.peek(), Tok::Punct('['))
-                    || (matches!(self.peek(), Tok::Ident(s) if s == "map")
+                    || (matches!(self.peek(), Tok::Ident(s) if s == "map" || s == "vec")
                         && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct('['))))
                 {
                     let typ = self.parse_type()?;
@@ -1698,6 +1740,10 @@ impl Parser {
                             v,
                             k.to_field_sort().map_err(|e| self.err(e))?,
                             val.to_field_sort().map_err(|e| self.err(e))?,
+                        ),
+                        Type::Vec(e) => Op::AllocVec(
+                            v,
+                            FieldSort::Vec(Box::new(e.to_field_sort().map_err(|e| self.err(e))?)),
                         ),
                         other => Op::AllocArray(v, other.to_field_sort().map_err(|e| self.err(e))?),
                     });
