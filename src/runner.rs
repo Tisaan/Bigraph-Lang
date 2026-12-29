@@ -3054,4 +3054,29 @@ state 'start {
         );
         assert_eq!(acc, Value::Int(12));
     }
+
+    #[test]
+    fn complementary_link_star_guards_dispatch() {
+        let acc = run_acc(
+            r#"type Node = { next: @Node, val: int }
+state 'start {
+  rule start {
+    alloc(a, Node); alloc(b, Node); a.next = b; a.val = 42;
+    goto(check, a, b)
+  }
+}
+state 'check {
+  rule yes {
+    when (link*(a, b)) =>
+    v = a.val; acc = v; goto(end, acc)
+  }
+  rule no {
+    when (!(link*(a, b))) =>
+    acc = 0; goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(42));
+    }
 }

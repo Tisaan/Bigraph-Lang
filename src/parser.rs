@@ -1435,6 +1435,15 @@ impl Parser {
         if had_paren {
             self.next();
         }
+        // `!(cond)` — negation after an opening paren (e.g. `when (!(link*(a, b)))`).
+        if matches!(self.peek(), Tok::Punct('!')) {
+            self.next();
+            let inner = self.parse_cond_atom()?;
+            if had_paren {
+                self.eat_punct(')')?;
+            }
+            return Ok(Guard::Not(Box::new(inner)));
+        }
         if matches!(self.peek(), Tok::Ident(s) if s == "link")
             && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct('*')))
         {
@@ -2874,5 +2883,20 @@ state 'check {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn negated_link_star_parses() {
+        let p = parse(
+            r#"state 'start {
+  rule start {
+    when (!(link*(a, b))) =>
+    goto(end)
+  }
+}
+"#,
+        )
+        .expect("negated link* guard must parse");
+        assert!(format!("{:?}", p.rules[0].guard).contains("Not(LinkStar"));
     }
 }

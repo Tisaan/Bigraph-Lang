@@ -193,7 +193,10 @@ Goose-style grow arrays (`T[>..]` / `T[>..<]`) reuse the same link-edge
 discipline: a pointer element is a `Field` port on the target's link, so a
 live element blocks `drop` (§2). Growth never moves slots, so refs returned by
 `a.push(node)` stay valid across pushes. The deeper link pattern `link*(x, y)` is pure
-reachability over those edges — structural, never SMT. Recall the §8.1
+reachability over those edges — structural, never SMT. Guard exclusivity
+therefore treats non-complementary `link*` pairs conservatively (requiring
+`priority`), while exact Boolean complements `p` / `!p` are proved exclusive
+by propositional logic alone. Recall the §8.1
 distinction: **`link(x, y)`** is the direct one-edge relation (`x` holds a
 link to `y`'s object; this is the exact-link condition `{own, selfOf}` that
 licenses `drop`), while **`link*(x, y)`** is its reflexive-transitive closure

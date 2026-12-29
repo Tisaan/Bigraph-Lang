@@ -4527,7 +4527,38 @@ pub(crate) fn guard_satisfiable(g: &Guard, assumptions: &[(String, Value)]) -> b
     !matches!(solver.check(), SatResult::Unsat)
 }
 
+/// Top-level conjuncts of a guard (stripping the leading `At(label)`).
+fn conjuncts(g: &Guard, out: &mut Vec<Guard>) {
+    match g {
+        Guard::At(_) => {}
+        Guard::And(x, y) => {
+            conjuncts(x, out);
+            conjuncts(y, out);
+        }
+        other => out.push(other.clone()),
+    }
+}
+
+/// Boolean complement is provable without z3, even for structural atoms
+/// that SMT does not model (e.g. `link*(x, y)`): `p` and `!p` can never both
+/// hold. Also detects complementary conjuncts in `And` guards.
+fn syntactically_exclusive(a: &Rule, b: &Rule) -> bool {
+    let mut ca = Vec::new();
+    let mut cb = Vec::new();
+    conjuncts(&a.guard, &mut ca);
+    conjuncts(&b.guard, &mut cb);
+    ca.iter().any(|p| {
+        cb.iter().any(|q| match (p, q) {
+            (Guard::Not(inner), other) | (other, Guard::Not(inner)) => inner.as_ref() == other,
+            _ => false,
+        })
+    })
+}
+
 fn guards_exclusive(a: &Rule, b: &Rule) -> bool {
+    if syntactically_exclusive(a, b) {
+        return true;
+    }
     // v1: use z3 over the guard constraints; if SAT, the guards overlap.
     use z3::{Config, Context, SatResult, Solver};
 
@@ -6242,5 +6273,84 @@ state 'check {
 "#,
         )
         .expect("numeric grade 1 must check on a linear own handle");
+    }
+
+    #[test]
+    fn complementary_link_star_guards_are_exclusive_without_priority() {
+        check_src(
+            r#"type Node = { next: @Node, val: int }
+state 'start {
+  rule start {
+    alloc(a, Node); alloc(b, Node); a.next = b; a.val = 42;
+    goto(check, a, b)
+  }
+}
+state 'check {
+  rule yes {
+    when (link*(a, b)) =>
+    v = a.val; goto(end, v)
+  }
+  rule no {
+    when (!(link*(a, b))) =>
+    z = 0; goto(end, z)
+  }
+}
+"#,
+        )
+        .expect("p and !p are exclusive by Boolean complement, no priority needed");
+    }
+
+    #[test]
+    fn complementary_conjuncts_are_exclusive_without_priority() {
+        check_src(
+            r#"type Node = { next: @Node, val: int }
+state 'start {
+  rule start {
+    alloc(a, Node); alloc(b, Node); a.next = b; x = 1; a.val = 42;
+    goto(check, a, b, x)
+  }
+}
+state 'check {
+  rule yes [x:const] {
+    when (x > 0) && (link*(a, b)) =>
+    v = a.val; goto(end, v)
+  }
+  rule no [x:const] {
+    when (!(link*(a, b))) =>
+    z = 0; goto(end, z)
+  }
+}
+"#,
+        )
+        .expect("complementary conjuncts must be detected without priority");
+    }
+
+    #[test]
+    fn non_complementary_link_star_guards_still_require_priority() {
+        let err = check_src(
+            r#"type Node = { next: @Node, val: int }
+state 'start {
+  rule start {
+    alloc(a, Node); alloc(b, Node); a.next = b; a.val = 42;
+    goto(check, a, b)
+  }
+}
+state 'check {
+  rule ab {
+    when (link*(a, b)) =>
+    v = a.val; goto(end, v)
+  }
+  rule ba {
+    when (link*(b, a)) =>
+    z = 0; goto(end, z)
+  }
+}
+"#,
+        )
+        .expect_err("non-complementary structural guards are conservatively overlapping");
+        assert!(
+            err.iter().any(|e| e.contains("both guard at(check)")),
+            "got: {err:?}"
+        );
     }
 }
