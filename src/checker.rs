@@ -180,6 +180,124 @@ impl Summary {
         }
         0
     }
+
+    /// Is `v` a custom-type / ADT / anonymous-shape handle?
+    pub fn is_custom_type_handle(&self, v: &str) -> bool {
+        self.types.contains_key(v)
+            || self.tags.get(v).is_some_and(|t| !t.is_empty())
+            || self
+                .heap
+                .obj_of_var(self.vals.get(v).copied().unwrap_or(0))
+                .and_then(|id| self.heap.objs.get(&id))
+                .is_some_and(|o| o.type_name.is_some() || o.tag.is_some())
+    }
+
+    /// Error for bracket indexing on a custom type without an index signature.
+    pub fn no_index_sig_error(&self, program: &Program, v: &str) -> String {
+        let tname = self
+            .types
+            .get(v)
+            .cloned()
+            .or_else(|| {
+                self.tags.get(v).and_then(|t| {
+                    t.iter()
+                        .next()
+                        .and_then(|var| program.ctor_of(var).map(|(adt, _)| adt.to_string()))
+                })
+            })
+            .unwrap_or_else(|| "?".into());
+        format!(
+            "type {tname} declares no index signature — bracket indexing requires `[key: 'sym]: V` or `[key: string]: V` in its type declaration (named fields are accessed with dot syntax)"
+        )
+    }
+
+    /// Validate a map / index-signature key against the declared key sort
+    /// (`'sym` or `string`).
+    pub fn check_map_index(
+        &self,
+        idx: &Index,
+        key_sort: &FieldSort,
+        what: &str,
+    ) -> Result<(), String> {
+        let got = match idx {
+            Index::Sym(_) => FieldSort::Sym,
+            Index::Str(_) => FieldSort::Str,
+            Index::Lit(_) => {
+                return Err(format!(
+                    "{what}: map key must be a 'sym or \"string\" literal or var, got an int"
+                ));
+            }
+            Index::Var(v) => {
+                self.require_assigned(v)?;
+                let s = self
+                    .declared_types
+                    .get(v)
+                    .map(|t| t.name())
+                    .or_else(|| self.sorts.get(v).map(|s| s.name()))
+                    .unwrap_or_else(|| "unknown".into());
+                // Static sort is authoritative for key literals/vars; Sym vs Str.
+                match self.sorts.get(v) {
+                    Some(Sort::Sym) => FieldSort::Sym,
+                    Some(Sort::Str) => FieldSort::Str,
+                    _ => {
+                        return Err(format!(
+                            "{what}: map key '{v}' has sort {s}, expected {}",
+                            key_sort.name()
+                        ));
+                    }
+                }
+            }
+        };
+        if got != *key_sort {
+            return Err(format!(
+                "{what}: map key has sort {}, expected {}",
+                got.name(),
+                key_sort.name()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate a value being written into a map / index-signature entry with
+    /// value sort `val`.
+    pub fn check_map_value(
+        &self,
+        program: &Program,
+        val: &FieldSort,
+        src: &str,
+        what: &str,
+    ) -> Result<(), String> {
+        match val {
+            FieldSort::Ptr(pt) => {
+                if self.grade_of_var(src) == 0 {
+                    return Err(format!("{what}: pointer value needs a live object"));
+                }
+                if let Some(t) = type_of_var(program, self, src)
+                    && !program.object_matches_ptr(&t, pt)
+                {
+                    return Err(format!(
+                        "{what}: value expects @{pt} (or subtype), but {src} holds {t}"
+                    ));
+                }
+            }
+            fs => {
+                let got = self
+                    .sorts
+                    .get(src)
+                    .copied()
+                    .or_else(|| self.lit.get(src).map(Sort::of_value))
+                    .unwrap_or(Sort::Top);
+                if !sort_fits(elem_sort(fs), got) {
+                    return Err(format!(
+                        "{what}: value sort {}, source sort {}",
+                        fs.name(),
+                        got.name()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 pub fn check(program: &Program) -> Result<(), Vec<String>> {
@@ -1410,123 +1528,6 @@ fn elem_sort(fs: &FieldSort) -> Sort {
     }
 }
 
-/// Bracket indexing on a custom type requires an index signature declared in
-/// its type definition: `[key: 'sym]: V` or `[key: string]: V`.
-fn no_index_sig_error(program: &Program, ctx: &Summary, v: &str) -> String {
-    let tname = ctx
-        .types
-        .get(v)
-        .cloned()
-        .or_else(|| {
-            ctx.tags.get(v).and_then(|t| {
-                t.iter()
-                    .next()
-                    .and_then(|var| program.ctor_of(var).map(|(adt, _)| adt.to_string()))
-            })
-        })
-        .unwrap_or_else(|| "?".into());
-    format!(
-        "type {tname} declares no index signature — bracket indexing requires `[key: 'sym]: V` or `[key: string]: V` in its type declaration (named fields are accessed with dot syntax)"
-    )
-}
-
-/// Is `v` a custom-type / ADT / anonymous-shape handle?
-fn is_custom_type_handle(ctx: &Summary, v: &str) -> bool {
-    ctx.types.contains_key(v)
-        || ctx.tags.get(v).is_some_and(|t| !t.is_empty())
-        || ctx
-            .heap
-            .obj_of_var(ctx.vals.get(v).copied().unwrap_or(0))
-            .and_then(|id| ctx.heap.objs.get(&id))
-            .is_some_and(|o| o.type_name.is_some() || o.tag.is_some())
-}
-
-/// Validate a map key against the declared key sort (`'sym` or `string`).
-fn check_map_index(
-    ctx: &Summary,
-    idx: &Index,
-    key_sort: &FieldSort,
-    what: &str,
-) -> Result<(), String> {
-    let got = match idx {
-        Index::Sym(_) => FieldSort::Sym,
-        Index::Str(_) => FieldSort::Str,
-        Index::Lit(_) => {
-            return Err(format!(
-                "{what}: map key must be a 'sym or \"string\" literal or var, got an int"
-            ));
-        }
-        Index::Var(v) => {
-            ctx.require_assigned(v)?;
-            let s = ctx
-                .declared_types
-                .get(v)
-                .map(|t| t.name())
-                .or_else(|| ctx.sorts.get(v).map(|s| s.name()))
-                .unwrap_or_else(|| "unknown".into());
-            // Static sort is authoritative for key literals/vars; Sym vs Str.
-            match ctx.sorts.get(v) {
-                Some(Sort::Sym) => FieldSort::Sym,
-                Some(Sort::Str) => FieldSort::Str,
-                _ => {
-                    return Err(format!(
-                        "{what}: map key '{v}' has sort {s}, expected {}",
-                        key_sort.name()
-                    ));
-                }
-            }
-        }
-    };
-    if got != *key_sort {
-        return Err(format!(
-            "{what}: map key has sort {}, expected {}",
-            got.name(),
-            key_sort.name()
-        ));
-    }
-    Ok(())
-}
-
-/// Validate a value being written into a map with value sort `val`.
-fn check_map_value(
-    ctx: &Summary,
-    program: &Program,
-    val: &FieldSort,
-    src: &str,
-    what: &str,
-) -> Result<(), String> {
-    match val {
-        FieldSort::Ptr(pt) => {
-            if ctx.grade_of_var(src) == 0 {
-                return Err(format!("{what}: pointer value needs a live object"));
-            }
-            if let Some(t) = type_of_var(program, ctx, src)
-                && !program.object_matches_ptr(&t, pt)
-            {
-                return Err(format!(
-                    "{what}: value expects @{pt} (or subtype), but {src} holds {t}"
-                ));
-            }
-        }
-        fs => {
-            let got = ctx
-                .sorts
-                .get(src)
-                .copied()
-                .or_else(|| ctx.lit.get(src).map(Sort::of_value))
-                .unwrap_or(Sort::Top);
-            if !sort_fits(elem_sort(fs), got) {
-                return Err(format!(
-                    "{what}: value sort {}, source sort {}",
-                    fs.name(),
-                    got.name()
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
 /// §9.10 (v0.2.4): if `var` holds a declared function-signature type
 /// (nominal `fn name(…) -> T` or structural `fn(…) -> T`), check that the
 /// `Value::Fn(fname)` assigned to it matches that signature.
@@ -2485,7 +2486,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                 .cloned()
             {
                 let what = format!("{arr}[{:?}]", idx);
-                check_map_index(ctx, idx, &key, &what)?;
+                ctx.check_map_index(idx, &key, &what)?;
                 if ctx.grade_of_var(arr) == 0 {
                     return Err(format!("{what}: {arr} is null — allocate it first"));
                 }
@@ -2502,8 +2503,8 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                 ctx.mark_assigned(dst);
                 return Ok(());
             }
-            if is_custom_type_handle(ctx, arr) {
-                return Err(no_index_sig_error(program, ctx, arr));
+            if ctx.is_custom_type_handle(arr) {
+                return Err(ctx.no_index_sig_error(program, arr));
             }
             let (elem, len) = ctx
                 .arrays
@@ -2546,16 +2547,16 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                 .cloned()
             {
                 let what = format!("{arr}[{:?}] = {src}", idx);
-                check_map_index(ctx, idx, &key, &what)?;
+                ctx.check_map_index(idx, &key, &what)?;
                 ctx.require_assigned(src)?;
                 if ctx.grade_of_var(arr) == 0 {
                     return Err(format!("{what}: {arr} is null"));
                 }
-                check_map_value(ctx, program, &val, src, &what)?;
+                ctx.check_map_value(program, &val, src, &what)?;
                 return Ok(());
             }
-            if is_custom_type_handle(ctx, arr) {
-                return Err(no_index_sig_error(program, ctx, arr));
+            if ctx.is_custom_type_handle(arr) {
+                return Err(ctx.no_index_sig_error(program, arr));
             }
             let (elem, len) = ctx
                 .arrays
@@ -2619,7 +2620,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                 .cloned()
             {
                 let what = format!("{arr}[{:?}] = {val:?}", idx);
-                check_map_index(ctx, idx, &key, &what)?;
+                ctx.check_map_index(idx, &key, &what)?;
                 if ctx.grade_of_var(arr) == 0 {
                     return Err(format!("{what}: {arr} is null"));
                 }
@@ -2640,8 +2641,8 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                 }
                 return Ok(());
             }
-            if is_custom_type_handle(ctx, arr) {
-                return Err(no_index_sig_error(program, ctx, arr));
+            if ctx.is_custom_type_handle(arr) {
+                return Err(ctx.no_index_sig_error(program, arr));
             }
             let (elem, len) = ctx
                 .arrays
@@ -2683,12 +2684,12 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                 .cloned()
             {
                 let what = format!("{arr}[{:?}] = null", idx);
-                check_map_index(ctx, idx, &key, &what)?;
+                ctx.check_map_index(idx, &key, &what)?;
                 // For maps, `= null` deletes the entry.
                 return Ok(());
             }
-            if is_custom_type_handle(ctx, arr) {
-                return Err(no_index_sig_error(program, ctx, arr));
+            if ctx.is_custom_type_handle(arr) {
+                return Err(ctx.no_index_sig_error(program, arr));
             }
             let (elem, len) = ctx
                 .arrays
@@ -2718,7 +2719,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                 .get(map)
                 .cloned()
                 .ok_or_else(|| format!("map_has({map}, …): {map} is not a map"))?;
-            check_map_index(ctx, key, &k, &format!("map_has({map}, …)"))?;
+            ctx.check_map_index(key, &k, &format!("map_has({map}, …)"))?;
             ctx.mark_assigned(dst);
             let n = ctx.var_num(dst, VarKind::Const);
             ctx.kinds.insert(dst.clone(), VarKind::Const);
@@ -2734,7 +2735,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                 .get(map)
                 .cloned()
                 .ok_or_else(|| format!("map_remove({map}, …): {map} is not a map"))?;
-            check_map_index(ctx, key, &k, &format!("map_remove({map}, …)"))?;
+            ctx.check_map_index(key, &k, &format!("map_remove({map}, …)"))?;
             Ok(())
         }
         Op::MapFilter { dst, map, pred } => {
