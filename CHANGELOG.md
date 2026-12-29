@@ -18,13 +18,15 @@ On top of 0.2.4 (v0.2.4 is frozen):
   state entry signatures; `map[K, V]` is not allowed as a custom-type field or
   array element sort (those would need link-edge ownership rules of their own).
   Arrays remain `int`-indexed.
-- **Custom-type field-name indexing**: a custom type's declared field names
-  define the valid index keys — `b['val]` / `b["val"]` and `b['next]` /
-  `b["next"]` resolve to fields `val` / `next` for reads and writes
-  (`b['val] = 7`, `b['next] = t`, `b['next] = null`), reusing the existing
-  dot-field sort checks, pointer-link writes, ADT variant checks and exact-link
-  `drop` rule. Numeric indices and undeclared field names are compile errors;
-  anonymous shapes allow any field name as dot syntax does.
+- **Custom-type index signatures**: a product type may declare at most one
+  index signature — `[key: 'sym]: V` or `[key: string]: V` — which is the only
+  thing that enables bracket indexing (`b['val]`, `b[k] = v`, `b['val] = null`,
+  reads/writes/delete governed by the signature's key and value sorts).
+  Named fields are dot-only (`b.next`); a type without an index signature
+  rejects all bracket indexing at compile time, even for indices matching a
+  field name. Index-signature entries reuse the map rules: pointer values
+  (`@T`) join real link edges, so a live entry blocks `drop(b)` until removed
+  (§2 exact-link rule). Index signatures are not allowed on ADT variants.
 - New examples: `map-basics.lb`, `custom-index.lb` (positive),
   `bad-map-key.lb`, `bad-map-value.lb`, `bad-custom-index-field.lb` (negative).
   133 unit tests, 62 examples (21 positive exit 0, 41 `bad-*` exit 1).

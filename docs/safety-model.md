@@ -183,9 +183,11 @@ requiring a single concrete sort are refused on a union. Nominal
 (`fn name(…) -> T`) and structural (`fn(…) -> T`) function-signature types are
 checked on assignment and at `call *f(…)`; bare `fn` is no longer a type.
 
-Custom-type indexing (`b['val]`, `b["val"]`) is validated against the type's
-declared field names (or possible ADT variants) and reuses the field sort,
-pointer-link and exact-link rules, so it is no weaker than dot syntax.
+Custom-type bracket indexing (`b['val]`, `b["val"]`) is allowed only on types
+that declare an index signature (`[key: 'sym]: V` / `[key: string]: V`); it is
+validated against the signature's key and value sorts and reuses the map
+entry rules — pointer values join real link edges, so a live entry blocks
+`drop(b)` until removed (`b[k] = null`), exactly like maps.
 
 Maps (`map['sym, V]`, `map[string, V]`) are `own` handles with kind-coherent
 keys checked statically and at runtime; pointer-valued entries join real

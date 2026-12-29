@@ -1124,9 +1124,8 @@ impl Parser {
 
     /// `{ field: sort, …, [key: 'sym]: V }` — a field block (product type or
     /// ADT variant payload), optionally with an index signature.
-    fn parse_field_block(
-        &mut self,
-    ) -> PResult<(Vec<(String, FieldSort)>, Option<IndexSig>)> {
+    #[allow(clippy::type_complexity)]
+    fn parse_field_block(&mut self) -> PResult<(Vec<(String, FieldSort)>, Option<IndexSig>)> {
         self.eat_punct('{')?;
         let mut fields = Vec::new();
         let mut index_sig = None;
@@ -2570,11 +2569,17 @@ state 'start {
 "#,
         )
         .expect("index signatures must parse");
-        let sig = p.types[0].index_sig.as_ref().expect("SymBox index signature");
+        let sig = p.types[0]
+            .index_sig
+            .as_ref()
+            .expect("SymBox index signature");
         assert_eq!(sig.key_name, "key");
         assert_eq!(sig.key_sort, FieldSort::Sym);
         assert_eq!(sig.value_sort, FieldSort::Int);
-        assert_eq!(p.types[1].index_sig.as_ref().unwrap().key_sort, FieldSort::Str);
+        assert_eq!(
+            p.types[1].index_sig.as_ref().unwrap().key_sort,
+            FieldSort::Str
+        );
         assert_eq!(
             p.types[1].index_sig.as_ref().unwrap().value_sort,
             FieldSort::Union(vec![FieldSort::Int, FieldSort::Bool])

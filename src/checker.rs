@@ -1634,7 +1634,12 @@ fn check_array_op(
         .arrays
         .get(arr)
         .cloned()
-        .or_else(|| ctx.maps.get(arr).map(|(_, v)| (v.clone(), 0)))
+        .or_else(|| {
+            ctx.maps
+                .get(arr)
+                .or_else(|| ctx.index_sigs.get(arr))
+                .map(|(_, v)| (v.clone(), 0))
+        })
         .ok_or_else(|| format!("{what}: '{arr}' is not an array or map"))?;
     if matches!(elem, FieldSort::Ptr(_) | FieldSort::Array(_, _)) {
         return Err(format!(
@@ -2223,7 +2228,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                 ctx.tags
                     .insert(v.clone(), [variant.to_string()].into_iter().collect());
                 ctx.arrays.remove(v);
-            ctx.index_sigs.remove(v);
+                ctx.index_sigs.remove(v);
                 ctx.grades.insert(v.clone(), 1);
                 ctx.alive.insert(v.clone());
                 ctx.mark_assigned(v);
@@ -2375,7 +2380,10 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
         Op::ArrayLen { dst, arr } => {
             ctx.require_assigned(arr)?;
             let static_len = ctx.arrays.get(arr).map(|(_, n)| *n);
-            if static_len.is_none() && !ctx.maps.contains_key(arr) && !ctx.index_sigs.contains_key(arr) {
+            if static_len.is_none()
+                && !ctx.maps.contains_key(arr)
+                && !ctx.index_sigs.contains_key(arr)
+            {
                 return Err(format!("len({arr}): {arr} is not an array or map"));
             }
             ctx.mark_assigned(dst);
@@ -2470,7 +2478,12 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
         }
         Op::ArrayRead { dst, arr, idx } => {
             ctx.require_assigned(arr)?;
-            if let Some((key, val)) = ctx.maps.get(arr).or_else(|| ctx.index_sigs.get(arr)).cloned() {
+            if let Some((key, val)) = ctx
+                .maps
+                .get(arr)
+                .or_else(|| ctx.index_sigs.get(arr))
+                .cloned()
+            {
                 let what = format!("{arr}[{:?}]", idx);
                 check_map_index(ctx, idx, &key, &what)?;
                 if ctx.grade_of_var(arr) == 0 {
@@ -2526,7 +2539,12 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
         }
         Op::ArrayWrite { arr, idx, src } => {
             ctx.require_assigned(arr)?;
-            if let Some((key, val)) = ctx.maps.get(arr).or_else(|| ctx.index_sigs.get(arr)).cloned() {
+            if let Some((key, val)) = ctx
+                .maps
+                .get(arr)
+                .or_else(|| ctx.index_sigs.get(arr))
+                .cloned()
+            {
                 let what = format!("{arr}[{:?}] = {src}", idx);
                 check_map_index(ctx, idx, &key, &what)?;
                 ctx.require_assigned(src)?;
@@ -2594,7 +2612,12 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
         }
         Op::ArrayWriteLit { arr, idx, val } => {
             ctx.require_assigned(arr)?;
-            if let Some((key, v)) = ctx.maps.get(arr).or_else(|| ctx.index_sigs.get(arr)).cloned() {
+            if let Some((key, v)) = ctx
+                .maps
+                .get(arr)
+                .or_else(|| ctx.index_sigs.get(arr))
+                .cloned()
+            {
                 let what = format!("{arr}[{:?}] = {val:?}", idx);
                 check_map_index(ctx, idx, &key, &what)?;
                 if ctx.grade_of_var(arr) == 0 {
@@ -2653,7 +2676,12 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
         }
         Op::ArrayWriteNull { arr, idx } => {
             ctx.require_assigned(arr)?;
-            if let Some((key, _)) = ctx.maps.get(arr).or_else(|| ctx.index_sigs.get(arr)).cloned() {
+            if let Some((key, _)) = ctx
+                .maps
+                .get(arr)
+                .or_else(|| ctx.index_sigs.get(arr))
+                .cloned()
+            {
                 let what = format!("{arr}[{:?}] = null", idx);
                 check_map_index(ctx, idx, &key, &what)?;
                 // For maps, `= null` deletes the entry.
@@ -5254,7 +5282,8 @@ state 'start {
         )
         .expect_err("type without index signature must reject bracket indexing");
         assert!(
-            err.iter().any(|e| e.contains("declares no index signature")),
+            err.iter()
+                .any(|e| e.contains("declares no index signature")),
             "got: {err:?}"
         );
         let err = check_src(
@@ -5270,7 +5299,8 @@ state 'start {
         )
         .expect_err("numeric index on custom type must be rejected");
         assert!(
-            err.iter().any(|e| e.contains("declares no index signature")),
+            err.iter()
+                .any(|e| e.contains("declares no index signature")),
             "got: {err:?}"
         );
     }
@@ -5290,7 +5320,8 @@ state 'start {
         )
         .expect_err("string key on 'sym index signature must be rejected");
         assert!(
-            err.iter().any(|e| e.contains("map key has sort string, expected sym")),
+            err.iter()
+                .any(|e| e.contains("map key has sort string, expected sym")),
             "got: {err:?}"
         );
         let err = check_src(
@@ -5306,7 +5337,8 @@ state 'start {
         )
         .expect_err("wrong value sort via index signature must be rejected");
         assert!(
-            err.iter().any(|e| e.contains("value sort int, literal sort string")),
+            err.iter()
+                .any(|e| e.contains("value sort int, literal sort string")),
             "got: {err:?}"
         );
     }

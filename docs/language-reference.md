@@ -319,16 +319,21 @@ state 'start {
   rule). `map[K, V]` is not allowed as a custom-type field or array element sort
   (those require link-edge ownership rules of their own).
 
-### Indexing custom types by field name (v0.2.5)
+### Index signatures on custom types (v0.2.5)
 
-A custom type's **declared field names define the valid index keys**: for
-`type Box = { next: @Box, val: int }`, `b['val]` / `b["val"]` and `b['next]` /
-`b["next"]` resolve to the same fields as `b.val` / `b.next` — for both reads
-and writes (`b['val] = 7`, `b['next] = t`, `b['next] = null`). Numeric indices
-and undeclared field names are compile errors; all dot-field rules apply
-(sort checks, pointer-link writes, subtype checks, exact-link `drop`). ADT
-variants likewise accept only fields declared by the possible variants.
-Anonymous shapes allow any `'field`/`"field"` name, as dot syntax does.
+Bracket indexing on a custom type is allowed **only when the type declares an
+index signature** in its declaration: `[key: 'sym]: V` or `[key: string]: V`
+(at most one per type, product types only — not on ADT variants). For
+`type Box = { next: @Box, [key: 'sym]: int }`, `b['val]` / `b["val"]` read and
+write *index-signature entries*, governed by the signature's key and value
+sorts — they are **not** the named field `val` (named fields always use dot
+syntax: `b.next`). Writes work the same as maps: `b['val] = 7`, `b[k] = src`,
+and `b['val] = null` deletes the entry. Key/value sort mismatches are compile
+errors (`'sym` keys accept `'sym` literals/vars, `string` keys accept `"str"`),
+and pointer values (`@T`) use real link edges, so a live entry blocks
+`drop(b)` until removed (§2 exact-link rule). A type without an index
+signature rejects all bracket indexing at compile time — including indices
+that happen to match a field name.
 
 ### ADTs (sum types)
 
@@ -503,7 +508,7 @@ A variable may hold **only one sort** in its whole scope:
 | `n = len(a)` | array length |
 | `v = a[i]` / `a[i] = v` / `a[i] = null` | array read/write (int indices, matcher-enforced bounds) |
 | `v = m[k]` / `m[k] = v` / `m[k] = null` | map read/write/delete (`'sym` or `string` key, literal or var); `len(m)` gives the live entry count |
-| `v = b['f]` / `b["f"] = v` / `b['f] = null` | custom-type field indexing by declared field name `'f` / `"f"` (read/write/pointer-null), same semantics as `b.f` |
+| `v = b['f]` / `b["f"] = v` / `b['f] = null` | index-signature indexing on a custom type that declares `[key: 'sym]: V` / `[key: string]: V` (read/write/delete); named fields use dot syntax |
 | `call builtin map_has(m, k)` / `map_remove(m, k)` / `map_filter(m, pred)` / `map_find(m, pred)` | map membership, delete, and higher-order filter/find (§v0.2.5) |
 | `match x { C { … } \| _ { … } }` | **sugar** — desugars to `x is C` guarded dispatch rules; checked exhaustive statically |
 | `if (cond) { … } else { … }` | **sugar** — desugars to guarded dispatch rules |
@@ -593,7 +598,7 @@ enough even when the body handles `own` values and the loop is followed by
 | `examples/array-hof.lb` | **higher-order array built-ins**: `array_filter` / `array_find` / `array_sort` / `array_count` with `fn` callbacks + var-to-var guards (`a < b`); acc = 20 |
 | `examples/union-sig.lb` | **union types & function-signature types**: `int \| string` in vars/fields/arrays/fn returns, nominal `fn double(…) -> int` and structural `fn(int) -> int`; acc = 2 |
 | `examples/map-basics.lb` | **v0.2.5 maps**: `map['sym, int]` / `map[string, int]`, literal/var indexing, `len`, delete, `map_has`/`map_remove`/`map_filter`/`map_find`; acc = 19 |
-| `examples/custom-index.lb` | **v0.2.5 custom-type indexing**: `b['val]` / `b["val"]` / `b['next]` by declared field names (read/write + pointer link); acc = 17 |
+| `examples/custom-index.lb` | **v0.2.5 index signatures**: `type Box = { next: @Box, [key: 'sym]: int }` — `b['val]` reads/writes index-signature entries (not named fields); `StrBox` with `[key: string]: int`; acc = 11 |
 | `examples/bad-drop-borrow.lb` | **rejected**: drop with live borrow (static + runtime) |
 | `examples/bad-double-drop.lb` | **rejected**: double free (static + runtime) |
 | `examples/bad-join-grade.lb` | **rejected statically**: a `borrow` on one incoming path raises the joined link grade to ω, so `drop` after the join is refused |
@@ -634,7 +639,7 @@ enough even when the body handles `own` values and the loop is followed by
 | `examples/bad-fn-signature.lb` | **rejected statically**: assigning `fn other` to a nominal `fn double(…) -> int` type |
 | `examples/bad-map-key.lb` | **rejected statically (v0.2.5)**: `'a` (sym) key used on `map[string, int]` |
 | `examples/bad-map-value.lb` | **rejected statically (v0.2.5)**: `bool` value written into `map['sym, int]` |
-| `examples/bad-custom-index-field.lb` | **rejected statically (v0.2.5)**: `'nope` is not a declared field of `Box`, so it is not a valid index |
+| `examples/bad-custom-index-field.lb` | **rejected statically (v0.2.5)**: `Box` declares no index signature, so `b['val]` is rejected even though `val` is a named field — use dot syntax `b.val` |
 
 ## Architecture
 

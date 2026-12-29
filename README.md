@@ -76,8 +76,10 @@ state 'sum {
 - **Maps (v0.2.5)**: `alloc(m, map['sym, int])` / `map[string, @Node]` with
   `'sym` or `string` literal/var indexing (`m[k]`, `m[k] = v`, `m[k] = null`),
   `len(m)`, `map_has`, `map_remove`, `map_filter`, `map_find`; maps are `own`
-  handles obeying the exact-link `drop` rule. Custom types can also be indexed
-  by their declared field names (`b['val]`, `b["val"]`) for reads and writes.
+  handles obeying the exact-link `drop` rule. Custom types that declare an
+  **index signature** (`type Box = { next: @Box, [key: 'sym]: int }`) can be
+  bracket-indexed (`b['val]`, `b[k] = v`, `b['val] = null`) with the
+  signature's key/value sorts; types without one reject bracket indexing.
 - **Declaration-only variables (§9.10)**: `var x: T` declares `x` with a type
   but no value; it must be assigned on every path before any read or
   cross-state `goto` (definite-assignment check, compile-time).
@@ -110,8 +112,8 @@ Custom types with nominal subtyping (`type D = B { … }`), ADTs/sum types
 (`array_filter` / `array_find` / `array_sort` / `array_count` with `fn` callbacks),
 union and function-signature types, §9.10 declaration-only variables (`var x: T`
 with definite-assignment checking), and v0.2.5 maps (`map['sym, V]` /
-`map[string, V]`) and custom-type field-name indexing (`b['val]` /
-`b["val"]`) are implemented. The
+`map[string, V]`) and custom-type index signatures (`[key: 'sym]: V` in the type
+declaration enables `b['val]` / `b[k] = v` / `b['val] = null`) are implemented. The
 runner executes a flat bytecode IR over an interned (`u32`-id) dense heap
 (`src/bytecode.rs`, `src/sym.rs`): no per-step string/clone allocation, O(1)
 exact-link `drop` check, semantics and error output unchanged. Comptime dispatch
@@ -132,8 +134,10 @@ and `docs/language-reference.md` → Known v1 limitations.
   `map_has`, `map_remove`, `map_filter`, `map_find` (higher-order over values).
   Maps are `own` handles usable in `var`, fn params/returns and state
   signatures; pointer-valued maps obey the §2 exact-link `drop` rule. Custom
-  types can be indexed by their declared field names (`b['val]`, `b["val"]`)
-  for reads and writes, reusing all dot-field rules. New examples:
+  types can declare an index signature (`[key: 'sym]: V` / `[key: string]: V`)
+  that enables bracket indexing (`b['val]`, `b[k] = v`, `b['val] = null`)
+  governed by the signature's sorts; named fields stay dot-only and types
+  without a signature reject bracket indexing. New examples:
   `map-basics.lb`, `bad-map-key.lb`, `bad-map-value.lb`, `custom-index.lb`,
   `bad-custom-index-field.lb`. 133 tests, 62 examples.
 - **v0.2.4** (2026-12-23, retagged) — the v0.2.4 tag now points here (supersedes

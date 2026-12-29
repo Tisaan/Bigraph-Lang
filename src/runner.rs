@@ -1508,7 +1508,8 @@ impl Runner {
                 {
                     return Err(format!(
                         "{an}[{:?}] = {}: type declares no index signature — bracket indexing requires `[key: 'sym]: V` or `[key: string]: V`",
-                        idx, sym::name(*src)
+                        idx,
+                        sym::name(*src)
                     ));
                 }
                 let i = self.array_index(idx)?;
@@ -2700,27 +2701,32 @@ state 'start {
     }
 
     #[test]
-    fn custom_type_field_indexing_runs() {
+    fn index_signature_indexing_runs() {
         let acc = run_acc(
-            r#"type Box = { next: @Box, val: int }
+            r#"type Box = { next: @Box, [key: 'sym]: int }
+type StrBox = { [key: string]: int }
 
 state 'start {
   rule start {
     alloc(b, Box);
     alloc(t, Box);
     b['val] = 7;
-    t["val"] = 3;
-    b['next] = t;
+    t['val] = 3;
+    b.next = t;
     x = b['val];
-    y = t["val"];
-    z = b["val"];
+    y = t['val];
+    z = b['val];
     acc = x; acc += y; acc += z;
-    drop(b);
+    alloc(sb, StrBox);
+    sb["one"] = 1;
+    s = sb["one"];
+    acc += s;
+    drop(sb); drop(b);
     goto(end, acc)
   }
 }
 "#,
         );
-        assert_eq!(acc, Value::Int(17));
+        assert_eq!(acc, Value::Int(18));
     }
 }
