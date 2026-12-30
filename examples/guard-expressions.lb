@@ -1,18 +1,17 @@
 // POSITIVE (v0.2.5): guard RHS accepts general expressions (not just
-// constants), lowered into pre-ops + EqVar/NeVar/CmpVar guard atoms.
-
-fn base(n: int) -> int { r = n; r += 1; ret r }
+// constants). Arithmetic, field access and indexing work in guards;
+// calls are rejected at compile time (no call frame during dispatch).
 
 state 'start {
   rule start {
-    x = 5; y = 2; acc = 0;
-    goto(check, x, y, acc)
+    x = 5; y = 2; n = 3; acc = 0;
+    goto(check, x, y, n, acc)
   }
 }
 
-state 'check (x: int, y: int, acc: int) {
+state 'check (x: int, y: int, n: int, acc: int) {
   rule eq_expr {
-    when (x == call(base, 4)) =>
+    when (x == n + 2) =>
     acc += 10; goto(end, acc)
   }
   rule cmp_expr {
