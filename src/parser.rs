@@ -339,6 +339,8 @@ pub struct Parser {
     toks: Vec<Tok>,
     offs: Vec<usize>,
     pos: usize,
+    /// Pre-ops (EvalExpr / Op::Call) emitted while lowering expressions.
+    pending: Vec<Op>,
 }
 
 type PResult<T> = Result<T, String>;
@@ -363,6 +365,7 @@ impl Parser {
             toks,
             offs,
             pos: 0,
+            pending: Vec::new(),
         })
     }
 
@@ -712,7 +715,9 @@ impl Parser {
             self.eat_punct('{')?;
             let mut body = Vec::new();
             while !matches!(self.peek(), Tok::Punct('}')) {
-                body.push(self.parse_op()?);
+                let op = self.parse_op()?;
+                body.append(&mut self.pending);
+                body.push(op);
                 if matches!(self.peek(), Tok::Punct(';')) {
                     self.next();
                 }
@@ -879,7 +884,15 @@ impl Parser {
             | Tok::Kw("builtin") => Ok(Expr::Lit(self.parse_value()?)),
             Tok::Ident(v) => {
                 self.next();
-                Ok(Expr::Var(v))
+                if matches!(self.peek(), Tok::Punct('[')) {
+                    let idx = self.parse_index()?;
+                    Ok(Expr::Index(v, idx))
+                } else if matches!(self.peek(), Tok::Punct('.')) && !self.is_method_call() {
+                    let path = self.parse_path_tail()?;
+                    Ok(Expr::Field(v, path))
+                } else {
+                    Ok(Expr::Var(v))
+                }
             }
             t => Err(self.err_at(
                 &loc,
@@ -1569,7 +1582,9 @@ impl Parser {
                 }
                 _ => {}
             }
-            ops.push(self.parse_op()?);
+            let op = self.parse_op()?;
+            ops.append(&mut self.pending);
+            ops.push(op);
             if matches!(self.peek(), Tok::Punct(';')) {
                 self.next();
             }
@@ -1631,6 +1646,83 @@ impl Parser {
         Ok(Guard::Link(x, y, depth))
     }
 
+    /// Constant-fold a literal-only expression into a Value (used for guard
+    /// RHS values, which the checker's z3/SMT encoding requires to be static).
+    fn const_expr(e: &crate::ast::Expr) -> Option<Value> {
+        use crate::ast::{BinOp, Expr};
+        let num = |v: &Value| -> Option<f64> {
+            match v {
+                Value::Int(i) => Some(*i as f64),
+                Value::Float(f) => Some(*f),
+                _ => None,
+            }
+        };
+        let truthy = |v: &Value| -> bool {
+            match v {
+                Value::Bool(b) => *b,
+                Value::Int(i) => *i != 0,
+                Value::Float(f) => *f != 0.0,
+                _ => false,
+            }
+        };
+        match e {
+            Expr::Lit(v) => Some(v.clone()),
+            Expr::Neg(a) => match Self::const_expr(a)? {
+                Value::Int(i) => Some(Value::Int(-i)),
+                Value::Float(f) => Some(Value::Float(-f)),
+                _ => None,
+            },
+            Expr::Not(a) => Some(Value::Bool(!truthy(&Self::const_expr(a)?))),
+            Expr::Binary(op, a, b) => {
+                let (va, vb) = (Self::const_expr(a)?, Self::const_expr(b)?);
+                match op {
+                    BinOp::Eq => Some(Value::Bool(va == vb)),
+                    BinOp::Ne => Some(Value::Bool(va != vb)),
+                    BinOp::And => Some(Value::Bool(truthy(&va) && truthy(&vb))),
+                    BinOp::Or => Some(Value::Bool(truthy(&va) || truthy(&vb))),
+                    _ => {
+                        let (x, y) = (num(&va)?, num(&vb)?);
+                        Some(match op {
+                            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
+                                if matches!((&va, &vb), (Value::Int(_), Value::Int(_))) =>
+                            {
+                                let (x, y) = (num(&va).unwrap() as i64, num(&vb).unwrap() as i64);
+                                match op {
+                                    BinOp::Add => Value::Int(x.wrapping_add(y)),
+                                    BinOp::Sub => Value::Int(x.wrapping_sub(y)),
+                                    BinOp::Mul => Value::Int(x.wrapping_mul(y)),
+                                    BinOp::Div if y != 0 => Value::Int(x / y),
+                                    BinOp::Mod if y != 0 => Value::Int(x % y),
+                                    _ => return None,
+                                }
+                            }
+                            BinOp::Add => Value::Float(x + y),
+                            BinOp::Sub => Value::Float(x - y),
+                            BinOp::Mul => Value::Float(x * y),
+                            BinOp::Div if y != 0.0 => Value::Float(x / y),
+                            BinOp::Mod if y != 0.0 => Value::Float(x % y),
+                            BinOp::Lt => Value::Bool(x < y),
+                            BinOp::Le => Value::Bool(x <= y),
+                            BinOp::Gt => Value::Bool(x > y),
+                            BinOp::Ge => Value::Bool(x >= y),
+                            _ => return None,
+                        })
+                    }
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Parse a guard RHS expression and fold it to a literal Value (guards
+    /// are encoded in z3, so their RHS must be static).
+    fn parse_guard_value(&mut self) -> PResult<Value> {
+        let e = self.parse_expr()?;
+        Self::const_expr(&e).ok_or_else(|| {
+            self.err("guard right-hand side must be a constant expression (literals, arithmetic, comparisons, logical ops)")
+        })
+    }
+
     fn parse_cond_atom(&mut self) -> PResult<Guard> {
         // `link(x, y[, depth])` — checked before '!' so `!link(x, y)` negates it.
         if matches!(self.peek(), Tok::Ident(s) if s == "link")
@@ -1684,7 +1776,7 @@ impl Parser {
                         self.next();
                         Guard::IsNull(head)
                     }
-                    _ => Guard::Eq(head, self.parse_value()?),
+                    _ => Guard::Eq(head, self.parse_guard_value()?),
                 },
                 Tok::Punct('=') => {
                     return Err(self.err_at(
@@ -1697,7 +1789,7 @@ impl Parser {
                         self.next();
                         Guard::NotNull(head)
                     }
-                    _ => Guard::Ne(head, self.parse_value()?),
+                    _ => Guard::Ne(head, self.parse_guard_value()?),
                 },
                 Tok::Punct(op @ ('<' | '>' | 'L' | 'G')) => {
                     let cmp = match op {
@@ -1713,7 +1805,7 @@ impl Parser {
                         let rhs = self.ident()?;
                         Guard::CmpVar(head, cmp, rhs)
                     } else {
-                        let v = self.parse_value()?;
+                        let v = self.parse_guard_value()?;
                         if v.as_num().is_none() {
                             return Err(self.err_at(
                                 &loc,
@@ -1773,7 +1865,9 @@ impl Parser {
         self.eat_punct('{')?;
         let mut ops = Vec::new();
         while !matches!(self.peek(), Tok::Punct('}')) {
-            ops.push(self.parse_op()?);
+            let op = self.parse_op()?;
+            ops.append(&mut self.pending);
+            ops.push(op);
             if matches!(self.peek(), Tok::Punct(';')) {
                 self.next();
             }
@@ -1869,6 +1963,94 @@ impl Parser {
             ));
         }
         Ok(crate::sugar::builtin_call_op(b, &mut all, dst))
+    }
+
+    /// Parse an expression and lower it into a literal or variable argument.
+    fn parse_value_expr(&mut self) -> PResult<Arg> {
+        let e = self.parse_expr()?;
+        self.emit_expr(e)
+    }
+
+    /// Lower an expression into a literal or variable argument, emitting
+    /// `Op::EvalExpr` / `Op::Call` pre-ops into `self.pending`.
+    fn emit_expr(&mut self, e: crate::ast::Expr) -> PResult<Arg> {
+        use crate::ast::Expr;
+        let mut ctr = self.pending.len() as u32;
+        fn fresh(ctr: &mut u32) -> String {
+            *ctr += 1;
+            format!("__expr{}", ctr)
+        }
+        fn flatten(e: Expr, pending: &mut Vec<Op>, ctr: &mut u32) -> Expr {
+            match e {
+                Expr::Lit(v) => Expr::Lit(v),
+                Expr::Var(v) => Expr::Var(v),
+                Expr::Field(v, p) => {
+                    let tmp = fresh(ctr);
+                    pending.push(Op::Read(tmp.clone(), v, p));
+                    Expr::Var(tmp)
+                }
+                Expr::Index(v, idx) => {
+                    let tmp = fresh(ctr);
+                    pending.push(Op::ArrayRead {
+                        dst: tmp.clone(),
+                        arr: v,
+                        idx,
+                    });
+                    Expr::Var(tmp)
+                }
+                Expr::Neg(a) => {
+                    let a = flatten(*a, pending, ctr);
+                    let tmp = fresh(ctr);
+                    pending.push(Op::EvalExpr {
+                        dst: tmp.clone(),
+                        expr: Expr::Neg(Box::new(a)),
+                    });
+                    Expr::Var(tmp)
+                }
+                Expr::Not(a) => {
+                    let a = flatten(*a, pending, ctr);
+                    let tmp = fresh(ctr);
+                    pending.push(Op::EvalExpr {
+                        dst: tmp.clone(),
+                        expr: Expr::Not(Box::new(a)),
+                    });
+                    Expr::Var(tmp)
+                }
+                Expr::Binary(op, a, b) => {
+                    let a = flatten(*a, pending, ctr);
+                    let b = flatten(*b, pending, ctr);
+                    let tmp = fresh(ctr);
+                    pending.push(Op::EvalExpr {
+                        dst: tmp.clone(),
+                        expr: Expr::Binary(op, Box::new(a), Box::new(b)),
+                    });
+                    Expr::Var(tmp)
+                }
+                Expr::Call { name, args } => {
+                    let flat: Vec<Arg> = args
+                        .into_iter()
+                        .map(|a| match flatten(a, pending, ctr) {
+                            Expr::Lit(v) => Arg::Lit(v),
+                            Expr::Var(v) => Arg::Var(v),
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    let tmp = fresh(ctr);
+                    pending.push(Op::Call {
+                        name,
+                        args: flat,
+                        dst: Some(tmp.clone()),
+                    });
+                    Expr::Var(tmp)
+                }
+            }
+        }
+        let flat = flatten(e, &mut self.pending, &mut ctr);
+        Ok(match flat {
+            Expr::Lit(v) => Arg::Lit(v),
+            Expr::Var(v) => Arg::Var(v),
+            _ => unreachable!(),
+        })
     }
 
     fn parse_op(&mut self) -> PResult<Op> {
@@ -2008,32 +2190,19 @@ impl Parser {
                 self.next();
                 let rv = match self.peek().clone() {
                     Tok::Punct('}') | Tok::Punct(';') | Tok::Eof => None,
-                    Tok::Ident(s) => {
+                    Tok::Ident(s)
+                        if matches!(self.toks.get(self.pos + 1), Some(Tok::Punct('.')))
+                            && !matches!(self.toks.get(self.pos + 2), Some(Tok::Punct('('))) =>
+                    {
                         self.next();
-                        if matches!(self.peek(), Tok::Punct('.')) {
-                            let f = self.parse_path_tail()?;
-                            Some(RetVal::Field(s, f))
-                        } else {
-                            Some(RetVal::Var(s))
-                        }
+                        let f = self.parse_path_tail()?;
+                        Some(RetVal::Field(s, f))
                     }
-                    Tok::Int(_)
-                    | Tok::Float(_)
-                    | Tok::Str(_)
-                    | Tok::Bool(_)
-                    | Tok::Sym(_)
-                    | Tok::Label(_)
-                    | Tok::Kw("fn") => Some(RetVal::Lit(self.parse_value()?)),
-                    t => {
-                        let loc = self.loc();
-                        return Err(self.err_at(
-                            &loc,
-                            format!(
-                                "bad return value: expected a variable or literal, got {}",
-                                tok_desc(&t)
-                            ),
-                        ));
-                    }
+                    _ => match self.parse_value_expr()? {
+                        Arg::Lit(val) => Some(RetVal::Lit(val)),
+                        Arg::Var(tmp) => Some(RetVal::Var(tmp)),
+                        _ => unreachable!(),
+                    },
                 };
                 Ok(Op::Ret(rv))
             }
@@ -2135,39 +2304,22 @@ impl Parser {
                 if matches!(self.peek(), Tok::Punct('[')) {
                     let idx = self.parse_index()?;
                     self.eat_punct('=')?;
-                    return match self.peek().clone() {
-                        Tok::Ident(src) => {
-                            self.next();
-                            Ok(Op::ArrayWrite { arr: dst, idx, src })
-                        }
-                        Tok::Kw("null") => {
-                            self.next();
-                            Ok(Op::ArrayWriteNull { arr: dst, idx })
-                        }
-                        _ => Ok(Op::ArrayWriteLit {
-                            arr: dst,
-                            idx,
-                            val: self.parse_value()?,
-                        }),
+                    return match self.parse_value_expr()? {
+                        Arg::Var(src) => Ok(Op::ArrayWrite { arr: dst, idx, src }),
+                        Arg::Lit(Value::Null) => Ok(Op::ArrayWriteNull { arr: dst, idx }),
+                        Arg::Lit(val) => Ok(Op::ArrayWriteLit { arr: dst, idx, val }),
+                        _ => unreachable!(),
                     };
                 }
                 // field write: dst.field = value | dst.field = srcvar | dst.field = null
                 if matches!(self.peek(), Tok::Punct('.')) {
                     let f = self.parse_path_tail()?;
                     self.eat_punct('=')?;
-                    return match self.peek().clone() {
-                        Tok::Ident(src) => {
-                            self.next();
-                            Ok(Op::Write(dst, f, src))
-                        }
-                        Tok::Kw("null") => {
-                            self.next();
-                            Ok(Op::WriteNull(dst, f))
-                        }
-                        _ => {
-                            let v = self.parse_value()?;
-                            Ok(Op::WriteLit(dst, f, v))
-                        }
+                    return match self.parse_value_expr()? {
+                        Arg::Var(src) => Ok(Op::Write(dst, f, src)),
+                        Arg::Lit(Value::Null) => Ok(Op::WriteNull(dst, f)),
+                        Arg::Lit(val) => Ok(Op::WriteLit(dst, f, val)),
+                        _ => unreachable!(),
                     };
                 }
                 match self.next() {
@@ -2176,6 +2328,7 @@ impl Parser {
                         let loc = self.loc();
                         match self.peek().clone() {
                             Tok::Ident(recv) => {
+                                let start = self.pos;
                                 self.next();
                                 if self.is_method_call() {
                                     return self.parse_method_call(recv, Some(dst));
@@ -2191,7 +2344,22 @@ impl Parser {
                                 if matches!(self.peek(), Tok::Punct('[')) {
                                     let idx = self.parse_index()?;
                                     return Ok(Op::ArrayRead { dst, arr: recv, idx });
-                                } else if matches!(self.peek(), Tok::Punct('.')) {
+                                }
+                                // If the identifier is part of a larger expression
+                                // (e.g. `x = h.val + 1`), rewind and parse it as one.
+                                if !matches!(
+                                    self.peek(),
+                                    Tok::Punct(';') | Tok::Punct('}') | Tok::Eof | Tok::Punct(',')
+                                ) {
+                                    self.pos = start;
+                                    let arg = self.parse_value_expr()?;
+                                    return Ok(match arg {
+                                        Arg::Lit(val) => Op::Set(dst, val),
+                                        Arg::Var(src) => Op::Copy(dst, src),
+                                        _ => unreachable!(),
+                                    });
+                                }
+                                if matches!(self.peek(), Tok::Punct('.')) {
                                     let f = self.parse_path_tail()?;
                                     return Ok(Op::Read(dst, recv, f));
                                 }
@@ -2250,9 +2418,14 @@ impl Parser {
                             | Tok::Sym(_)
                             | Tok::Label(_)
                             | Tok::Kw("fn")
-                            | Tok::Kw("builtin") => {
-                                Ok(Op::Set(dst, self.parse_value()?))
-                            }
+                            | Tok::Kw("builtin")
+                            | Tok::Punct('(')
+                            | Tok::Punct('-')
+                            | Tok::Punct('!') => match self.parse_value_expr()? {
+                                Arg::Lit(val) => Ok(Op::Set(dst, val)),
+                                Arg::Var(tmp) => Ok(Op::Copy(dst, tmp)),
+                                _ => unreachable!(),
+                            },
                             Tok::Kw("len") => {
                                 self.next();
                                 self.eat_punct('(')?;
@@ -2279,25 +2452,29 @@ impl Parser {
                         // dst += src.field  |  dst += number
                         let loc = self.loc();
                         match self.peek().clone() {
-                            Tok::Int(_) | Tok::Float(_) => {
-                                let v = self.parse_value()?;
-                                Ok(Op::Add(dst, v))
-                            }
-                            Tok::Ident(src) => {
+                            Tok::Ident(src)
+                                if matches!(self.toks.get(self.pos + 1), Some(Tok::Punct('.')))
+                                    && !self.is_method_call() =>
+                            {
                                 self.next();
-                                if matches!(self.peek(), Tok::Punct('.')) {
-                                    let f = self.parse_path_tail()?;
-                                    Ok(Op::AddFieldConst(dst, src, f))
-                                } else {
-                                    // plain var: dst += src — desugared as a
-                                    // read of a const var into a temp + Add
-                                    Ok(Op::AddVar(dst, src))
-                                }
+                                let f = self.parse_path_tail()?;
+                                Ok(Op::AddFieldConst(dst, src, f))
                             }
+                            Tok::Int(_)
+                            | Tok::Float(_)
+                            | Tok::Ident(_)
+                            | Tok::Kw("call")
+                            | Tok::Punct('(')
+                            | Tok::Punct('-')
+                            | Tok::Punct('!') => match self.parse_value_expr()? {
+                                Arg::Lit(val) => Ok(Op::Add(dst, val)),
+                                Arg::Var(tmp) => Ok(Op::AddVar(dst, tmp)),
+                                _ => unreachable!(),
+                            },
                             t => Err(self.err_at(
                                 &loc,
                                 format!(
-                                    "bad right-hand side for '{dst} +=': expected a number or 'x.field', got {}",
+                                    "bad right-hand side for '{dst} +=': expected an expression, got {}",
                                     tok_desc(&t)
                                 ),
                             )),
@@ -3159,5 +3336,36 @@ state 'start {
         .expect("expression defaults must parse");
         assert_eq!(p.fns[1].sig.defaults.len(), 3);
         assert!(format!("{:?}", p.fns[1].sig.defaults[0]).contains("Binary(Add"));
+    }
+
+    #[test]
+    fn expressions_parse_in_all_value_positions() {
+        let p = parse(
+            r#"fn f(x: int) -> int { ret x * 2 + 1 }
+type B = { n: int }
+state 'start {
+  rule start {
+    alloc(b, B);
+    alloc(a, [int; 2]);
+    b.n = 2 * 3 + 1;
+    a[0] = 10 - 4;
+    x = b.n + a[0] + 1;
+    x += (2 + 3) * 2;
+    y = call(f, 3);
+    goto(check, x, y)
+  }
+}
+state 'check (x: int, y: int) {
+  rule ok {
+    when (x == 20 + 7) =>
+    goto(end, y)
+  }
+}
+"#,
+        )
+        .expect("expressions must parse in all value positions");
+        let ops = &p.rules[0].effect;
+        assert!(ops.iter().any(|o| matches!(o, Op::Write(..))));
+        assert!(ops.iter().any(|o| matches!(o, Op::EvalExpr { .. })));
     }
 }

@@ -961,7 +961,14 @@ pub enum Grade {
 pub enum Expr {
     Lit(Value),
     Var(String),
-    Call { name: String, args: Vec<Expr> },
+    /// Dotted field path `h.next.val` (head var + remaining path).
+    Field(String, String),
+    /// Indexed read `a[i]` / `m[k]` inside an expression.
+    Index(String, Index),
+    Call {
+        name: String,
+        args: Vec<Expr>,
+    },
     Neg(Box<Expr>),
     Not(Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),

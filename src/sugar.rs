@@ -718,6 +718,20 @@ fn resolve_call_args(p: &mut Program) {
         match expr {
             Expr::Lit(v) => Expr::Lit(v),
             Expr::Var(v) => Expr::Var(v),
+            Expr::Field(v, path) => {
+                let tmp = ctx.fresh();
+                pre.push(Op::Read(tmp.clone(), v, path));
+                Expr::Var(tmp)
+            }
+            Expr::Index(v, idx) => {
+                let tmp = ctx.fresh();
+                pre.push(Op::ArrayRead {
+                    dst: tmp.clone(),
+                    arr: v,
+                    idx,
+                });
+                Expr::Var(tmp)
+            }
             Expr::Neg(inner) => {
                 let flat = lower_expr(*inner, pre, ctx);
                 let tmp = ctx.fresh();

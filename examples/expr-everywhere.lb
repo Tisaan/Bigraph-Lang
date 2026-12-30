@@ -1,0 +1,32 @@
+// POSITIVE (v0.2.5): expressions are accepted wherever a value was accepted —
+// assignments, field writes, array writes, '+=', 'ret', and guard RHS.
+
+type Box = { n: int }
+
+fn twice(x: int) -> int { r = x; r += x; ret r }
+
+fn compute(a: int = 2 + 3 * 4) -> int {
+  ret a + call(twice, 5) - 1
+}
+
+state 'start {
+  rule start {
+    alloc(b, Box);
+    alloc(arr, [int; 3]);
+    b.n = 2 * 3 + 1;                    // field write expression
+    arr[0] = 10 - 4;                    // array write expression
+    x = b.n + arr[0] + 1;               // assignment expression (incl. field read)
+    x += (2 + 3) * 2;                   // += expression
+    y = call(compute);                  // 14 + 10 - 1 = 23
+    acc = x; acc += y;                  // (7 + 6 + 1 + 10) + 23 = 47
+    drop(b); drop(arr);
+    goto(check, acc)
+  }
+}
+
+state 'check (acc: int) {
+  rule ok {
+    when (acc == 40 + 7) =>
+    goto(end, acc)
+  }
+}

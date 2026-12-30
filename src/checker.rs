@@ -740,7 +740,7 @@ impl Summary {
     /// or already-evaluated vars produced by sugar::lower_expr).
     fn check_expr(
         &mut self,
-        _program: &Program,
+        program: &Program,
         expr: &crate::ast::Expr,
         what: &str,
     ) -> Result<Sort, String> {
@@ -764,6 +764,33 @@ impl Summary {
         match expr {
             Expr::Lit(v) => Ok(Sort::of_value(v)),
             Expr::Var(_) => operand(self, expr),
+            Expr::Index(v, idx) => {
+                self.require_assigned(v)?;
+                let elem = self
+                    .arrays
+                    .get(v)
+                    .map(|(e, _)| e.clone())
+                    .or_else(|| self.grows.get(v).map(|(e, _)| e.clone()))
+                    .or_else(|| {
+                        self.maps
+                            .get(v)
+                            .or_else(|| self.index_sigs.get(v))
+                            .map(|(_, e)| e.clone())
+                    })
+                    .ok_or_else(|| format!("{what}: '{v}' is not an array or map"))?;
+                let _ = idx;
+                Ok(elem_sort(&elem))
+            }
+            Expr::Field(v, path) => {
+                self.require_assigned(v)?;
+                // Resolve the field's static sort via declared type / heap.
+                let fs =
+                    field_sort_of_var(program, self, v, path.split('.').next().unwrap_or(path));
+                match fs {
+                    Some(f) => Ok(elem_sort(&f)),
+                    None => Ok(Sort::Top),
+                }
+            }
             Expr::Neg(a) => {
                 let s = operand(self, a)?;
                 if !is_num(s) {
@@ -6735,5 +6762,35 @@ state 'start {
             err.iter().any(|e| e.contains("expects numeric operands")),
             "got: {err:?}"
         );
+    }
+
+    #[test]
+    fn expressions_check_in_all_value_positions() {
+        check_src(
+            r#"fn twice(x: int) -> int { r = x; r += x; ret r }
+fn compute(a: int = 2 + 3 * 4) -> int { ret a + call(twice, 5) - 1 }
+type B = { n: int }
+state 'start {
+  rule start {
+    alloc(b, B); alloc(arr, [int; 3]);
+    b.n = 2 * 3 + 1;
+    arr[0] = 10 - 4;
+    x = b.n + arr[0] + 1;
+    x += (2 + 3) * 2;
+    y = call(compute);
+    acc = x; acc += y;
+    drop(b); drop(arr);
+    goto(check, acc)
+  }
+}
+state 'check (acc: int) {
+  rule ok {
+    when (acc == 40 + 7) =>
+    goto(end, acc)
+  }
+}
+"#,
+        )
+        .expect("expressions in all value positions must check");
     }
 }

@@ -365,6 +365,18 @@ Named arguments must come after positional ones; passing a parameter twice
 (positionally and by name, or twice by name), an unknown parameter name, or
 omitting a required parameter is a compile error.
 
+### Expressions wherever a value is expected (v0.2.5)
+
+The expression grammar (literals, vars, `x.field`, `a[i]`, `call(f, …)`,
+arithmetic `+ - * / %`, unary `- !`, comparisons, logical `&& || !`,
+parentheses) is accepted **wherever a value was previously accepted**:
+assignments (`x = a + b`), field writes (`b.n = 2 * 3`), array writes
+(`a[0] = 10 - 4`), `+=` (`x += (2 + 3) * 2`), `ret <expr>`, default parameter
+values and call arguments. Non-literal expressions are lowered by the parser
+into `Op::EvalExpr` / `Op::Call` / `Op::Read` / `Op::ArrayRead` pre-ops, so
+checker, bytecode and runner see plain values and variables. Guard RHS
+expressions are constant-folded (they must be static for z3 encoding).
+
 Default values are **general expressions** evaluated at the call site only
 when the argument is omitted: literals, variables from the caller's scope,
 arithmetic (`+ - * / %`, unary `-`), comparisons (`== != < <= > >=`), logical
@@ -731,6 +743,7 @@ enough even when the body handles `own` values and the loop is followed by
 | `examples/bad-fn-named-arg.lb` | **rejected statically (v0.2.5)**: unknown named parameter `nope` |
 | `examples/fn-expr-defaults.lb` | **v0.2.5 expression defaults**: arithmetic, unary `-`, logical, calls in defaults & named args; acc = 50 |
 | `examples/bad-fn-expr-default.lb` | **rejected statically (v0.2.5)**: `1 + true` in an `int` default |
+| `examples/expr-everywhere.lb` | **v0.2.5 expressions in all value positions**: assignments, field/array writes, `+=`, `ret`, guard RHS; acc = 47 |
 | `examples/custom-index.lb` | **v0.2.5 index signatures**: `type Box = { next: @Box, [key: 'sym]: int }` — `b['val]` reads/writes index-signature entries (not named fields); `StrBox` with `[key: string]: int`; acc = 11 |
 | `examples/bad-drop-borrow.lb` | **rejected**: drop with live borrow (static + runtime) |
 | `examples/bad-double-drop.lb` | **rejected**: double free (static + runtime) |

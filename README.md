@@ -130,7 +130,7 @@ runner executes a flat bytecode IR over an interned (`u32`-id) dense heap
 (`src/bytecode.rs`, `src/sym.rs`): no per-step string/clone allocation, O(1)
 exact-link `drop` check, semantics and error output unchanged. Comptime dispatch
 specialization (`src/compile.rs`) prunes statically false guards and dispatches
-directly when one candidate remains. **179 unit tests + 18-case suite + 73 examples**
+directly when one candidate remains. **182 unit tests + 18-case suite + 74 examples**
 (27 positive exit 0, 41 `bad-*` exit 1).
 
 Not yet done: machine-checked (Rocq) proof of the core calculus, SMT-inferred loop
@@ -154,8 +154,8 @@ and `docs/language-reference.md` → Known v1 limitations.
   `bad-custom-index-field.lb`, plus `grow-array.lb`, `grow-array-ptr.lb`,
   `method-calls.lb`, `link-depth.lb`, `bad-grow-only-pop.lb`,
   `bad-grow-ptr-drop.lb`, `fn-defaults.lb`, `bad-fn-default-order.lb`,
-  `bad-fn-named-arg.lb`, `fn-expr-defaults.lb`, `bad-fn-expr-default.lb`.
-  179 tests, 73 examples.
+  `bad-fn-named-arg.lb`, `fn-expr-defaults.lb`, `bad-fn-expr-default.lb`, `expr-everywhere.lb`.
+  182 tests, 74 examples.
 - **v0.2.4** (2026-12-23, retagged) — the v0.2.4 tag now points here (supersedes
   the earlier v0.2.4 commit; includes v0.2.5's §9.10 work):
   - **Higher-order array built-ins**: `array_filter(a, pred)` /

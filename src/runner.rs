@@ -46,6 +46,8 @@ pub struct Runner {
     /// §9.7: rule label id → owner state label id (from `Program::label_owner`,
     /// re-keyed to interned ids once per run).
     pub scope_owner: HashMap<u32, u32>,
+    /// Interned labels of user-declared `fn` bodies (self-scoped).
+    user_fn_labels: std::collections::HashSet<u32>,
     /// §9.7: (frame_depth, scope-owner state label id, interned var name)
     /// -> heap var id. Variables are scoped per (frame, state): a `goto`
     /// only carries the vars listed in its entry interface into the target
@@ -77,6 +79,7 @@ impl Runner {
             heap: Heap::new(),
             pc: (sym::intern(entry), 0),
             scope_owner: HashMap::new(),
+            user_fn_labels: std::collections::HashSet::new(),
             vars: HashMap::new(),
             entry_iface: HashMap::new(),
             cur_scope: None,
@@ -100,6 +103,11 @@ impl Runner {
         // §9.7: sugar dispatch labels (`__while_1`, `__if_6`, …) have no
         // label_owner entry of their own — they belong to the enclosing
         // user state, tracked by cur_scope.
+        // Reserved fn-body labels own their own scope (independent of
+        // cur_scope) so returning from a nested call restores it exactly.
+        if self.user_fn_labels.contains(&label_id) {
+            return label_id;
+        }
         if name.starts_with("__")
             && let Some(cur) = self.cur_scope
         {
@@ -339,6 +347,11 @@ impl Runner {
             .label_owner
             .iter()
             .map(|(l, o)| (sym::intern(l), sym::intern(o)))
+            .collect();
+        self.user_fn_labels = program
+            .fns
+            .iter()
+            .map(|f| sym::intern(&crate::ast::fn_label(&f.name)))
             .collect();
         // §9.7: the entry state 'start begins with an empty interface —
         // `goto('s, @)` in 'start would forward nothing.
@@ -2008,6 +2021,38 @@ impl Runner {
         Ok(match expr {
             Expr::Lit(v) => v.clone(),
             Expr::Var(_) => operand(self, expr)?,
+            Expr::Index(v, idx) => {
+                let an = sym::name(crate::sym::intern(v));
+                let i = match idx {
+                    crate::ast::Index::Lit(n) => *n,
+                    crate::ast::Index::Var(name) => {
+                        let vn = self.var_num(crate::sym::intern(name));
+                        match self.heap.get_value(vn) {
+                            Some(Value::Int(k)) => *k,
+                            _ => return Err(format!("{an}[{name}]: index is not an int")),
+                        }
+                    }
+                    _ => return Err(format!("{an}: expression index must be an int")),
+                };
+                let vn = self.var_num(crate::sym::intern(v));
+                self.heap
+                    .array_get(vn, i)
+                    .map_err(|e| format!("{an}[{i}]: {e}"))?
+                    .cloned()
+                    .ok_or_else(|| format!("{an}[{i}]: element has no value"))?
+            }
+            Expr::Field(v, path) => {
+                let n = self.var_num(crate::sym::intern(v));
+                let obj = self
+                    .heap
+                    .obj_of_var(n)
+                    .ok_or_else(|| format!("field path '{v}.{path}': '{v}' is null"))?;
+                let ids = heap::intern_path(&format!("{v}.{path}"));
+                self.heap
+                    .resolve_field_ids(obj, &ids[1..])
+                    .cloned()
+                    .ok_or_else(|| format!("field path '{v}.{path}' has no value"))?
+            }
             Expr::Neg(a) => {
                 let v = operand(self, a)?;
                 match v {
@@ -3294,5 +3339,35 @@ state 'start {
 "#,
         );
         assert_eq!(acc, Value::Int(50));
+    }
+
+    #[test]
+    fn expressions_run_in_all_value_positions() {
+        let acc = run_acc(
+            r#"fn twice(x: int) -> int { r = x; r += x; ret r }
+fn compute(a: int = 2 + 3 * 4) -> int { ret a + call(twice, 5) - 1 }
+type B = { n: int }
+state 'start {
+  rule start {
+    alloc(b, B); alloc(arr, [int; 3]);
+    b.n = 2 * 3 + 1;
+    arr[0] = 10 - 4;
+    x = b.n + arr[0] + 1;
+    x += (2 + 3) * 2;
+    y = call(compute);
+    acc = x; acc += y;
+    drop(b); drop(arr);
+    goto(check, acc)
+  }
+}
+state 'check (acc: int) {
+  rule ok {
+    when (acc == 40 + 7) =>
+    acc2 = acc; goto(end, acc2)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(47));
     }
 }
