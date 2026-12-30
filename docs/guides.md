@@ -406,6 +406,12 @@ methods (`a.push(v)`, `a.pop()`, `a.len`), member-style builtins on all values
 and numeric invariant grades `[h: 2]` are also in v0.2.5 — see
 `examples/grow-array.lb`, `examples/method-calls.lb`, `examples/linkstar.lb`.
 
+Functions may declare literal defaults on trailing parameters
+(`fn f(a: int, b: int = 2)`) and be called with named arguments
+(`call(f, 1, b = 5)`), mixing positional and named forms — see
+`examples/fn-defaults.lb`, `examples/bad-fn-default-order.lb`,
+`examples/bad-fn-named-arg.lb`.
+
 Recall §8.1: `link(x, y)` is the underlying one-hop edge (`x` points directly
 at `y`'s object, the exact-link condition checked by `drop`), while
 `link*(x, y)` is its reflexive-transitive closure over `@T` fields. All `fn`

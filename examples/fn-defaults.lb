@@ -1,0 +1,25 @@
+// POSITIVE (v0.2.5): optional parameters with default values and named arguments.
+// `fn f(a: int = 1, b: int = 2, c: int = 3)` makes all three parameters
+// optional; call sites can pass positional args, named args (`b = 20`), or
+// omit arguments to use their defaults.
+
+fn sum3(a: int = 1, b: int = 2, c: int = 3) -> int {
+  r = a; r += b; r += c; ret r
+}
+
+fn choose(required: int, opt: int = 7) -> int {
+  ret required
+}
+
+state 'start {
+  rule start {
+    x = call(sum3);                          // 1 + 2 + 3 = 6
+    y = call(sum3, 10);                      // 10 + 2 + 3 = 15
+    z = call(sum3, 10, b = 20);              // 10 + 20 + 3 = 33
+    w = call(sum3, c = 30, b = 20, a = 10);  // 10 + 20 + 30 = 60
+    acc = x; acc += y; acc += z; acc += w;   // 114
+    q = call(choose, 1);                      // required arg, opt defaulted
+    acc += q;                                 // 115
+    goto(end, acc)
+  }
+}

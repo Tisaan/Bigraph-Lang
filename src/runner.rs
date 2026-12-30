@@ -3079,4 +3079,25 @@ state 'check {
         );
         assert_eq!(acc, Value::Int(42));
     }
+
+    #[test]
+    fn fn_defaults_and_named_args_run() {
+        let acc = run_acc(
+            r#"fn sum3(a: int = 1, b: int = 2, c: int = 3) -> int {
+  r = a; r += b; r += c; ret r
+}
+state 'start {
+  rule start {
+    x = call(sum3);                          // 6
+    y = call(sum3, 10);                      // 15
+    z = call(sum3, 10, b = 20);              // 33
+    w = call(sum3, c = 30, b = 20, a = 10);  // 60
+    acc = x; acc += y; acc += z; acc += w;   // 114
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(114));
+    }
 }

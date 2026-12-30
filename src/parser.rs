@@ -484,6 +484,7 @@ impl Parser {
             ));
         }
         Ok(Program {
+            errors: vec![],
             rules,
             fns,
             types,
@@ -519,7 +520,11 @@ impl Parser {
                 }
             }
             self.eat_punct(')')?;
-            Some(crate::ast::FnSig { params, ret: None })
+            Some(crate::ast::FnSig {
+                params,
+                defaults: vec![],
+                ret: None,
+            })
         } else {
             None
         };
@@ -738,13 +743,26 @@ impl Parser {
         }
         self.eat_punct('(')?;
         let mut params = Vec::new();
+        let mut defaults: Vec<Option<Value>> = Vec::new();
         let mut param_types = Vec::new();
         if !matches!(self.peek(), Tok::Punct(')')) {
             loop {
                 let pname = self.ident()?;
                 self.eat_punct(':')?;
                 let (typ, kind, sort) = self.parse_type_as_kind_sort()?;
+                let default = if matches!(self.peek(), Tok::Punct('=')) {
+                    self.next();
+                    Some(self.parse_value()?)
+                } else {
+                    None
+                };
+                if default.is_none() && defaults.iter().any(|d| d.is_some()) {
+                    return Err(self.err(format!(
+                        "fn {name}: required parameter '{pname}' cannot follow a parameter with a default value"
+                    )));
+                }
                 params.push((pname.clone(), kind, sort));
+                defaults.push(default);
                 param_types.push((Some(pname), typ));
                 if matches!(self.peek(), Tok::Punct(',')) {
                     self.next();
@@ -769,6 +787,7 @@ impl Parser {
         let body = self.parse_block_ops()?;
         let sig = FnSig {
             params,
+            defaults,
             ret: ret.as_ref().map(|(_, k, s)| (*k, *s)),
         };
         Ok(FnDecl {
@@ -945,6 +964,14 @@ impl Parser {
     }
 
     fn parse_arg(&mut self) -> PResult<Arg> {
+        if matches!(self.peek(), Tok::Ident(_))
+            && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct('=')))
+        {
+            let name = self.ident()?;
+            self.next(); // '='
+            let value = self.parse_arg()?;
+            return Ok(Arg::Named(name, Box::new(value)));
+        }
         Ok(match self.peek().clone() {
             Tok::Int(_)
             | Tok::Float(_)
@@ -2898,5 +2925,37 @@ state 'check {
         )
         .expect("negated link* guard must parse");
         assert!(format!("{:?}", p.rules[0].guard).contains("Not(LinkStar"));
+    }
+
+    #[test]
+    fn fn_default_params_and_named_args_parse() {
+        let p = parse(
+            r#"fn f(a: int, b: int = 2, c: int = 3) -> int { ret a }
+state 'start {
+  rule start {
+    x = call(f, 1, c = 9);
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect("default params and named args must parse");
+        assert_eq!(
+            p.fns[0].sig.defaults,
+            vec![None, Some(Value::Int(2)), Some(Value::Int(3))]
+        );
+        assert!(matches!(
+            p.rules[0].effect[0],
+            Op::Call { ref args, .. }
+                if matches!(args.as_slice(), [Arg::Lit(Value::Int(1)), Arg::Named(..)])
+        ));
+        assert!(
+            parse(
+                "fn bad(a: int = 1, b: int) -> int { ret b }
+state 'start { rule start { goto(end) } }
+"
+            )
+            .is_err()
+        );
     }
 }

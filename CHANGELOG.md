@@ -42,6 +42,12 @@ On top of 0.2.4 (v0.2.4 is frozen):
   guard, evaluated structurally at runtime (not an SMT constraint).
   `link(x, y)` is the direct one-edge relation (`x` references `y`'s object);
   `link*(x, y)` is its reflexive-transitive closure through pointer fields.
+- **Optional / default / named arguments**: `fn f(a: int, b: int = 2)` makes
+  defaulted parameters optional (required params must come first); call sites
+  may use named arguments `call(f, 1, b = 5)` in any order after positional
+  ones. `sugar::resolve_call_args` expands defaults and reorders named args
+  into positional form before checking; duplicates, unknown names and missing
+  required parameters are compile errors.
 - **Unified call checking**: `CallSig` / `ParamType` (dependent parameter
   types `ReceiverKey`, `ReceiverElem`, `ReceiverIndex`, plus `Kind` /
   `OwnMove` for user functions) replace per-op checks; `Builtin::sig()` /
@@ -53,7 +59,7 @@ On top of 0.2.4 (v0.2.4 is frozen):
   `bad-map-key.lb`, `bad-map-value.lb`, `bad-custom-index-field.lb`,
   `grow-array.lb`, `grow-array-ptr.lb`, `method-calls.lb`, `linkstar.lb`
   (positive), `bad-grow-only-pop.lb`, `bad-grow-ptr-drop.lb` (negative).
-  169 unit tests + 18-case suite, 68 examples (27 positive exit 0, 41 `bad-*` exit 1).
+  173 unit tests + 18-case suite, 71 examples (30 positive exit 0, 41 `bad-*` exit 1).
   The suite now covers maps, index signatures, Goose grow arrays, stable
   pointer refs, `link*`, numeric grades, and static + dynamic negative cases.
 - Docs: Maps section + ops table + example index in the language reference,

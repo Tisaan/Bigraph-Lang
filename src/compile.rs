@@ -362,7 +362,7 @@ fn transfer(program: &Program, effects: &[Op], facts: &mut Facts) -> Transfer {
                         .iter()
                         .filter_map(|a| match a {
                             Arg::Var(v) => Some(v),
-                            Arg::Lit(_) | Arg::All | Arg::SameAsEntry => None,
+                            Arg::Lit(_) | Arg::Named(..) | Arg::All | Arg::SameAsEntry => None,
                         })
                         .collect();
                     facts.lit.retain(|k, _| keep.contains(k));

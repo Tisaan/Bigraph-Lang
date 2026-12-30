@@ -229,7 +229,7 @@ fn lower_arg(a: &Arg, low: &mut Lower) -> ArgI {
     match a {
         Arg::Var(v) => ArgI::Var(low.var(v)),
         Arg::Lit(v) => ArgI::Lit(v.clone()),
-        Arg::All => ArgI::All,
+        Arg::Named(..) | Arg::All => ArgI::All,
         Arg::SameAsEntry => ArgI::SameAsEntry,
     }
 }
@@ -248,7 +248,7 @@ fn lower_args(args: &[Arg], low: &mut Lower) -> Vec<ArgI> {
         .map(|a| match a {
             Arg::Var(v) => ArgI::Var(low.var(v)),
             Arg::Lit(v) => ArgI::Lit(v.clone()),
-            Arg::All => ArgI::All,
+            Arg::Named(..) | Arg::All => ArgI::All,
             Arg::SameAsEntry => ArgI::SameAsEntry,
         })
         .collect()
@@ -265,8 +265,8 @@ fn lower_op(op: &Op, low: &mut Lower) -> Ins {
                 .map(|a| match a {
                     Arg::Var(v) => ArgI::Var(low.var(v)),
                     Arg::Lit(v) => ArgI::Lit(v.clone()),
-                    Arg::All => ArgI::All, // unreachable: parser emits All only in goto
-                    Arg::SameAsEntry => ArgI::SameAsEntry, // likewise
+                    Arg::Named(..) | Arg::All => ArgI::All,
+                    Arg::SameAsEntry => ArgI::SameAsEntry,
                 })
                 .collect(),
             dst: dst.as_ref().map(|d| low.var(d)),
@@ -278,8 +278,8 @@ fn lower_op(op: &Op, low: &mut Lower) -> Ins {
                 .map(|a| match a {
                     Arg::Var(v) => ArgI::Var(low.var(v)),
                     Arg::Lit(v) => ArgI::Lit(v.clone()),
-                    Arg::All => ArgI::All, // unreachable: parser emits All only in goto
-                    Arg::SameAsEntry => ArgI::SameAsEntry, // likewise
+                    Arg::Named(..) | Arg::All => ArgI::All,
+                    Arg::SameAsEntry => ArgI::SameAsEntry,
                 })
                 .collect(),
             dst: dst.as_ref().map(|d| low.var(d)),

@@ -674,6 +674,127 @@ fn parse_array_desc(s: &str) -> Option<crate::ast::FieldSort> {
     Some(crate::ast::FieldSort::Array(Box::new(elem), n))
 }
 
+/// Resolve named arguments and default parameter values for calls to declared
+/// functions. Rewrites `Op::Call { args }` into fully positional arguments so
+/// the checker, bytecode lowerer and runner need no changes.
+fn resolve_call_args(p: &mut Program) {
+    use std::collections::HashMap;
+    let sigs: HashMap<String, crate::ast::FnSig> = p
+        .fns
+        .iter()
+        .map(|f| (f.name.clone(), f.sig.clone()))
+        .collect();
+    let mut errors = Vec::new();
+
+    fn resolve_args(
+        sig: &crate::ast::FnSig,
+        args: &[Arg],
+        what: &str,
+        errors: &mut Vec<String>,
+    ) -> Option<Vec<Arg>> {
+        let mut positional: Vec<Arg> = Vec::new();
+        let mut named: HashMap<String, Arg> = HashMap::new();
+        let mut seen_named = false;
+        let mut bad = false;
+        for a in args {
+            match a {
+                Arg::Named(n, v) => {
+                    seen_named = true;
+                    if named.insert(n.clone(), (**v).clone()).is_some() {
+                        errors.push(format!("{what}: named argument '{n}' given twice"));
+                        bad = true;
+                    }
+                }
+                other => {
+                    if seen_named {
+                        errors.push(format!(
+                            "{what}: positional argument cannot follow a named argument"
+                        ));
+                        bad = true;
+                    }
+                    positional.push(other.clone());
+                }
+            }
+        }
+        if positional.len() > sig.params.len() {
+            errors.push(format!(
+                "{what}: expects at most {} argument(s), got {} positional",
+                sig.params.len(),
+                positional.len()
+            ));
+            return None;
+        }
+        let mut out = Vec::with_capacity(sig.params.len());
+        for (i, (pname, _, _)) in sig.params.iter().enumerate() {
+            if i < positional.len() {
+                if named.contains_key(pname) {
+                    errors.push(format!(
+                        "{what}: parameter '{pname}' given both positionally and by name"
+                    ));
+                    bad = true;
+                }
+                out.push(positional[i].clone());
+            } else if let Some(v) = named.remove(pname) {
+                out.push(v);
+            } else if let Some(Some(def)) = sig.defaults.get(i) {
+                out.push(Arg::Lit(def.clone()));
+            } else {
+                errors.push(format!("{what}: missing required parameter '{pname}'"));
+                bad = true;
+            }
+        }
+        for extra in named.keys() {
+            errors.push(format!("{what}: unknown parameter '{extra}'"));
+            bad = true;
+        }
+        if bad { None } else { Some(out) }
+    }
+
+    fn visit_ops(
+        ops: &mut [Op],
+        sigs: &HashMap<String, crate::ast::FnSig>,
+        errors: &mut Vec<String>,
+    ) {
+        for op in ops.iter_mut() {
+            match op {
+                Op::Call { name, args, .. } => {
+                    if let Some(sig) = sigs.get(name)
+                        && let Some(resolved) =
+                            resolve_args(sig, args, &format!("call({name})"), errors)
+                    {
+                        *args = resolved;
+                    }
+                }
+                Op::CallVar { var, args, .. } => {
+                    if args.iter().any(|a| matches!(a, Arg::Named(..))) {
+                        errors.push(format!(
+                            "call *{var}: named arguments require a statically known function name"
+                        ));
+                    }
+                }
+                Op::If { then, els, .. } => {
+                    visit_ops(then, sigs, errors);
+                    visit_ops(els, sigs, errors);
+                }
+                Op::While { body, .. } => visit_ops(body, sigs, errors),
+                Op::Match { arms, .. } => {
+                    for (_, body) in arms.iter_mut() {
+                        visit_ops(body, sigs, errors);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for r in p.rules.iter_mut() {
+        visit_ops(&mut r.effect, &sigs, &mut errors);
+    }
+    for f in p.fns.iter_mut() {
+        visit_ops(&mut f.body, &sigs, &mut errors);
+    }
+    p.errors.extend(errors);
+}
+
 pub fn desugar(program: &Program) -> Program {
     let mut out = Vec::new();
     let mut match_sites: Vec<MatchSite> = Vec::new();
@@ -864,6 +985,7 @@ pub fn desugar(program: &Program) -> Program {
     // The implicit `end` rule has no scope of its own (it halts).
     label_owner.push(("end".to_string(), "end".to_string()));
     let p = Program {
+        errors: vec![],
         rules: out,
         fns: program.fns.clone(),
         types: program.types.clone(),
@@ -874,7 +996,9 @@ pub fn desugar(program: &Program) -> Program {
         label_owner,
         state_sigs: program.state_sigs.clone(),
     };
-    infer_inv(p)
+    let mut p = infer_inv(p);
+    resolve_call_args(&mut p);
+    p
 }
 
 /// Infer `inv:` constraints for rules that don't declare them (R4 relaxation).

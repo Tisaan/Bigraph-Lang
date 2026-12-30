@@ -1,0 +1,13 @@
+// NEGATIVE (compile-time, v0.2.5): named arguments must name declared
+// parameters, and required parameters cannot be omitted.
+
+fn f(a: int, b: int = 2) -> int {
+  ret a
+}
+
+state 'start {
+  rule start {
+    x = call(f, a = 1, nope = 3);
+    goto(end, x)
+  }
+}

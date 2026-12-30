@@ -359,6 +359,9 @@ impl Summary {
                 P::Kind(want_kind, want_sort) => {
                     let (want_kind, want_sort) = (*want_kind, *want_sort);
                     match arg {
+                        Arg::Named(name, _) => {
+                            return Err(format!("{what}: unresolved named argument '{name}'"));
+                        }
                         Arg::All | Arg::SameAsEntry => {
                             return Err(format!(
                                 "{what}: '*' and '@' are only valid in a goto, not a call"
@@ -733,7 +736,7 @@ impl Summary {
 }
 
 pub fn check(program: &Program) -> Result<(), Vec<String>> {
-    let mut errors = Vec::new();
+    let mut errors = program.errors.clone();
 
     // Functions are independent of rules: only their signatures and bodies
     // are validated (no entry-label check). Duplicate names are rejected.
@@ -1471,8 +1474,7 @@ fn project_goto(ctx: &Summary, args: &[Arg]) -> Summary {
         .iter()
         .filter_map(|a| match a {
             Arg::Var(v) => Some(v),
-            Arg::Lit(_) => None, // rejected by check_op
-            Arg::All | Arg::SameAsEntry => None,
+            Arg::Lit(_) | Arg::Named(..) | Arg::All | Arg::SameAsEntry => None,
         })
         .collect();
     let mut out = Summary::default();
@@ -2265,7 +2267,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             let cross = program.scope_owner(target) != program.scope_owner(label);
             for a in args {
                 match a {
-                    Arg::Lit(_) => {
+                    Arg::Lit(_) | Arg::Named(..) => {
                         return Err("goto args must be variables, not literals (§9.7)".into());
                     }
                     Arg::Var(v) => {
@@ -6485,5 +6487,92 @@ state 'check (a: @Node, b: @Node, x: int) {
 "#,
         )
         .expect("flipped comparison conjuncts must prove exclusivity");
+    }
+
+    #[test]
+    fn fn_defaults_and_named_args_check() {
+        check_src(
+            r#"fn f(a: int = 1, b: int = 2, c: int = 3) -> int {
+  r = a; r += b; r += c; ret r
+}
+state 'start {
+  rule start {
+    x = call(f);
+    y = call(f, 10, b = 20);
+    z = call(f, c = 30, b = 20, a = 10);
+    acc = x; acc += y; acc += z;
+    goto(end, acc)
+  }
+}
+"#,
+        )
+        .expect("default and named arguments must check");
+    }
+
+    #[test]
+    fn fn_named_arg_errors_are_reported() {
+        let err = check_src(
+            r#"fn f(a: int, b: int = 2) -> int { ret a }
+state 'start {
+  rule start {
+    x = call(f, a = 1, nope = 3);
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect_err("unknown named parameter must be rejected");
+        assert!(
+            err.iter().any(|e| e.contains("unknown parameter 'nope'")),
+            "got: {err:?}"
+        );
+        let err = check_src(
+            r#"fn f(a: int, b: int = 2) -> int { ret a }
+state 'start {
+  rule start {
+    x = call(f);
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect_err("missing required parameter must be rejected");
+        assert!(
+            err.iter()
+                .any(|e| e.contains("missing required parameter 'a'")),
+            "got: {err:?}"
+        );
+        let err = check_src(
+            r#"fn f(a: int, b: int = 2) -> int { ret a }
+state 'start {
+  rule start {
+    x = call(f, a = 1, a = 2);
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect_err("duplicate named parameter must be rejected");
+        assert!(
+            err.iter()
+                .any(|e| e.contains("named argument 'a' given twice")),
+            "got: {err:?}"
+        );
+        let err = check_src(
+            r#"fn f(a: int, b: int = 2) -> int { ret a }
+state 'start {
+  rule start {
+    x = call(f, a = 1, 2);
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect_err("positional after named must be rejected");
+        assert!(
+            err.iter()
+                .any(|e| e.contains("positional argument cannot follow")),
+            "got: {err:?}"
+        );
     }
 }

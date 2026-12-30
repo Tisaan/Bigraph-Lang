@@ -14,6 +14,7 @@
 - index signature
 - numeric grade (R5, [h: n])
 - Deeper link pattern (link*(x, y))
+- optinal paramater
 ## 0.2.6
 - Counterexample-driven error messages (Z-3), colored error message
 - path-sensitive join pruning with z3

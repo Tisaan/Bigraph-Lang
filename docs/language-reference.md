@@ -347,6 +347,28 @@ last = s.pop();      // 6 — pop is only allowed on grow-shrink arrays
 - `T[>..]` / `T[>..<]` are `own` handles usable in `var`, fn params/returns
   and state signatures.
 
+### Optional parameters, defaults and named arguments (v0.2.5)
+
+A `fn` parameter may carry a literal default value: `fn f(a: int, b: int = 2, c: int = 3) -> int { … }`.
+Parameters with defaults are **optional** at call sites; required parameters
+must precede defaulted ones (a parse error otherwise). Call sites can pass
+positional arguments, **named arguments** `name = value`, or omit arguments to
+use their defaults:
+
+```lb
+x = call(f, 1);                          // b = 2, c = 3
+y = call(f, 1, c = 9);                   // b = 2, c = 9
+z = call(f, c = 30, b = 20, a = 10);     // all named, any order
+```
+
+Named arguments must come after positional ones; passing a parameter twice
+(positionally and by name, or twice by name), an unknown parameter name, or
+omitting a required parameter is a compile error. Defaults are literal values
+matching the parameter's sort, checked by the unified call checker
+(`Summary::check_call`). `sugar::resolve_call_args` expands defaults and
+reorders named arguments into positional form before checking, so all later
+stages are unchanged.
+
 ### Builtins as member methods (v0.2.5)
 
 Every builtin is callable as a **member on its main argument**: `a.push(v)`, `a.pop()`, `a.filter(f)`,
@@ -691,6 +713,9 @@ enough even when the body handles `own` values and the loop is followed by
 | `examples/method-calls.lb` | **v0.2.5 member builtins**: `m.has`, `m.remove`, `a.filter`, `a.count`, `a.drop`; acc = 2 |
 | `examples/linkstar.lb` | **v0.2.5 link\*(a, b)**: reachability guard dispatches on the pointer graph; v = 42 |
 | `examples/linkstar.lb` | **v0.2.5 link\*(a, b)**: reachability guard dispatches on the pointer graph; v = 42 |
+| `examples/fn-defaults.lb` | **v0.2.5 fn defaults & named args**: `call(f)`, `call(f, 10, b = 20)`, all-named calls; acc = 115 |
+| `examples/bad-fn-default-order.lb` | **parse error (v0.2.5)**: required parameter after a defaulted parameter |
+| `examples/bad-fn-named-arg.lb` | **rejected statically (v0.2.5)**: unknown named parameter `nope` |
 | `examples/custom-index.lb` | **v0.2.5 index signatures**: `type Box = { next: @Box, [key: 'sym]: int }` — `b['val]` reads/writes index-signature entries (not named fields); `StrBox` with `[key: string]: int`; acc = 11 |
 | `examples/bad-drop-borrow.lb` | **rejected**: drop with live borrow (static + runtime) |
 | `examples/bad-double-drop.lb` | **rejected**: double free (static + runtime) |

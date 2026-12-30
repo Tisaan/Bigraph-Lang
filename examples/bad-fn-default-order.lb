@@ -1,0 +1,13 @@
+// NEGATIVE (parse error, v0.2.5): a required parameter cannot follow a
+// parameter with a default value.
+
+fn bad(a: int = 1, b: int) -> int {
+  ret b
+}
+
+state 'start {
+  rule start {
+    x = call(bad, 2);
+    goto(end, x)
+  }
+}

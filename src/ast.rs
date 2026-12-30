@@ -2,6 +2,9 @@
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
+    /// Errors collected during desugaring (e.g. named/default argument
+    /// resolution); surfaced by checker::check.
+    pub errors: Vec<String>,
     pub rules: Vec<Rule>,
     pub fns: Vec<FnDecl>,
     pub types: Vec<TypeDecl>,
@@ -120,6 +123,9 @@ pub struct PathUse {
 pub struct FnSig {
     /// parameter name, kind and (for value parameters) static sort
     pub params: Vec<(String, VarKind, Option<Sort>)>,
+    /// Optional default literal values, parallel to `params` (v0.2.5).
+    /// A parameter with a default is optional at call sites.
+    pub defaults: Vec<Option<Value>>,
     pub ret: Option<(VarKind, Option<Sort>)>,
 }
 
@@ -256,6 +262,7 @@ impl Type {
         match kind {
             VarKind::Fn => Type::Fn(FnSigType::from(&FnSig {
                 params: vec![],
+                defaults: vec![],
                 ret: sort.map(|s| (VarKind::Const, Some(s))),
             })),
             VarKind::Own | VarKind::Ref => Type::Handle(kind, None),
@@ -870,6 +877,8 @@ pub enum Index {
 pub enum Arg {
     Var(String),
     Lit(Value),
+    /// Named argument `name = value` at a call site (resolved by desugaring).
+    Named(String, Box<Arg>),
     All,
     SameAsEntry,
 }

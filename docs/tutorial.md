@@ -445,7 +445,9 @@ See `examples/custom-index.lb`. Goose-style arrays `int[>..]` / `int[>..<]` with
 `examples/grow-array.lb`, `examples/method-calls.lb` and
 `examples/linkstar.lb`. `link(x, y)` is the one-hop edge (`x` references
 `y`'s object); `link*(x, y)` asks whether such edges form a path of ≥ 0 hops
-from `x` to `y`.
+from `x` to `y`. Functions can give parameters defaults
+(`fn f(a: int, b: int = 2)`) and be called with named arguments
+(`call(f, 1, b = 5)`) — see `examples/fn-defaults.lb`.
 
 ## Step 10 — subtyping
 

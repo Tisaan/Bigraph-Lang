@@ -252,6 +252,7 @@ mod tests {
 
     fn sample_program() -> Program {
         Program {
+            errors: vec![],
             rules: vec![
                 crate::ast::Rule {
                     name: "specific".into(),
@@ -273,6 +274,7 @@ mod tests {
                 "helper".into(),
                 crate::ast::FnSig {
                     params: vec![],
+                    defaults: vec![],
                     ret: None,
                 },
                 vec![Op::Ret(None)],
