@@ -154,6 +154,29 @@ impl FnDecl {
             body,
         }
     }
+
+    /// Is this function "simple pure" — evaluable in isolation during guard
+    /// evaluation (v0.2.6)? A simple pure function body contains only:
+    /// `Assign`, `Add`, `EvalExpr` (with literal/var operands), and `Ret`.
+    /// No heap access, no nested calls, no control flow.
+    pub fn is_simple_pure(&self) -> bool {
+        self.body.iter().all(|op| match op {
+            Op::Assign { .. } | Op::Add { .. } | Op::Ret(_) => true,
+            Op::EvalExpr { expr, .. } => is_simple_pure_expr(expr),
+            _ => false,
+        })
+    }
+}
+
+/// Is an expression simple-pure (literals, local vars, arithmetic/logic only)?
+fn is_simple_pure_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Lit(_) | Expr::Var(_) => true,
+        Expr::Neg(a) | Expr::Not(a) => is_simple_pure_expr(a),
+        Expr::Binary(_, a, b) => is_simple_pure_expr(a) && is_simple_pure_expr(b),
+        // Field/index access and calls are not supported in simple-pure exprs
+        Expr::Field(..) | Expr::Index(..) | Expr::Call { .. } => false,
+    }
 }
 
 /// A function-signature type: `fn name(p: T, …) -> T` (nominal, `name` set)

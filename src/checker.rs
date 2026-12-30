@@ -1142,8 +1142,8 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
             // narrows x's possible ADT tags for this rule's body.
             refine_ctors(&mut ctx, &r.guard);
             // Validate guard RHS expressions (EqExpr/NeExpr/CmpExpr): variables
-            // must be assigned and expressions well-typed; calls are rejected.
-            if let Err(e) = check_guard_exprs(&ctx, &r.guard, &r.name) {
+            // must be assigned and expressions well-typed; simple-pure calls allowed.
+            if let Err(e) = check_guard_exprs(&ctx, program, &r.guard, &r.name) {
                 let msg = format!("rule {} (at {label}): {e}", r.name);
                 if !errors.contains(&msg) {
                     errors.push(msg);
@@ -1352,14 +1352,19 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
 /// it reads must be assigned on this path and the expression must be
 /// well-typed. Calls are rejected: guards are evaluated outside the rule
 /// body and a call would need a fresh frame (conservative at compile time).
-fn check_guard_exprs(ctx: &Summary, g: &Guard, rule: &str) -> Result<(), String> {
+fn check_guard_exprs(
+    ctx: &Summary,
+    program: &Program,
+    g: &Guard,
+    rule: &str,
+) -> Result<(), String> {
     match g {
         Guard::At(_) | Guard::IsNull(_) | Guard::NotNull(_) | Guard::IsCtor(..) => Ok(()),
         Guard::And(a, b) => {
-            check_guard_exprs(ctx, a, rule)?;
-            check_guard_exprs(ctx, b, rule)
+            check_guard_exprs(ctx, program, a, rule)?;
+            check_guard_exprs(ctx, program, b, rule)
         }
-        Guard::Not(inner) => check_guard_exprs(ctx, inner, rule),
+        Guard::Not(inner) => check_guard_exprs(ctx, program, inner, rule),
         Guard::Eq(v, _) | Guard::Ne(v, _) => {
             ctx.require_assigned(v).map_err(|e| format!("rule {rule}: guard: {e}"))
         }
@@ -1373,19 +1378,24 @@ fn check_guard_exprs(ctx: &Summary, g: &Guard, rule: &str) -> Result<(), String>
         }
         Guard::EqExpr(v, e) | Guard::NeExpr(v, e) => {
             ctx.require_assigned(v).map_err(|e| format!("rule {rule}: guard: {e}"))?;
-            check_guard_expr(ctx, e, rule)
+            check_guard_expr(ctx, program, e, rule)
         }
         Guard::CmpExpr(v, _, e) => {
             ctx.require_assigned(v).map_err(|e| format!("rule {rule}: guard: {e}"))?;
-            check_guard_expr(ctx, e, rule)
+            check_guard_expr(ctx, program, e, rule)
         }
     }
 }
 
 /// Read-only expression validation for guard RHS. Unlike `Summary::check_expr`,
-/// this never mutates the summary (no `check_call` side effects): calls are
-/// rejected outright since guard evaluation has no call frame.
-fn check_guard_expr(ctx: &Summary, expr: &Expr, rule: &str) -> Result<(), String> {
+/// this never mutates the summary (no `check_call` side effects). Calls to
+/// simple-pure functions are allowed (v0.2.6); other calls are rejected.
+fn check_guard_expr(
+    ctx: &Summary,
+    program: &Program,
+    expr: &Expr,
+    rule: &str,
+) -> Result<(), String> {
     use crate::ast::{BinOp, Expr};
     fn operand(ctx: &Summary, e: &Expr, rule: &str) -> Result<Sort, String> {
         match e {
@@ -1488,9 +1498,24 @@ fn check_guard_expr(ctx: &Summary, expr: &Expr, rule: &str) -> Result<(), String
                 }
             }
         }
-        Expr::Call { name, .. } => Err(format!(
-            "rule {rule}: guard expr: calls are not allowed in guard conditions (call({name})) — compute the value into a variable first"
-        )),
+        Expr::Call { name, args } => {
+            // v0.2.6: allow calls to simple-pure functions in guards
+            let Some(decl) = program.fns.iter().find(|f| &f.name == name) else {
+                return Err(format!(
+                    "rule {rule}: guard expr: unknown function '{name}'"
+                ));
+            };
+            if !decl.is_simple_pure() {
+                return Err(format!(
+                    "rule {rule}: guard expr: call({name}) is not simple-pure — only functions with Assign/Add/EvalExpr/Ret ops are allowed in guards"
+                ));
+            }
+            // Validate arguments
+            for a in args {
+                check_guard_expr(ctx, program, a, rule)?;
+            }
+            Ok(())
+        }
     }
 }
 

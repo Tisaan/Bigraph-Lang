@@ -1,21 +1,23 @@
-// POSITIVE (v0.2.5): guard RHS accepts general expressions (not just
-// constants). Arithmetic, field access and indexing work in guards;
-// calls are rejected at compile time (no call frame during dispatch).
+// POSITIVE (v0.2.6): guard RHS accepts general expressions including
+// calls to simple-pure functions (Assign/Add/EvalExpr/Ret only).
+
+fn base(n: int) -> int { r = n; r += 1; ret r }
+fn double(x: int) -> int { ret x * 2 }
 
 state 'start {
   rule start {
-    x = 5; y = 2; n = 3; acc = 0;
-    goto(check, x, y, n, acc)
+    x = 5; y = 2; acc = 0;
+    goto(check, x, y, acc)
   }
 }
 
-state 'check (x: int, y: int, n: int, acc: int) {
+state 'check (x: int, y: int, acc: int) {
   rule eq_expr {
-    when (x == n + 2) =>
+    when (x == call(base, 4)) =>
     acc += 10; goto(end, acc)
   }
   rule cmp_expr {
-    when (x > y * 2) =>
+    when (x > call(double, y)) =>
     acc += 20; goto(end, acc)
   }
   priority (eq_expr > cmp_expr)

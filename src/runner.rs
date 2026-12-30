@@ -668,12 +668,12 @@ impl Runner {
             }
             Atom::EqExpr(v, e) => {
                 let vn = self.var_num_at(label, *v);
-                let rhs = self.eval_expr(e)?;
+                let rhs = self.eval_expr(index, e)?;
                 self.heap.get_value(vn) == Some(&rhs)
             }
             Atom::NeExpr(v, e) => {
                 let vn = self.var_num_at(label, *v);
-                let rhs = self.eval_expr(e)?;
+                let rhs = self.eval_expr(index, e)?;
                 self.heap.get_value(vn) != Some(&rhs)
             }
             Atom::CmpExpr(v, op, e) => {
@@ -683,7 +683,7 @@ impl Runner {
                     .get_value(vn)
                     .and_then(|x| x.as_num())
                     .unwrap_or(0.0);
-                let rhs = self.eval_expr(e)?.as_num().unwrap_or(0.0);
+                let rhs = self.eval_expr(index, e)?.as_num().unwrap_or(0.0);
                 match op {
                     CmpOp::Lt => cur < rhs,
                     CmpOp::Le => cur <= rhs,
@@ -1203,7 +1203,7 @@ impl Runner {
     ) -> Result<(), String> {
         match op {
             Ins::EvalExpr(v, expr) => {
-                let val = self.eval_expr(expr)?;
+                let val = self.eval_expr(index, expr)?;
                 let n = self.var_num(*v);
                 self.heap.set_value(n, val);
             }
@@ -1911,7 +1911,11 @@ impl Runner {
         Ok(())
     }
     /// Evaluate a flat default-value expression at the call site.
-    fn eval_expr(&mut self, expr: &crate::ast::Expr) -> Result<Value, String> {
+    fn eval_expr(
+        &mut self,
+        index: &ProgramIndex,
+        expr: &crate::ast::Expr,
+    ) -> Result<Value, String> {
         use crate::ast::{BinOp, Expr};
         let operand = |r: &mut Self, e: &Expr| -> Result<Value, String> {
             match e {
@@ -1923,7 +1927,7 @@ impl Runner {
                         .cloned()
                         .ok_or_else(|| format!("expression operand '{v}' has no value"))
                 }
-                _ => r.eval_expr(e),
+                _ => r.eval_expr(index, e),
             }
         };
         let num = |v: &Value| -> Option<f64> {
@@ -2049,10 +2053,233 @@ impl Runner {
                     BinOp::Or => Value::Bool(truthy(&va) || truthy(&vb)),
                 }
             }
-            Expr::Call { .. } => {
-                return Err("calls in default expressions must be lowered to Op::Call".into());
+            Expr::Call { name, args } => {
+                // v0.2.6: simple pure function calls in guard expressions.
+                self.eval_simple_pure_call(index, name, args)?
             }
         })
+    }
+
+    /// Evaluate a simple pure function call in isolation (v0.2.6).
+    /// The function body must contain only Assign/Add/EvalExpr/Ret ops with
+    /// literal and local-var operands. No heap access, no nested calls.
+    fn eval_simple_pure_call(
+        &mut self,
+        index: &ProgramIndex,
+        name: &str,
+        args: &[crate::ast::Expr],
+    ) -> Result<Value, String> {
+        use crate::ast::{Arg, Op, RetVal};
+        let decl = index
+            .fn_decl(name)
+            .ok_or_else(|| format!("pure call: unknown function '{name}'"))?;
+        if !decl.is_simple_pure() {
+            return Err(format!(
+                "call({name}): function is not simple-pure — calls in guards require functions with only Assign/Add/EvalExpr/Ret ops"
+            ));
+        }
+        if decl.sig.params.len() != args.len() {
+            return Err(format!(
+                "call({name}): expects {} argument(s), got {}",
+                decl.sig.params.len(),
+                args.len()
+            ));
+        }
+        // Evaluate arguments in the current scope
+        let mut arg_values = Vec::with_capacity(args.len());
+        for a in args {
+            arg_values.push(self.eval_expr(index, a)?);
+        }
+        // Local scope for the pure call
+        let mut locals: std::collections::HashMap<String, Value> =
+            std::collections::HashMap::new();
+        for ((pname, _, _), val) in decl.sig.params.iter().zip(arg_values) {
+            locals.insert(pname.clone(), val);
+        }
+        // Evaluate an expression in the local scope
+        fn eval_local(
+            expr: &crate::ast::Expr,
+            locals: &std::collections::HashMap<String, Value>,
+            fn_name: &str,
+        ) -> Result<Value, String> {
+            use crate::ast::{BinOp, Expr};
+            let operand = |e: &Expr| -> Result<Value, String> {
+                match e {
+                    Expr::Lit(v) => Ok(v.clone()),
+                    Expr::Var(v) => locals.get(v).cloned().ok_or_else(|| {
+                        format!("pure call({fn_name}): variable '{v}' not bound")
+                    }),
+                    _ => eval_local(e, locals, fn_name),
+                }
+            };
+            let num = |v: &Value| -> Option<f64> {
+                match v {
+                    Value::Int(i) => Some(*i as f64),
+                    Value::Float(f) => Some(*f),
+                    _ => None,
+                }
+            };
+            let truthy = |v: &Value| -> bool {
+                match v {
+                    Value::Bool(b) => *b,
+                    Value::Int(i) => *i != 0,
+                    Value::Float(f) => *f != 0.0,
+                    _ => false,
+                }
+            };
+            Ok(match expr {
+                Expr::Lit(v) => v.clone(),
+                Expr::Var(_) => operand(expr)?,
+                Expr::Neg(a) => match operand(a)? {
+                    Value::Int(i) => Value::Int(-i),
+                    Value::Float(f) => Value::Float(-f),
+                    v => {
+                        return Err(format!(
+                            "pure call({fn_name}): unary '-' expects a number, got {v:?}"
+                        ))
+                    }
+                },
+                Expr::Not(a) => Value::Bool(!truthy(&operand(a)?)),
+                Expr::Binary(op, a, b) => {
+                    let (va, vb) = (operand(a)?, operand(b)?);
+                    match op {
+                        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                            match (&va, &vb, op) {
+                                (Value::Int(x), Value::Int(y), BinOp::Add) => Value::Int(x + y),
+                                (Value::Int(x), Value::Int(y), BinOp::Sub) => Value::Int(x - y),
+                                (Value::Int(x), Value::Int(y), BinOp::Mul) => Value::Int(x * y),
+                                (Value::Int(x), Value::Int(y), BinOp::Div) if *y != 0 => {
+                                    Value::Int(x / y)
+                                }
+                                (Value::Int(x), Value::Int(y), BinOp::Mod) if *y != 0 => {
+                                    Value::Int(x % y)
+                                }
+                                _ => {
+                                    let (x, y) = (num(&va), num(&vb));
+                                    match (x, y, op) {
+                                        (Some(x), Some(y), BinOp::Add) => Value::Float(x + y),
+                                        (Some(x), Some(y), BinOp::Sub) => Value::Float(x - y),
+                                        (Some(x), Some(y), BinOp::Mul) => Value::Float(x * y),
+                                        (Some(x), Some(y), BinOp::Div) if y != 0.0 => {
+                                            Value::Float(x / y)
+                                        }
+                                        (Some(x), Some(y), BinOp::Mod) if y != 0.0 => {
+                                            Value::Float(x % y)
+                                        }
+                                        _ => {
+                                            return Err(format!(
+                                                "pure call({fn_name}): '{}' expects numbers",
+                                                op.symbol()
+                                            ))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        BinOp::Eq => Value::Bool(va == vb),
+                        BinOp::Ne => Value::Bool(va != vb),
+                        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                            match (num(&va), num(&vb)) {
+                                (Some(x), Some(y)) => Value::Bool(match op {
+                                    BinOp::Lt => x < y,
+                                    BinOp::Le => x <= y,
+                                    BinOp::Gt => x > y,
+                                    BinOp::Ge => x >= y,
+                                    _ => unreachable!(),
+                                }),
+                                _ => {
+                                    return Err(format!(
+                                        "pure call({fn_name}): '{}' expects numbers",
+                                        op.symbol()
+                                    ))
+                                }
+                            }
+                        }
+                        BinOp::And => Value::Bool(truthy(&va) && truthy(&vb)),
+                        BinOp::Or => Value::Bool(truthy(&va) || truthy(&vb)),
+                    }
+                }
+                Expr::Field(..) | Expr::Index(..) | Expr::Call { .. } => {
+                    return Err(format!(
+                        "pure call({fn_name}): field/index/call not supported in simple-pure expressions"
+                    ))
+                }
+            })
+        }
+        // Execute the function body
+        let mut result: Option<Value> = None;
+        for op in &decl.body {
+            match op {
+                Op::Assign { dst, src } => {
+                    let val = match src {
+                        Arg::Lit(v) => v.clone(),
+                        Arg::Var(v) => locals.get(v).cloned().ok_or_else(|| {
+                            format!("pure call({name}): variable '{v}' not bound")
+                        })?,
+                        _ => {
+                            return Err(format!(
+                                "pure call({name}): unsupported arg in Assign"
+                            ))
+                        }
+                    };
+                    locals.insert(dst.clone(), val);
+                }
+                Op::Add { dst, rhs } => {
+                    let cur = locals.get(dst).cloned().ok_or_else(|| {
+                        format!("pure call({name}): variable '{dst}' not bound")
+                    })?;
+                    let add = match rhs {
+                        Arg::Lit(v) => v.clone(),
+                        Arg::Var(v) => locals.get(v).cloned().ok_or_else(|| {
+                            format!("pure call({name}): variable '{v}' not bound")
+                        })?,
+                        _ => {
+                            return Err(format!(
+                                "pure call({name}): unsupported arg in Add"
+                            ))
+                        }
+                    };
+                    let sum = match (&cur, &add) {
+                        (Value::Int(x), Value::Int(y)) => Value::Int(x + y),
+                        (Value::Int(x), Value::Float(y)) => Value::Float(*x as f64 + y),
+                        (Value::Float(x), Value::Int(y)) => Value::Float(x + *y as f64),
+                        (Value::Float(x), Value::Float(y)) => Value::Float(x + y),
+                        _ => {
+                            return Err(format!(
+                                "pure call({name}): '+' expects numbers, got {cur:?} and {add:?}"
+                            ))
+                        }
+                    };
+                    locals.insert(dst.clone(), sum);
+                }
+                Op::EvalExpr { dst, expr } => {
+                    let val = eval_local(expr, &locals, name)?;
+                    locals.insert(dst.clone(), val);
+                }
+                Op::Ret(rv) => {
+                    let val = match rv {
+                        None => Value::Null,
+                        Some(RetVal::Var(v)) => locals.get(v).cloned().ok_or_else(|| {
+                            format!("pure call({name}): return variable '{v}' not bound")
+                        })?,
+                        Some(RetVal::Lit(v)) => v.clone(),
+                        Some(RetVal::Field(..)) => {
+                            return Err(format!(
+                                "pure call({name}): field return not supported"
+                            ))
+                        }
+                    };
+                    result = Some(val);
+                    break;
+                }
+                _ => {
+                    return Err(format!(
+                        "pure call({name}): unsupported op {op:?} in simple-pure function"
+                    ));
+                }
+            }
+        }
+        result.ok_or_else(|| format!("pure call({name}): function did not return a value"))
     }
 }
 
