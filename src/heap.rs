@@ -883,8 +883,11 @@ impl Heap {
                 self.remove_from_link(&Port::Field(obj_id, *f));
             }
         }
+        // v0.2.6 audit fix: clean up stale value entries for the dropped object
+        self.field_values.retain(|(obj, _), _| *obj != obj_id);
         self.remove_from_link(&Port::SelfOf(obj_id));
         self.remove_from_link(&p); // own(x) becomes null
+        self.values.remove(&var);
         self.frame_mut().owns.remove(&var);
         Ok(())
     }
@@ -1115,12 +1118,16 @@ impl Heap {
             }
         }
         let mut roots: HashMap<Port, Vec<Port>> = HashMap::new();
-        let all_ports: Vec<Port> = a
+        // v0.2.6 audit fix: deduplicate ports — a port may appear in both
+        // heaps, and we must not add it twice to the same link.
+        let mut all_ports: Vec<Port> = a
             .port_link
             .keys()
             .chain(b.port_link.keys())
             .cloned()
             .collect();
+        all_ports.sort();
+        all_ports.dedup();
         for p in &all_ports {
             let r = find(p, &mut parent);
             roots.entry(r).or_default().push(p.clone());
@@ -1297,11 +1304,11 @@ mod tests {
         assert_eq!(j.get_value(5), Some(&Value::Int(10)));
         assert_eq!(j.get_value(6), None);
         // links: both heaps linked own(1) with their own selfOf — the union
-        // merges them into one link with counters {2 own, 2 selfOf}
-        // (same ports, so no semantic merge; the counters just add up)
+        // merges them into one link. v0.2.6 audit fix: ports are deduplicated,
+        // so counters reflect distinct ports (1 own, 1 selfOf, not 2 each).
         let li = j.link_of(&Port::Own(1)).unwrap();
-        assert_eq!(j.links[li].n_own, 2);
-        assert_eq!(j.links[li].n_self, 2);
+        assert_eq!(j.links[li].n_own, 1);
+        assert_eq!(j.links[li].n_self, 1);
         assert_eq!(j.links[li].n_ref, 0);
         assert_eq!(j.links[li].n_field, 0);
     }
