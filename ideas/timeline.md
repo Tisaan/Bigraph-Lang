@@ -32,6 +32,10 @@
 - IO
 - Effect
 - repl
+- General expressions on LHS of guard comparisons (currently LHS must be a
+  simple var; RHS can be arbitrary expressions via EqExpr/NeExpr/CmpExpr).
+  Would require: Z3 encoding of expression evaluation, runtime expression
+  evaluation in guard context, static analysis of expression purity.
 
 ## 0.4.X
 - Concurent
