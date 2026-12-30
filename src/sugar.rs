@@ -1156,6 +1156,11 @@ fn infer_inv(mut p: Program) -> Program {
         if r.inv.is_some() {
             continue; // user annotation wins
         }
+        // v0.2.6: skip fn-body rules (labels starting with __fn_) — they are
+        // not loops and should not get inferred invariants.
+        if r.name.starts_with("__fn_") {
+            continue;
+        }
         let mut inv: Vec<InvConstraint> = Vec::new();
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let push_kind = |inv: &mut Vec<InvConstraint>,

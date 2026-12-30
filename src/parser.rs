@@ -3248,4 +3248,214 @@ state 'check (x: int, y: int) {
         assert!(ops.iter().any(|o| matches!(o, Op::Write { .. })));
         assert!(ops.iter().any(|o| matches!(o, Op::EvalExpr { .. })));
     }
+
+    // ============ v0.2.6: Structural type parsing (Issues 1+6) ============
+
+    #[test]
+    fn parse_fn_sig_with_array_param() {
+        let p = parse(
+            r#"fn takes_arr(a: [int; 3]) -> int { ret a[0] }
+state 'start {
+  rule start {
+    x = 1;
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect("fn with array param must parse");
+        assert_eq!(p.fns.len(), 1);
+        let sig = &p.fns[0].sig;
+        assert_eq!(sig.params.len(), 1);
+        assert!(sig.param_types.len() == 1);
+        assert!(matches!(sig.param_types[0], crate::ast::Type::Array(..)));
+    }
+
+    #[test]
+    fn parse_fn_sig_with_map_param() {
+        let p = parse(
+            r#"fn takes_map(m: map['sym, int]) -> int { ret 0 }
+state 'start {
+  rule start {
+    x = 1;
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect("fn with map param must parse");
+        let sig = &p.fns[0].sig;
+        assert!(matches!(sig.param_types[0], crate::ast::Type::Map(..)));
+    }
+
+    #[test]
+    fn parse_fn_sig_with_handle_param() {
+        let p = parse(
+            r#"type Node = { val: int }
+fn takes_node(n: @Node) -> int { ret n.val }
+state 'start {
+  rule start {
+    x = 1;
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect("fn with @Node param must parse");
+        let sig = &p.fns[0].sig;
+        assert!(matches!(
+            sig.param_types[0],
+            crate::ast::Type::Handle(_, Some(_))
+        ));
+    }
+
+    #[test]
+    fn parse_fn_sig_with_array_return() {
+        let p = parse(
+            r#"fn make_arr() -> [int; 3] { alloc(a, [int; 3]); ret a }
+state 'start {
+  rule start {
+    x = 1;
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect("fn with array return must parse");
+        let sig = &p.fns[0].sig;
+        assert!(sig.ret_type.is_some());
+        assert!(matches!(sig.ret_type.as_ref().unwrap(), crate::ast::Type::Array(..)));
+    }
+
+    #[test]
+    fn parse_fn_sig_with_map_return() {
+        let p = parse(
+            r#"fn make_map() -> map['sym, int] { alloc(m, map['sym, int]); ret m }
+state 'start {
+  rule start {
+    x = 1;
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect("fn with map return must parse");
+        let sig = &p.fns[0].sig;
+        assert!(matches!(sig.ret_type.as_ref().unwrap(), crate::ast::Type::Map(..)));
+    }
+
+    #[test]
+    fn parse_fn_sig_with_handle_return() {
+        let p = parse(
+            r#"type Node = { val: int }
+fn make_node() -> @Node { alloc(n, Node); ret n }
+state 'start {
+  rule start {
+    x = 1;
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect("fn with @Node return must parse");
+        let sig = &p.fns[0].sig;
+        assert!(matches!(
+            sig.ret_type.as_ref().unwrap(),
+            crate::ast::Type::Handle(_, Some(_))
+        ));
+    }
+
+    #[test]
+    fn parse_fn_sig_with_union_param() {
+        let p = parse(
+            r#"fn takes_union(x: int | string) -> int { ret 0 }
+state 'start {
+  rule start {
+    x = 1;
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect("fn with union param must parse");
+        let sig = &p.fns[0].sig;
+        assert!(matches!(sig.param_types[0], crate::ast::Type::Union(..)));
+    }
+
+    #[test]
+    fn parse_fn_sig_with_fn_sig_param() {
+        let p = parse(
+            r#"fn takes_fn(f: fn(int) -> int) -> int { ret call(f, 5) }
+state 'start {
+  rule start {
+    x = 1;
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect("fn with fn-sig param must parse");
+        let sig = &p.fns[0].sig;
+        assert!(matches!(sig.param_types[0], crate::ast::Type::Fn(..)));
+    }
+
+    #[test]
+    fn parse_fn_sig_with_grow_array_param() {
+        let p = parse(
+            r#"fn takes_grow(a: int[>..]) -> int { ret 0 }
+state 'start {
+  rule start {
+    x = 1;
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect("fn with grow array param must parse");
+        let sig = &p.fns[0].sig;
+        assert!(matches!(sig.param_types[0], crate::ast::Type::Grow(..)));
+    }
+
+    #[test]
+    fn parse_fn_sig_with_nested_array() {
+        let p = parse(
+            r#"fn takes_nested(a: [[int; 2]; 3]) -> int { ret 0 }
+state 'start {
+  rule start {
+    x = 1;
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect("fn with nested array param must parse");
+        let sig = &p.fns[0].sig;
+        if let crate::ast::Type::Array(outer, 3) = &sig.param_types[0] {
+            assert!(matches!(outer.as_ref(), crate::ast::Type::Array(.., 2)));
+        } else {
+            panic!("expected nested array type");
+        }
+    }
+
+    #[test]
+    fn parse_fn_sig_with_map_of_ptr() {
+        let p = parse(
+            r#"type Node = { val: int }
+fn takes_map_ptr(m: map['sym, @Node]) -> int { ret 0 }
+state 'start {
+  rule start {
+    x = 1;
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect("fn with map of ptr param must parse");
+        let sig = &p.fns[0].sig;
+        if let crate::ast::Type::Map(k, v) = &sig.param_types[0] {
+            assert!(matches!(v.as_ref(), crate::ast::Type::Handle(_, Some(_))));
+        } else {
+            panic!("expected map type");
+        }
+    }
 }

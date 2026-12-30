@@ -2447,8 +2447,10 @@ fn check_sort_refs(program: &Program, sort: &FieldSort, where_: &str, errors: &m
 }
 
 /// Seed a function-body summary from its declared parameters.
+/// v0.2.6: also populates structural maps (arrays/grows/maps/types) from
+/// param_types so fn bodies can use deep type information.
 fn seed_fn_params(ctx: &mut Summary, decl: &FnDecl) {
-    for (name, kind, sort) in &decl.sig.params {
+    for (i, (name, kind, sort)) in decl.sig.params.iter().enumerate() {
         let n = ctx.heap.fresh();
         ctx.vals.insert(name.clone(), n);
         ctx.kinds.insert(name.clone(), *kind);
@@ -2487,12 +2489,43 @@ fn seed_fn_params(ctx: &mut Summary, decl: &FnDecl) {
                 }
             }
         }
+        // v0.2.6 (Issues 1+6): populate structural maps from param_types
+        if let Some(typ) = decl.sig.param_types.get(i) {
+            seed_structural_type(ctx, name, typ);
+        }
     }
     // Store full declared types (unions, fn signatures) for params.
     for (pname, typ) in &decl.sig_type.params {
         if let Some(n) = pname {
             ctx.declared_types.insert(n.clone(), typ.clone());
         }
+    }
+}
+
+/// v0.2.6 (Issues 1+6): Populate the checker's structural maps from a full
+/// `Type`. This allows fn bodies (and rule bodies) to use deep type
+/// information for parameters and return values.
+fn seed_structural_type(ctx: &mut Summary, name: &str, typ: &Type) {
+    match typ {
+        Type::Array(elem, n) => {
+            if let Ok(fs) = elem.to_field_sort() {
+                ctx.arrays.insert(name.to_string(), (fs, *n));
+            }
+        }
+        Type::Grow(elem, shrink) => {
+            if let Ok(fs) = elem.to_field_sort() {
+                ctx.grows.insert(name.to_string(), (fs, *shrink));
+            }
+        }
+        Type::Map(k, v) => {
+            if let (Ok(ks), Ok(vs)) = (k.to_field_sort(), v.to_field_sort()) {
+                ctx.maps.insert(name.to_string(), (ks, vs));
+            }
+        }
+        Type::Handle(_, Some(tname)) | Type::Named(tname) => {
+            ctx.types.insert(name.to_string(), tname.clone());
+        }
+        _ => {}
     }
 }
 
@@ -7732,5 +7765,363 @@ state 'check (acc: int) {
 "#,
         )
         .expect("expressions in all value positions must check");
+    }
+
+    // ============ v0.2.6: Deep structural type checking (Issues 1+6) ============
+
+    #[test]
+    fn fulltype_array_arg_type_mismatch_rejected() {
+        // fn takes [int; 3], but we pass a [float; 3] array
+        let err = check_src(
+            r#"fn takes_arr(a: [int; 3]) -> int { ret a[0] }
+state 'start {
+  rule start {
+    alloc(arr, [float; 3]);
+    x = call(takes_arr, arr);
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect_err("array element type mismatch must be rejected");
+    }
+
+    #[test]
+    fn fulltype_array_arg_length_mismatch_rejected() {
+        // fn takes [int; 3], but we pass a [int; 5] array
+        check_src(
+            r#"fn takes_arr(a: [int; 3]) -> int { ret a[0] }
+state 'start {
+  rule start {
+    alloc(arr, [int; 5]);
+    x = call(takes_arr, arr);
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect_err("array length mismatch must be rejected");
+    }
+
+    #[test]
+    fn fulltype_array_arg_correct_type_accepted() {
+        check_src(
+            r#"fn takes_arr(a: [int; 3]) -> int { ret a[0] }
+state 'start {
+  rule start {
+    alloc(arr, [int; 3]);
+    arr[0] = 42;
+    x = call(takes_arr, arr);
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect("matching array type must be accepted");
+    }
+
+    #[test]
+    fn fulltype_map_arg_key_type_mismatch_rejected() {
+        // fn takes map['sym, int], but we pass map[string, int]
+        let err = check_src(
+            r#"fn takes_map(m: map['sym, int]) -> int { ret 0 }
+state 'start {
+  rule start {
+    alloc(m, map[string, int]);
+    x = call(takes_map, m);
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect_err("map key type mismatch must be rejected");
+    }
+
+    #[test]
+    fn fulltype_map_arg_value_type_mismatch_rejected() {
+        // fn takes map['sym, int], but we pass map['sym, string]
+        check_src(
+            r#"fn takes_map(m: map['sym, int]) -> int { ret 0 }
+state 'start {
+  rule start {
+    alloc(m, map['sym, string]);
+    x = call(takes_map, m);
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect_err("map value type mismatch must be rejected");
+    }
+
+    #[test]
+    fn fulltype_map_arg_correct_type_accepted() {
+        check_src(
+            r#"fn takes_map(m: map['sym, int]) -> int { ret 0 }
+state 'start {
+  rule start {
+    alloc(m, map['sym, int]);
+    x = call(takes_map, m);
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect("matching map type must be accepted");
+    }
+
+    #[test]
+    fn fulltype_handle_arg_type_mismatch_rejected() {
+        // fn takes @Node, but we pass @Other
+        let err = check_src(
+            r#"type Node = { val: int }
+type Other = { val: int }
+fn takes_node(n: @Node) -> int { ret n.val }
+state 'start {
+  rule start {
+    alloc(o, Other);
+    x = call(takes_node, o);
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect_err("handle type mismatch must be rejected");
+        assert!(
+            err.iter().any(|e| e.contains("expected") && e.contains("@Node")),
+            "got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn fulltype_handle_arg_correct_type_accepted() {
+        check_src(
+            r#"type Node = { val: int }
+fn takes_node(n: @Node) -> int { ret n.val }
+state 'start {
+  rule start {
+    alloc(n, Node);
+    n.val = 42;
+    x = call(takes_node, n);
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect("matching handle type must be accepted");
+    }
+
+    #[test]
+    fn fulltype_return_array_populates_arrays_map() {
+        // After calling a fn that returns [int; 3], the result var should
+        // be tracked as an array so arr[0] = ... works
+        check_src(
+            r#"fn make_arr() -> [int; 3] { alloc(a, [int; 3]); ret a }
+state 'start {
+  rule start {
+    arr = call(make_arr);
+    arr[0] = 42;
+    x = arr[0];
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect("array return type must populate arrays map");
+    }
+
+    #[test]
+    fn fulltype_return_map_populates_maps_map() {
+        // After calling a fn that returns map['sym, int], the result var
+        // should be tracked as a map
+        check_src(
+            r#"fn make_map() -> map['sym, int] { alloc(m, map['sym, int]); ret m }
+state 'start {
+  rule start {
+    m = call(make_map);
+    m['a] = 42;
+    x = m['a];
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect("map return type must populate maps map");
+    }
+
+    #[test]
+    fn fulltype_return_handle_populates_types_map() {
+        // After calling a fn that returns @Node, the result var should
+        // be tracked as @Node
+        check_src(
+            r#"type Node = { val: int }
+fn make_node() -> @Node { alloc(n, Node); ret n }
+state 'start {
+  rule start {
+    n = call(make_node);
+    n.val = 42;
+    x = n.val;
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect("handle return type must populate types map");
+    }
+
+    #[test]
+    fn fulltype_union_arg_accepted() {
+        // fn takes int | string, we pass an int
+        check_src(
+            r#"fn takes_union(x: int | string) -> int { ret 0 }
+state 'start {
+  rule start {
+    v = 42;
+    x = call(takes_union, v);
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect("union argument must be accepted");
+    }
+
+    #[test]
+    fn fulltype_union_arg_wrong_sort_rejected() {
+        // fn takes int | string, we pass a bool
+        let err = check_src(
+            r#"fn takes_union(x: int | string) -> int { ret 0 }
+state 'start {
+  rule start {
+    v = true;
+    x = call(takes_union, v);
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect_err("union argument with wrong sort must be rejected");
+        assert!(
+            !err.is_empty(),
+            "must produce an error"
+        );
+    }
+
+    // NOTE: fn-signature type argument checking requires the checker to
+    // resolve which fn a var holds (via ctx.lit) and compare signatures.
+    // This is a future enhancement — the Type::fits() infrastructure is
+    // in place but the actual fn value tracking needs to be wired up.
+
+    #[test]
+    fn fulltype_nested_array_arg_accepted() {
+        // fn takes [[int; 2]; 3] (array of arrays) — body just returns 0
+        check_src(
+            r#"fn takes_nested(a: [[int; 2]; 3]) -> int { ret 0 }
+state 'start {
+  rule start {
+    alloc(inner, [int; 2]);
+    alloc(outer, [[int; 2]; 3]);
+    x = call(takes_nested, outer);
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect("nested array type must be accepted");
+    }
+
+    #[test]
+    fn fulltype_array_of_ptr_arg_accepted() {
+        // fn takes [@Node; 3]
+        check_src(
+            r#"type Node = { val: int }
+fn takes_ptr_arr(a: [@Node; 3]) -> int { ret 0 }
+state 'start {
+  rule start {
+    alloc(arr, [@Node; 3]);
+    x = call(takes_ptr_arr, arr);
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect("array of pointers type must be accepted");
+    }
+
+    #[test]
+    fn fulltype_grow_array_arg_accepted() {
+        // fn takes int[>..] (grow-only array)
+        check_src(
+            r#"fn takes_grow(a: int[>..]) -> int { ret 0 }
+state 'start {
+  rule start {
+    alloc(arr, int[>..]);
+    x = call(takes_grow, arr);
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect("grow array type must be accepted");
+    }
+
+    #[test]
+    fn fulltype_grow_array_shrink_mismatch_rejected() {
+        // fn takes int[>..] (grow-only), but we pass int[>..<] (shrinkable)
+        let err = check_src(
+            r#"fn takes_grow(a: int[>..]) -> int { ret 0 }
+state 'start {
+  rule start {
+    alloc(arr, int[>..<]);
+    x = call(takes_grow, arr);
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect_err("grow array shrinkability mismatch must be rejected");
+        assert!(
+            !err.is_empty(),
+            "must produce an error"
+        );
+    }
+
+    #[test]
+    fn fulltype_chained_calls_structural_types() {
+        // Chain: make_arr -> takes_arr -> make_node -> takes_node
+        check_src(
+            r#"type Node = { val: int }
+fn make_arr() -> [int; 3] { alloc(a, [int; 3]); ret a }
+fn takes_arr(a: [int; 3]) -> @Node { alloc(n, Node); ret n }
+fn takes_node(n: @Node) -> int { ret n.val }
+state 'start {
+  rule start {
+    arr = call(make_arr);
+    n = call(takes_arr, arr);
+    x = call(takes_node, n);
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect("chained structural type calls must be accepted");
+    }
+
+    #[test]
+    fn fulltype_map_of_ptr_values_accepted() {
+        // fn takes map['sym, @Node]
+        check_src(
+            r#"type Node = { val: int }
+fn takes_map_ptr(m: map['sym, @Node]) -> int { ret 0 }
+state 'start {
+  rule start {
+    alloc(m, map['sym, @Node]);
+    x = call(takes_map_ptr, m);
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect("map of pointer values must be accepted");
     }
 }

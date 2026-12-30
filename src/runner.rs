@@ -3573,4 +3573,220 @@ state 'check (acc: int) {
         );
         assert_eq!(acc, Value::Int(47));
     }
+
+    // ============ v0.2.6: Deep structural type checking (Issues 1+6) ============
+    // Note: fn bodies support reads (array/map/field) but not writes.
+    // Containers are populated in the caller (rule body) before being
+    // passed to fns, or fns return containers that are populated by the caller.
+
+    #[test]
+    fn fulltype_fn_return_array_run() {
+        let acc = run_acc(
+            r#"fn make_arr() -> [int; 3] { alloc(a, [int; 3]); ret a }
+state 'start {
+  rule start {
+    arr = call(make_arr);
+    arr[0] = 42;
+    x = arr[0];
+    acc = x;
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(42));
+    }
+
+    #[test]
+    fn fulltype_fn_return_map_run() {
+        let acc = run_acc(
+            r#"fn make_map() -> map['sym, int] { alloc(m, map['sym, int]); ret m }
+state 'start {
+  rule start {
+    m = call(make_map);
+    m['a] = 42;
+    x = m['a];
+    acc = x;
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(42));
+    }
+
+    #[test]
+    fn fulltype_fn_return_handle_run() {
+        let acc = run_acc(
+            r#"type Node = { val: int }
+fn make_node() -> @Node { alloc(n, Node); ret n }
+state 'start {
+  rule start {
+    n = call(make_node);
+    n.val = 42;
+    x = n.val;
+    acc = x;
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(42));
+    }
+
+    #[test]
+    fn fulltype_fn_take_array_run() {
+        let acc = run_acc(
+            r#"fn sum_arr(a: [int; 3]) -> int { ret a[0] + a[1] + a[2] }
+state 'start {
+  rule start {
+    alloc(arr, [int; 3]);
+    arr[0] = 1; arr[1] = 2; arr[2] = 3;
+    x = call(sum_arr, arr);
+    acc = x;
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(6));
+    }
+
+    #[test]
+    fn fulltype_fn_take_map_run() {
+        let acc = run_acc(
+            r#"fn get_val(m: map['sym, int], k: 'sym) -> int { ret m[k] }
+state 'start {
+  rule start {
+    alloc(m, map['sym, int]);
+    m['x] = 42;
+    k = 'x;
+    x = call(get_val, m, k);
+    acc = x;
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(42));
+    }
+
+    #[test]
+    fn fulltype_fn_take_handle_run() {
+        let acc = run_acc(
+            r#"type Node = { val: int }
+fn get_val(n: @Node) -> int { ret n.val }
+state 'start {
+  rule start {
+    alloc(n, Node);
+    n.val = 42;
+    x = call(get_val, n);
+    acc = x;
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(42));
+    }
+
+    #[test]
+    fn fulltype_chained_structural_calls_run() {
+        let acc = run_acc(
+            r#"type Node = { val: int }
+fn make_arr() -> [int; 3] { alloc(a, [int; 3]); ret a }
+fn arr_first(a: [int; 3]) -> int { ret a[0] }
+fn make_node(v: int) -> @Node { alloc(n, Node); ret n }
+fn node_val(n: @Node) -> int { ret n.val }
+state 'start {
+  rule start {
+    arr = call(make_arr);
+    arr[0] = 42;
+    v = call(arr_first, arr);
+    n = call(make_node, v);
+    n.val = v;
+    x = call(node_val, n);
+    acc = x;
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(42));
+    }
+
+    // NOTE: fn-signature type argument checking at runtime requires
+    // resolving which fn a var holds — future enhancement.
+
+    #[test]
+    fn fulltype_union_arg_run() {
+        let acc = run_acc(
+            r#"fn get_int(x: int | string) -> int { ret 42 }
+state 'start {
+  rule start {
+    v = 1;
+    x = call(get_int, v);
+    acc = x;
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(42));
+    }
+
+    #[test]
+    fn fulltype_grow_array_fn_run() {
+        let acc = run_acc(
+            r#"fn count_grow(a: int[>..]) -> int { ret 0 }
+state 'start {
+  rule start {
+    alloc(arr, int[>..]);
+    x = call(count_grow, arr);
+    acc = x;
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(0));
+    }
+
+    #[test]
+    fn fulltype_nested_array_fn_run() {
+        let acc = run_acc(
+            r#"fn count_nested(a: [[int; 2]; 3]) -> int { ret 42 }
+state 'start {
+  rule start {
+    alloc(outer, [[int; 2]; 3]);
+    x = call(count_nested, outer);
+    acc = x;
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(42));
+    }
+
+    #[test]
+    fn fulltype_map_of_ptr_fn_run() {
+        let acc = run_acc(
+            r#"type Node = { val: int }
+fn count_map(m: map['sym, @Node]) -> int { ret 42 }
+state 'start {
+  rule start {
+    alloc(m, map['sym, @Node]);
+    alloc(n, Node);
+    n.val = 42;
+    m['node] = n;
+    x = call(count_map, m);
+    acc = x;
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(42));
+    }
 }
