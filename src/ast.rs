@@ -852,6 +852,11 @@ pub enum Guard {
     /// literal equality / inequality (any D sort)
     Eq(String, Value),
     Ne(String, Value),
+    /// Equality / inequality / comparison against a general expression,
+    /// evaluated structurally during guard evaluation (non-constant RHS).
+    EqExpr(String, Box<Expr>),
+    NeExpr(String, Box<Expr>),
+    CmpExpr(String, CmpOp, Box<Expr>),
     /// ADT constructor test: `x is Circle` / `x is not Circle`
     /// (desugared match arms use this; `Circle` is a declared variant).
     IsCtor(String, String),

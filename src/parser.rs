@@ -1646,83 +1646,6 @@ impl Parser {
         Ok(Guard::Link(x, y, depth))
     }
 
-    /// Constant-fold a literal-only expression into a Value (used for guard
-    /// RHS values, which the checker's z3/SMT encoding requires to be static).
-    fn const_expr(e: &crate::ast::Expr) -> Option<Value> {
-        use crate::ast::{BinOp, Expr};
-        let num = |v: &Value| -> Option<f64> {
-            match v {
-                Value::Int(i) => Some(*i as f64),
-                Value::Float(f) => Some(*f),
-                _ => None,
-            }
-        };
-        let truthy = |v: &Value| -> bool {
-            match v {
-                Value::Bool(b) => *b,
-                Value::Int(i) => *i != 0,
-                Value::Float(f) => *f != 0.0,
-                _ => false,
-            }
-        };
-        match e {
-            Expr::Lit(v) => Some(v.clone()),
-            Expr::Neg(a) => match Self::const_expr(a)? {
-                Value::Int(i) => Some(Value::Int(-i)),
-                Value::Float(f) => Some(Value::Float(-f)),
-                _ => None,
-            },
-            Expr::Not(a) => Some(Value::Bool(!truthy(&Self::const_expr(a)?))),
-            Expr::Binary(op, a, b) => {
-                let (va, vb) = (Self::const_expr(a)?, Self::const_expr(b)?);
-                match op {
-                    BinOp::Eq => Some(Value::Bool(va == vb)),
-                    BinOp::Ne => Some(Value::Bool(va != vb)),
-                    BinOp::And => Some(Value::Bool(truthy(&va) && truthy(&vb))),
-                    BinOp::Or => Some(Value::Bool(truthy(&va) || truthy(&vb))),
-                    _ => {
-                        let (x, y) = (num(&va)?, num(&vb)?);
-                        Some(match op {
-                            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
-                                if matches!((&va, &vb), (Value::Int(_), Value::Int(_))) =>
-                            {
-                                let (x, y) = (num(&va).unwrap() as i64, num(&vb).unwrap() as i64);
-                                match op {
-                                    BinOp::Add => Value::Int(x.wrapping_add(y)),
-                                    BinOp::Sub => Value::Int(x.wrapping_sub(y)),
-                                    BinOp::Mul => Value::Int(x.wrapping_mul(y)),
-                                    BinOp::Div if y != 0 => Value::Int(x / y),
-                                    BinOp::Mod if y != 0 => Value::Int(x % y),
-                                    _ => return None,
-                                }
-                            }
-                            BinOp::Add => Value::Float(x + y),
-                            BinOp::Sub => Value::Float(x - y),
-                            BinOp::Mul => Value::Float(x * y),
-                            BinOp::Div if y != 0.0 => Value::Float(x / y),
-                            BinOp::Mod if y != 0.0 => Value::Float(x % y),
-                            BinOp::Lt => Value::Bool(x < y),
-                            BinOp::Le => Value::Bool(x <= y),
-                            BinOp::Gt => Value::Bool(x > y),
-                            BinOp::Ge => Value::Bool(x >= y),
-                            _ => return None,
-                        })
-                    }
-                }
-            }
-            _ => None,
-        }
-    }
-
-    /// Parse a guard RHS expression and fold it to a literal Value (guards
-    /// are encoded in z3, so their RHS must be static).
-    fn parse_guard_value(&mut self) -> PResult<Value> {
-        let e = self.parse_expr()?;
-        Self::const_expr(&e).ok_or_else(|| {
-            self.err("guard right-hand side must be a constant expression (literals, arithmetic, comparisons, logical ops)")
-        })
-    }
-
     fn parse_cond_atom(&mut self) -> PResult<Guard> {
         // `link(x, y[, depth])` — checked before '!' so `!link(x, y)` negates it.
         if matches!(self.peek(), Tok::Ident(s) if s == "link")
@@ -1776,7 +1699,13 @@ impl Parser {
                         self.next();
                         Guard::IsNull(head)
                     }
-                    _ => Guard::Eq(head, self.parse_guard_value()?),
+                    _ => {
+                        let e = self.parse_expr()?;
+                        match e {
+                            crate::ast::Expr::Lit(val) => Guard::Eq(head, val),
+                            other => Guard::EqExpr(head, Box::new(other)),
+                        }
+                    },
                 },
                 Tok::Punct('=') => {
                     return Err(self.err_at(
@@ -1789,7 +1718,13 @@ impl Parser {
                         self.next();
                         Guard::NotNull(head)
                     }
-                    _ => Guard::Ne(head, self.parse_guard_value()?),
+                    _ => {
+                        let e = self.parse_expr()?;
+                        match e {
+                            crate::ast::Expr::Lit(val) => Guard::Ne(head, val),
+                            other => Guard::NeExpr(head, Box::new(other)),
+                        }
+                    },
                 },
                 Tok::Punct(op @ ('<' | '>' | 'L' | 'G')) => {
                     let cmp = match op {
@@ -1799,22 +1734,15 @@ impl Parser {
                         'G' => CmpOp::Ge,
                         _ => unreachable!(),
                     };
-                    // Numeric comparisons accept either a literal RHS or
-                    // another var (`a < b` — needed by sort comparators).
-                    if matches!(self.peek(), Tok::Ident(_)) {
-                        let rhs = self.ident()?;
-                        Guard::CmpVar(head, cmp, rhs)
-                    } else {
-                        let v = self.parse_guard_value()?;
-                        if v.as_num().is_none() {
-                            return Err(self.err_at(
-                                &loc,
-                                format!(
-                                    "comparison rhs must be a number or var, got {v:?} in condition on '{head}'"
-                                ),
-                            ));
+                    {
+                        let e = self.parse_expr()?;
+                        match e {
+                            crate::ast::Expr::Lit(val) if val.as_num().is_some() => {
+                                Guard::Cmp(head, cmp, val)
+                            }
+                            crate::ast::Expr::Var(rhs) => Guard::CmpVar(head, cmp, rhs),
+                            other => Guard::CmpExpr(head, cmp, Box::new(other)),
                         }
-                        Guard::Cmp(head, cmp, v)
                     }
                 }
                 t => {

@@ -866,9 +866,31 @@ impl Summary {
                     }
                 }
             }
-            Expr::Call { .. } => Err(format!(
-                "{what}: calls in default expressions must be lowered to Op::Call"
-            )),
+            Expr::Call { name, args } => {
+                let Some(decl) = program.fns.iter().find(|d| &d.name == name) else {
+                    return Err(format!("{what}: unknown function '{name}' in expression"));
+                };
+                for a in args {
+                    self.check_expr(program, a, what)?;
+                }
+                let flat: Vec<Arg> = args
+                    .iter()
+                    .map(|e| match e {
+                        crate::ast::Expr::Lit(v) => Ok(Arg::Lit(v.clone())),
+                        crate::ast::Expr::Var(v) => Ok(Arg::Var(v.clone())),
+                        _ => Err(format!("{what}: nested expression argument not supported")),
+                    })
+                    .collect::<Result<_, _>>()?;
+                self.check_call(
+                    program,
+                    None,
+                    &decl.sig.call_sig(),
+                    &flat,
+                    &None,
+                    &format!("{what}: call({name})"),
+                )?;
+                Ok(decl.sig.ret.and_then(|(_, s)| s).unwrap_or(Sort::Top))
+            }
         }
     }
 }
@@ -1064,6 +1086,14 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
             // Path-sensitive refinement: an `x is C` guard in the rule's guard
             // narrows x's possible ADT tags for this rule's body.
             refine_ctors(&mut ctx, &r.guard);
+            // Validate guard RHS expressions (EqExpr/NeExpr/CmpExpr): variables
+            // must be assigned and expressions well-typed; calls are rejected.
+            if let Err(e) = check_guard_exprs(&ctx, &r.guard, &r.name) {
+                let msg = format!("rule {} (at {label}): {e}", r.name);
+                if !errors.contains(&msg) {
+                    errors.push(msg);
+                }
+            }
             if std::env::var("LB_TRACE").is_ok() && !ctx.sorts.is_empty() {
                 eprintln!("check rule {} at {label}: in sorts={:?}", r.name, ctx.sorts);
             }
@@ -1262,6 +1292,153 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
     }
 }
 
+/// Validate expressions embedded in guard atoms (`EqExpr`/`NeExpr`/`CmpExpr`).
+/// The guard RHS is evaluated at runtime during dispatch, so every variable
+/// it reads must be assigned on this path and the expression must be
+/// well-typed. Calls are rejected: guards are evaluated outside the rule
+/// body and a call would need a fresh frame (conservative at compile time).
+fn check_guard_exprs(ctx: &Summary, g: &Guard, rule: &str) -> Result<(), String> {
+    match g {
+        Guard::At(_) | Guard::IsNull(_) | Guard::NotNull(_) | Guard::IsCtor(..) => Ok(()),
+        Guard::And(a, b) => {
+            check_guard_exprs(ctx, a, rule)?;
+            check_guard_exprs(ctx, b, rule)
+        }
+        Guard::Not(inner) => check_guard_exprs(ctx, inner, rule),
+        Guard::Eq(v, _) | Guard::Ne(v, _) => {
+            ctx.require_assigned(v).map_err(|e| format!("rule {rule}: guard: {e}"))
+        }
+        Guard::Cmp(v, _, _) | Guard::CmpVar(v, _, _) => {
+            ctx.require_assigned(v).map_err(|e| format!("rule {rule}: guard: {e}"))
+        }
+        Guard::Link(x, y, _) => {
+            ctx.require_assigned(x)
+                .and_then(|_| ctx.require_assigned(y))
+                .map_err(|e| format!("rule {rule}: guard: {e}"))
+        }
+        Guard::EqExpr(v, e) | Guard::NeExpr(v, e) => {
+            ctx.require_assigned(v).map_err(|e| format!("rule {rule}: guard: {e}"))?;
+            check_guard_expr(ctx, e, rule)
+        }
+        Guard::CmpExpr(v, _, e) => {
+            ctx.require_assigned(v).map_err(|e| format!("rule {rule}: guard: {e}"))?;
+            check_guard_expr(ctx, e, rule)
+        }
+    }
+}
+
+/// Read-only expression validation for guard RHS. Unlike `Summary::check_expr`,
+/// this never mutates the summary (no `check_call` side effects): calls are
+/// rejected outright since guard evaluation has no call frame.
+fn check_guard_expr(ctx: &Summary, expr: &Expr, rule: &str) -> Result<(), String> {
+    use crate::ast::{BinOp, Expr};
+    fn operand(ctx: &Summary, e: &Expr, rule: &str) -> Result<Sort, String> {
+        match e {
+            Expr::Lit(v) => Ok(Sort::of_value(v)),
+            Expr::Var(v) => {
+                ctx.require_assigned(v)
+                    .map_err(|e| format!("rule {rule}: guard expr: {e}"))?;
+                Ok(ctx
+                    .sorts
+                    .get(v)
+                    .copied()
+                    .or_else(|| ctx.lit.get(v).map(Sort::of_value))
+                    .unwrap_or(Sort::Top))
+            }
+            _ => Err(format!("rule {rule}: guard expr: nested expression operand")),
+        }
+    }
+    let is_num = |s: Sort| matches!(s, Sort::Int | Sort::Float | Sort::Num);
+    match expr {
+        Expr::Lit(_) => Ok(()),
+        Expr::Var(_) => operand(ctx, expr, rule).map(|_| ()),
+        Expr::Index(v, _idx) => {
+            ctx.require_assigned(v)
+                .map_err(|e| format!("rule {rule}: guard expr: {e}"))?;
+            Ok(())
+        }
+        Expr::Field(v, _path) => {
+            ctx.require_assigned(v)
+                .map_err(|e| format!("rule {rule}: guard expr: {e}"))?;
+            Ok(())
+        }
+        Expr::Neg(a) => {
+            let s = operand(ctx, a, rule)?;
+            if !is_num(s) {
+                return Err(format!(
+                    "rule {rule}: guard expr: unary '-' expects a numeric operand, got {}",
+                    s.name()
+                ));
+            }
+            Ok(())
+        }
+        Expr::Not(a) => {
+            let s = operand(ctx, a, rule)?;
+            if !matches!(s, Sort::Bool | Sort::Int | Sort::Num) {
+                return Err(format!(
+                    "rule {rule}: guard expr: '!' expects a bool or numeric operand, got {}",
+                    s.name()
+                ));
+            }
+            Ok(())
+        }
+        Expr::Binary(op, a, b) => {
+            let (sa, sb) = (operand(ctx, a, rule)?, operand(ctx, b, rule)?);
+            match op {
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                    if !is_num(sa) || !is_num(sb) {
+                        return Err(format!(
+                            "rule {rule}: guard expr: '{}' expects numeric operands, got {} and {}",
+                            op.symbol(),
+                            sa.name(),
+                            sb.name()
+                        ));
+                    }
+                    Ok(())
+                }
+                BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                    if !is_num(sa) || !is_num(sb) {
+                        return Err(format!(
+                            "rule {rule}: guard expr: '{}' expects numeric operands, got {} and {}",
+                            op.symbol(),
+                            sa.name(),
+                            sb.name()
+                        ));
+                    }
+                    Ok(())
+                }
+                BinOp::Eq | BinOp::Ne => {
+                    if sa != Sort::Top && sb != Sort::Top && sa != sb {
+                        return Err(format!(
+                            "rule {rule}: guard expr: '{}' operands have different sorts {} and {}",
+                            op.symbol(),
+                            sa.name(),
+                            sb.name()
+                        ));
+                    }
+                    Ok(())
+                }
+                BinOp::And | BinOp::Or => {
+                    if !matches!(sa, Sort::Bool | Sort::Int | Sort::Num)
+                        || !matches!(sb, Sort::Bool | Sort::Int | Sort::Num)
+                    {
+                        return Err(format!(
+                            "rule {rule}: guard expr: '{}' expects bool/numeric operands, got {} and {}",
+                            op.symbol(),
+                            sa.name(),
+                            sb.name()
+                        ));
+                    }
+                    Ok(())
+                }
+            }
+        }
+        Expr::Call { name, .. } => Err(format!(
+            "rule {rule}: guard expr: calls are not allowed in guard conditions (call({name})) — compute the value into a variable first"
+        )),
+    }
+}
+
 /// If the guard asserts `x is C`, narrow x's tag set to {C} in the summary
 /// (path-sensitive; the guard already guarantees it at runtime).
 fn refine_ctors(ctx: &mut Summary, g: &Guard) {
@@ -1271,6 +1448,9 @@ fn refine_ctors(ctx: &mut Summary, g: &Guard) {
         | Guard::NotNull(_)
         | Guard::Eq(..)
         | Guard::Ne(..)
+        | Guard::EqExpr(..)
+        | Guard::NeExpr(..)
+        | Guard::CmpExpr(..)
         | Guard::Cmp(..)
         | Guard::CmpVar(..)
         | Guard::Link(..) => {}
@@ -1446,7 +1626,10 @@ fn collect_label_refs(g: &Guard, used: &mut HashSet<String>) {
         | Guard::IsNull(_)
         | Guard::NotNull(_)
         | Guard::IsCtor(_, _)
-        | Guard::Link(..) => {}
+        | Guard::Link(..)
+        | Guard::EqExpr(..)
+        | Guard::NeExpr(..)
+        | Guard::CmpExpr(..) => {}
         Guard::Eq(_, Value::Label(l)) | Guard::Ne(_, Value::Label(l)) => {
             used.insert(l.clone());
         }
@@ -1514,36 +1697,19 @@ fn check_goto_sig(ctx: &Summary, sig: &FnSig, args: &[Arg], target: &str) -> Res
         // `*` / `@`: every declared param must be available in the current
         // state with a compatible kind (and sort when known).
         for (pname, pkind, psort) in &sig.params {
-            let Some(k) = ctx.kinds.get(pname) else {
+            if !ctx.kinds.contains_key(pname) {
                 if all {
                     return Err(format!(
                         "goto('{target}, *): state '{target}' declares param '{pname}' but it is not defined in the current state (§9.9)"
                     ));
                 }
                 continue; // `@` forwards the entry interface — already checked
-            };
-            if k != pkind {
-                return Err(format!(
-                    "goto('{target}, {}{}): param '{pname}' has kind {k:?}, state '{target}' declares {pkind:?} (§9.9)",
-                    if all { "*" } else { "@" },
-                    ""
-                ));
             }
-            if let Some(want) = psort {
-                let got = ctx
-                    .sorts
-                    .get(pname)
-                    .copied()
-                    .or_else(|| ctx.lit.get(pname).map(Sort::of_value))
-                    .unwrap_or(Sort::Top);
-                if !sort_fits(*want, got) {
-                    return Err(format!(
-                        "goto('{target}, *): param '{pname}' has sort {}, state '{target}' declares {} (§9.9)",
-                        got.name(),
-                        want.name()
-                    ));
-                }
-            }
+            check_var_against_param(ctx, pname, *pkind, *psort, &format!(
+                "goto('{target}, {}): state '{target}' param '{}'",
+                if all { "*" } else { "@" },
+                pname
+            ))?;
         }
         return Ok(());
     }
@@ -1574,31 +1740,9 @@ fn check_goto_sig(ctx: &Summary, sig: &FnSig, args: &[Arg], target: &str) -> Res
                 "goto('{target}', …): state '{target}' declares param '{pname}' but the goto does not pass it (§9.9)"
             ));
         };
-        let Some(k) = ctx.kinds.get(*v) else {
-            return Err(format!(
-                "goto('{target}', …): passes '{v}' but '{v}' is not defined in the current state (§9.7/§9.9)"
-            ));
-        };
-        if k != pkind {
-            return Err(format!(
-                "goto('{target}', …): param '{v}' has kind {k:?}, state '{target}' declares '{pname}: {pkind:?}' (§9.9)"
-            ));
-        }
-        if let Some(want) = psort {
-            let got = ctx
-                .sorts
-                .get(*v)
-                .copied()
-                .or_else(|| ctx.lit.get(*v).map(Sort::of_value))
-                .unwrap_or(Sort::Top);
-            if !sort_fits(*want, got) {
-                return Err(format!(
-                    "goto('{target}', …): param '{v}' has sort {}, state '{target}' declares {} (§9.9)",
-                    got.name(),
-                    want.name()
-                ));
-            }
-        }
+        check_var_against_param(ctx, v, *pkind, *psort, &format!(
+            "goto('{target}', …): param '{v}' (declared '{pname}')"
+        ))?;
     }
     Ok(())
 }
@@ -2118,6 +2262,43 @@ pub(crate) fn sort_fits(want: Sort, got: Sort) -> bool {
         Sort::Float => got == Sort::Float || matches!(got, Sort::Int | Sort::Num),
         _ => want == got || (got == Sort::Union(Sort::bit(want)) && Sort::bit(want) != 0),
     }
+}
+
+/// Shared kind/sort matching for a variable against a declared parameter
+/// (used by `check_goto_sig` for state entry interfaces and by
+/// `Summary::check_call` for the `P::Kind` parameter type). Read-only: does
+/// not consume own handles or mutate the summary.
+pub(crate) fn check_var_against_param(
+    ctx: &Summary,
+    var: &str,
+    want_kind: VarKind,
+    want_sort: Option<Sort>,
+    what: &str,
+) -> Result<(), String> {
+    let Some(k) = ctx.kinds.get(var) else {
+        return Err(format!("{what}: '{var}' is not defined in this scope"));
+    };
+    if *k != want_kind {
+        return Err(format!(
+            "{what}: '{var}' has kind {k:?}, expected {want_kind:?}"
+        ));
+    }
+    if let Some(want) = want_sort {
+        let got = ctx
+            .sorts
+            .get(var)
+            .copied()
+            .or_else(|| ctx.lit.get(var).map(Sort::of_value))
+            .unwrap_or(Sort::Top);
+        if !sort_fits(want, got) {
+            return Err(format!(
+                "{what}: '{var}' has sort {}, expected {}",
+                got.name(),
+                want.name()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn elem_sort(fs: &FieldSort) -> Sort {
@@ -4541,6 +4722,9 @@ fn guard_constraints(g: &Guard, cols: &mut GuardCols) {
         Guard::CmpVar(v, op, w) => cols.cmp_vars.push((v.clone(), *op, w.clone())),
         Guard::Eq(v, val) => cols.eqs.push((v.clone(), val.clone())),
         Guard::Ne(v, val) => cols.nes.push((v.clone(), val.clone())),
+        // Non-constant comparisons are evaluated structurally at runtime;
+        // conservatively no SMT constraint (complements are caught syntactically).
+        Guard::EqExpr(..) | Guard::NeExpr(..) | Guard::CmpExpr(..) => {}
         Guard::IsCtor(v, c) => cols.ctors.push((v.clone(), c.clone())),
         Guard::IsNull(v) => cols.nulls.push(v.clone()),
         Guard::NotNull(v) => cols.notnulls.push(v.clone()),
@@ -4572,6 +4756,7 @@ fn guard_constraints(g: &Guard, cols: &mut GuardCols) {
                 }
                 Guard::Eq(v, val) => cols.nes.push((v.clone(), val.clone())),
                 Guard::Ne(v, val) => cols.eqs.push((v.clone(), val.clone())),
+                Guard::EqExpr(..) | Guard::NeExpr(..) | Guard::CmpExpr(..) => {}
                 Guard::IsNull(v) => cols.notnulls.push(v.clone()),
                 Guard::NotNull(v) => cols.nulls.push(v.clone()),
                 Guard::IsCtor(v, c) => cols.neg_ctors.push((v.clone(), c.clone())),
@@ -4836,8 +5021,9 @@ fn atoms_complementary(p: &Guard, q: &Guard) -> bool {
     match (np, nq) {
         (Cmp(v, op1, n1), Cmp(w, op2, n2)) => v == w && n1 == n2 && flip_cmp(*op1) == *op2,
         (CmpVar(v, op1, w1), CmpVar(x, op2, z)) => v == x && w1 == z && flip_cmp(*op1) == *op2,
-        // Equality vs inequality on the same var/path and value.
+        // Equality vs inequality on the same var/path and value (literal or var).
         (Eq(v, val1), Ne(w, val2)) | (Ne(w, val2), Eq(v, val1)) => v == w && val1 == val2,
+        (EqExpr(v, a), NeExpr(w, b)) | (NeExpr(w, b), EqExpr(v, a)) => v == w && a == b,
         // Nullness complement on the same var/path.
         (IsNull(v), NotNull(w)) | (NotNull(w), IsNull(v)) => v == w,
         _ => false,

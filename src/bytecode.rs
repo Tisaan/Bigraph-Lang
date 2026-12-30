@@ -144,6 +144,9 @@ pub enum Atom {
     CmpVar(u32, CmpOp, u32),
     Eq(u32, Value),
     Ne(u32, Value),
+    EqExpr(u32, crate::ast::Expr),
+    NeExpr(u32, crate::ast::Expr),
+    CmpExpr(u32, CmpOp, crate::ast::Expr),
     IsCtor(u32, String), // var, ctor name (ctor names stay strings: compared against heap tag)
     Link(u32, u32, Option<LinkDepthI>), // x, y, optional depth (v0.2.5)
 }
@@ -217,6 +220,9 @@ fn lower_guard(g: &Guard, pool: &mut Vec<Atom>, low: &mut Lower) -> usize {
         Guard::CmpVar(v, op, w) => Atom::CmpVar(low.var(v), *op, low.var(w)),
         Guard::Eq(v, val) => Atom::Eq(low.var(v), val.clone()),
         Guard::Ne(v, val) => Atom::Ne(low.var(v), val.clone()),
+        Guard::EqExpr(v, e) => Atom::EqExpr(low.var(v), (**e).clone()),
+        Guard::NeExpr(v, e) => Atom::NeExpr(low.var(v), (**e).clone()),
+        Guard::CmpExpr(v, op, e) => Atom::CmpExpr(low.var(v), *op, (**e).clone()),
         Guard::IsCtor(v, c) => Atom::IsCtor(low.var(v), c.clone()),
         Guard::Link(x, y, depth) => Atom::Link(
             low.var(x),

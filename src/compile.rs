@@ -209,6 +209,7 @@ fn guard_truth_in(g: &Guard, label: &str, facts: &Facts) -> Option<bool> {
         Guard::Not(inner) => guard_truth_in(inner, label, facts).map(|v| !v),
         Guard::Eq(v, val) => facts.lit.get(v).map(|x| x == val),
         Guard::Ne(v, val) => facts.lit.get(v).map(|x| x != val),
+        Guard::EqExpr(..) | Guard::NeExpr(..) | Guard::CmpExpr(..) => None,
         Guard::Cmp(v, op, n) => facts.lit.get(v).and_then(|x| {
             let (cur, rhs) = (x.as_num()?, n.as_num()?);
             Some(match op {
@@ -236,6 +237,9 @@ fn guard_reads(g: &Guard, vars: &mut HashSet<String>, fields: &mut HashSet<Strin
         }
         Guard::Not(inner) => guard_reads(inner, vars, fields),
         Guard::Eq(v, _) | Guard::Ne(v, _) | Guard::Cmp(v, _, _) | Guard::IsCtor(v, _) => {
+            vars.insert(v.clone());
+        }
+        Guard::EqExpr(v, _) | Guard::NeExpr(v, _) | Guard::CmpExpr(v, _, _) => {
             vars.insert(v.clone());
         }
         Guard::Link(x, y, depth) => {

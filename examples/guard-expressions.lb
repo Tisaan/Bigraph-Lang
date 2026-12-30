@@ -1,0 +1,23 @@
+// POSITIVE (v0.2.5): guard RHS accepts general expressions (not just
+// constants), lowered into pre-ops + EqVar/NeVar/CmpVar guard atoms.
+
+fn base(n: int) -> int { r = n; r += 1; ret r }
+
+state 'start {
+  rule start {
+    x = 5; y = 2; acc = 0;
+    goto(check, x, y, acc)
+  }
+}
+
+state 'check (x: int, y: int, acc: int) {
+  rule eq_expr {
+    when (x == call(base, 4)) =>
+    acc += 10; goto(end, acc)
+  }
+  rule cmp_expr {
+    when (x > y * 2) =>
+    acc += 20; goto(end, acc)
+  }
+  priority (eq_expr > cmp_expr)
+}

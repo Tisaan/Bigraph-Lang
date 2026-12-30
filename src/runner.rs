@@ -527,7 +527,7 @@ impl Runner {
             for ri in order {
                 let b = &bc.blocks[ri];
                 let mut cache: Vec<Option<bool>> = Vec::new();
-                if self.eval_guard_pool(index, &b.guard, b.guard.len() - 1, &mut cache, label) {
+                if self.eval_guard_pool(index, &b.guard, b.guard.len() - 1, &mut cache, label)? {
                     chosen = Some(ri);
                     break;
                 }
@@ -550,6 +550,7 @@ impl Runner {
                                     &mut cache,
                                     label
                                 )
+                                .unwrap_or(false)
                             );
                         }
                     }
@@ -607,17 +608,17 @@ impl Runner {
         i: usize,
         cache: &mut Vec<Option<bool>>,
         label: u32,
-    ) -> bool {
+    ) -> Result<bool, String> {
         if let Some(Some(v)) = cache.get(i) {
-            return *v;
+            return Ok(*v);
         }
         let v = match &pool[i] {
             Atom::At(l) => self.pc.0 == *l || label == *l,
             Atom::And(a, b) => {
-                self.eval_guard_pool(index, pool, *a, cache, label)
-                    && self.eval_guard_pool(index, pool, *b, cache, label)
+                self.eval_guard_pool(index, pool, *a, cache, label)?
+                    && self.eval_guard_pool(index, pool, *b, cache, label)?
             }
-            Atom::Not(x) => !self.eval_guard_pool(index, pool, *x, cache, label),
+            Atom::Not(x) => !self.eval_guard_pool(index, pool, *x, cache, label)?,
             // §9.7: null checks resolve in the dispatch label's scope (the
             // sugar label sharing the enclosing state's scope).
             Atom::IsNull(p) => self.eval_isnull_at(index, *p, label),
@@ -665,6 +666,31 @@ impl Runner {
                 let n = self.var_num_at(label, *v);
                 self.heap.get_value(n) != Some(val)
             }
+            Atom::EqExpr(v, e) => {
+                let vn = self.var_num_at(label, *v);
+                let rhs = self.eval_expr(e)?;
+                self.heap.get_value(vn) == Some(&rhs)
+            }
+            Atom::NeExpr(v, e) => {
+                let vn = self.var_num_at(label, *v);
+                let rhs = self.eval_expr(e)?;
+                self.heap.get_value(vn) != Some(&rhs)
+            }
+            Atom::CmpExpr(v, op, e) => {
+                let vn = self.var_num_at(label, *v);
+                let cur = self
+                    .heap
+                    .get_value(vn)
+                    .and_then(|x| x.as_num())
+                    .unwrap_or(0.0);
+                let rhs = self.eval_expr(e)?.as_num().unwrap_or(0.0);
+                match op {
+                    CmpOp::Lt => cur < rhs,
+                    CmpOp::Le => cur <= rhs,
+                    CmpOp::Gt => cur > rhs,
+                    CmpOp::Ge => cur >= rhs,
+                }
+            }
             Atom::IsCtor(v, c) => {
                 let n = self.var_num_at(label, *v);
                 match self.heap.tag_of_var(n) {
@@ -700,7 +726,7 @@ impl Runner {
             cache.resize(i + 1, None);
         }
         cache[i] = Some(v);
-        v
+        Ok(v)
     }
 
     /// §9.7: IsNull resolved in the scope owned by `label` (guard atoms fire
