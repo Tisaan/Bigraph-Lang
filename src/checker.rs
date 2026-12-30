@@ -269,12 +269,14 @@ impl Summary {
         None
     }
 
-    /// v0.2.6 (Issue 6): Reconstruct a full `Type` for a variable from the
-    /// checker's parallel maps (arrays/grows/maps/types/sorts/kinds).
+    /// v0.2.6 (Issues 1+6): Reconstruct a full `Type` for a variable from the
+    /// checker's parallel maps (arrays/grows/maps/types/sorts/kinds) and the
+    /// program's fn declarations.
     /// This is the canonical type representation used at the call-checking
     /// boundary — the internal maps remain for efficient static analysis,
     /// but deep structural checks (Issue 1) use this unified `Type`.
-    pub fn reconstruct_type(&self, v: &str) -> Option<Type> {
+    /// Fn values are resolved to their full FnSigType via the program.
+    pub fn reconstruct_type(&self, program: &Program, v: &str) -> Option<Type> {
         use crate::ast::Type;
         // Fixed-size array
         if let Some((elem, len)) = self.arrays.get(v) {
@@ -303,8 +305,13 @@ impl Summary {
             let val_ty = field_sort_to_type(val);
             return Some(Type::Map(Box::new(key_ty), Box::new(val_ty)));
         }
-        // Fn value
+        // Fn value — resolve to full FnSigType via the program (Issue 1)
         if self.kinds.get(v) == Some(&VarKind::Fn) {
+            if let Some(crate::ast::Value::Fn(fname)) = self.lit.get(v) {
+                if let Some(decl) = program.fns.iter().find(|f| &f.name == fname) {
+                    return Some(Type::Fn(decl.sig_type.clone()));
+                }
+            }
             return Some(Type::Prim(Sort::Fn));
         }
         // Primitive value sort
@@ -748,7 +755,7 @@ impl Summary {
                             self.require_assigned(a).map_err(|_| {
                                 format!("{what}: argument '{a}' is never assigned on this path")
                             })?;
-                            let actual_ty = self.reconstruct_type(a);
+                            let actual_ty = self.reconstruct_type(program, a);
                             match actual_ty {
                                 Some(at) => {
                                     if !t.fits(&at) {
@@ -8152,6 +8159,25 @@ state 'start {
 "#,
         )
         .expect("indirect call in rule body assignment must be accepted");
+    }
+
+    #[test]
+    fn fulltype_fn_sig_call_site_mismatch_rejected() {
+        // fn takes fn(int) -> int, but we pass fn(string) -> int
+        // The mismatch is now caught at the call site via reconstruct_type
+        check_src(
+            r#"fn bad_helper(s: string) -> int { ret 0 }
+fn takes_fn(f: fn(int) -> int) -> int { ret 0 }
+state 'start {
+  rule start {
+    cb = fn bad_helper;
+    x = call(takes_fn, cb);
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect_err("fn signature mismatch must be rejected at call site");
     }
 
     // NOTE: indirect calls (call *f) are not supported in guard expressions
