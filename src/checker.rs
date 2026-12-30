@@ -63,6 +63,9 @@ pub struct Summary {
     pub sorts: HashMap<String, Sort>,
     /// §9.8: vars that received two different sorts (reassignment or join)
     pub sort_conflicts: HashSet<String>,
+    /// v0.2.6: vars that received two different kinds at a join (e.g. Own
+    /// on one path, Const on another). Reported as errors after the fixpoint.
+    pub kind_conflicts: HashSet<String>,
     /// var → declared type name of the object it owns (join = keep only if
     /// equal). The abstract heap is NOT joined at merges, so this map is the
     /// fallback for resolving a var's object type at a join point.
@@ -1336,6 +1339,19 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
         ));
     }
 
+    // v0.2.6: report every var whose kind conflicted at some join
+    let mut kind_conflicts: Vec<&String> = summaries
+        .values()
+        .flat_map(|s| s.kind_conflicts.iter())
+        .collect();
+    kind_conflicts.sort();
+    kind_conflicts.dedup();
+    for v in kind_conflicts {
+        errors.push(format!(
+            "variable '{v}' receives different kinds on different paths into a state — one variable holds one kind; give each path its own variable and pass it explicitly via goto('state, v)"
+        ));
+    }
+
     // §9.10 backstop: reads and cross-state gotos are already checked at
     // their op sites; the remaining hole is a rule that declares a var and
     // then halts (goto end) without ever reading or passing it. With the
@@ -1893,6 +1909,8 @@ fn project_goto(ctx: &Summary, args: &[Arg]) -> Summary {
     // §9.8: carry the conflict set through so it survives into the target's
     // summary (it is only read for final error reporting).
     out.sort_conflicts = ctx.sort_conflicts.clone();
+    // v0.2.6: carry kind conflicts through the goto interface
+    out.kind_conflicts = ctx.kind_conflicts.clone();
     for (k, v) in &ctx.types {
         if keep_var(k) {
             out.types.insert(k.clone(), v.clone());
@@ -1957,9 +1975,25 @@ fn project_goto(ctx: &Summary, args: &[Arg]) -> Summary {
 ///   objects union by id, field/var values keep-if-equal.
 fn join(a: &Summary, b: &Summary) -> Summary {
     let mut out = Summary::default();
-    // kinds / vals: union
-    for (k, v) in a.kinds.iter().chain(b.kinds.iter()) {
-        out.kinds.entry(k.clone()).or_insert(*v);
+    // kinds / vals: union, but detect kind conflicts
+    let all_kind_keys: HashSet<&String> = a.kinds.keys().chain(b.kinds.keys()).collect();
+    for k in all_kind_keys {
+        let ka = a.kinds.get(k).copied();
+        let kb = b.kinds.get(k).copied();
+        match (ka, kb) {
+            (Some(va), Some(vb)) if va != vb => {
+                // Kind conflict: record it and keep the first (arbitrary)
+                out.kind_conflicts.insert(k.clone());
+                out.kinds.insert(k.clone(), va);
+            }
+            (Some(v), None) | (None, Some(v)) => {
+                out.kinds.insert(k.clone(), v);
+            }
+            (Some(v), Some(_)) => {
+                out.kinds.insert(k.clone(), v);
+            }
+            (None, None) => {}
+        }
     }
     for (k, v) in a.vals.iter().chain(b.vals.iter()) {
         out.vals.entry(k.clone()).or_insert(*v);
@@ -2021,6 +2055,9 @@ fn join(a: &Summary, b: &Summary) -> Summary {
     }
     out.sort_conflicts.extend(a.sort_conflicts.iter().cloned());
     out.sort_conflicts.extend(b.sort_conflicts.iter().cloned());
+    // v0.2.6: extend kind conflicts from both sides
+    out.kind_conflicts.extend(a.kind_conflicts.iter().cloned());
+    out.kind_conflicts.extend(b.kind_conflicts.iter().cloned());
     // types: keep only if present and equal in both (else ⊤ = unknown)
     for (k, v) in a.types.iter() {
         if b.types.get(k) == Some(v) {
