@@ -3105,8 +3105,17 @@ fn check_op_inner(
                             have_kind
                         ));
                     }
-                    if let (Some(want), Some(got)) = (sort, have_sort)
-                        && !sort_fits(*want, got)
+                    // v0.2.6: use ret_type for sort checking when the (VarKind,
+                    // Option<Sort>) projection loses information. If the
+                    // projection's sort is None but ret_type has a known sort,
+                    // use that instead.
+                    let want_sort = sort.or_else(|| {
+                        decl.sig.ret_type.as_ref().and_then(|t| {
+                            t.kind_and_sort().ok().and_then(|(_, s)| s)
+                        })
+                    });
+                    if let (Some(want), Some(got)) = (want_sort, have_sort)
+                        && !sort_fits(want, got)
                     {
                         return Err(format!(
                             "fn {fname}: returns static sort {}, but signature promises {}",
