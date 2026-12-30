@@ -47,6 +47,9 @@ On top of 0.2.5:
   `Box<Expr>` as its base, and `flatten_expr` recursively flattens nested
   indexing into separate `ArrayRead` pre-ops. The `ArrayRead` builtin's return
   type propagation now registers nested containers correctly.
+- **Chained field access**: `a[0].field` now works. `Expr::Field` takes
+  `Box<Expr>` as its base, enabling arbitrary chained access like
+  `a[0][0].field` and `a[0].field.subfield`.
 - **Audit fixes — soundness & correctness**:
   - `eval_isnull_at` now correctly treats `Some(Value::Null)` as null
   - Numeric guards reject non-numeric operands instead of coercing to 0.0
