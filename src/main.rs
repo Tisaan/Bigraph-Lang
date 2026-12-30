@@ -254,7 +254,7 @@ state 'start {
 "#,
     ),
     (
-        "link*(x, y) reachability guard (ok)",
+        "link(x, y) reachability guard (ok)",
         r#"type Node = { next: @Node, val: int }
 state 'start {
   rule start {
@@ -269,7 +269,7 @@ state 'start {
 }
 state 'check {
   rule reachable {
-    when (link*(a, c)) =>
+    when (link(a, c, 2)) =>
     v = a.val;
     goto(end, v)
   }

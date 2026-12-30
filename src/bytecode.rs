@@ -152,7 +152,14 @@ pub enum Atom {
     Eq(u32, Value),
     Ne(u32, Value),
     IsCtor(u32, String), // var, ctor name (ctor names stay strings: compared against heap tag)
-    LinkStar(u32, u32),  // x, y — link*(x, y) reachability guard (v0.2.5)
+    Link(u32, u32, Option<LinkDepthI>), // x, y, optional depth (v0.2.5)
+}
+
+/// Interned depth argument of an `Atom::Link`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LinkDepthI {
+    Lit(i64),
+    Var(u32),
 }
 
 /// A compiled rule: flat guard expression + instruction range.
@@ -218,7 +225,14 @@ fn lower_guard(g: &Guard, pool: &mut Vec<Atom>, low: &mut Lower) -> usize {
         Guard::Eq(v, val) => Atom::Eq(low.var(v), val.clone()),
         Guard::Ne(v, val) => Atom::Ne(low.var(v), val.clone()),
         Guard::IsCtor(v, c) => Atom::IsCtor(low.var(v), c.clone()),
-        Guard::LinkStar(x, y) => Atom::LinkStar(low.var(x), low.var(y)),
+        Guard::Link(x, y, depth) => Atom::Link(
+            low.var(x),
+            low.var(y),
+            depth.as_ref().map(|d| match d {
+                crate::ast::LinkDepth::Lit(n) => LinkDepthI::Lit(*n),
+                crate::ast::LinkDepth::Var(v) => LinkDepthI::Var(low.var(v)),
+            }),
+        ),
     };
     let i = pool.len();
     pool.push(atom);

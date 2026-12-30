@@ -855,9 +855,18 @@ pub enum Guard {
     /// ADT constructor test: `x is Circle` / `x is not Circle`
     /// (desugared match arms use this; `Circle` is a declared variant).
     IsCtor(String, String),
-    /// Deeper link pattern (§8.1, v0.2.5): `link*(x, y)` — y is reachable
-    /// from x through ≥ 0 link hops (path in the pointer graph).
-    LinkStar(String, String),
+    /// Link pattern (§8.1, v0.2.5): `link(x, y, depth)`. Default depth 1
+    /// means a direct @T field edge from x's object to y's object; depth > 1
+    /// bounds the number of hops; depth <= 0 is unbounded reachability
+    /// (≥ 0 hops, the old `link` behaviour).
+    Link(String, String, Option<LinkDepth>),
+}
+
+/// Optional search depth of a `link(x, y, depth)` guard.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LinkDepth {
+    Lit(i64),
+    Var(String),
 }
 
 /// An index: array `int` literal/var, or map `'sym` / `"string"` literal/var.

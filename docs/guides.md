@@ -402,9 +402,9 @@ without an index signature rejects bracket indexing entirely. See
 
 Goose-style grow-only / grow-shrink arrays `T[>..]` / `T[>..<]` with member
 methods (`a.push(v)`, `a.pop()`, `a.len`), member-style builtins on all values
-(`m.has(k)`, `a.filter(f)`, `h.drop()`), the `link*(x, y)` reachability guard,
+(`m.has(k)`, `a.filter(f)`, `h.drop()`), the `link(x, y, depth)` guard,
 and numeric invariant grades `[h: 2]` are also in v0.2.5 — see
-`examples/grow-array.lb`, `examples/method-calls.lb`, `examples/linkstar.lb`.
+`examples/grow-array.lb`, `examples/method-calls.lb`, `examples/link-depth.lb`.
 
 Functions may declare literal defaults on trailing parameters
 (`fn f(a: int, b: int = 2)`) and be called with named arguments
@@ -414,7 +414,8 @@ Functions may declare literal defaults on trailing parameters
 
 Recall §8.1: `link(x, y)` is the underlying one-hop edge (`x` points directly
 at `y`'s object, the exact-link condition checked by `drop`), while
-`link*(x, y)` is its reflexive-transitive closure over `@T` fields. All `fn`
+`depth <= 0` is its reflexive-transitive closure over `@T` fields (and
+`depth > 1` bounds the hop count). All `fn`
 and built-in calls are checked against dependent parameter types (`CallSig`),
 so argument sorts and §2 link effects are validated uniformly.
 

@@ -38,10 +38,11 @@ On top of 0.2.4 (v0.2.4 is frozen):
   `a.pop()` (grow-shrink only) returns the last element; `a.len` / `len(a)`
   is the live length and `a[i]` has a dynamic bound. Pointer elements join
   real link edges, so a live element blocks `drop` (§2 exact-link rule).
-- **Deeper link pattern**: `when (link*(x, y)) => …` — §8.1 reachability
-  guard, evaluated structurally at runtime (not an SMT constraint).
-  `link(x, y)` is the direct one-edge relation (`x` references `y`'s object);
-  `link*(x, y)` is its reflexive-transitive closure through pointer fields.
+- **Link pattern with search depth**: `when (link(x, y, depth)) => …` —
+  §8.1 structural guard evaluated at runtime (not an SMT constraint).
+  Default depth 1 is a direct `@T` field edge (`x`'s object points at `y`'s);
+  `depth > 1` (literal or int var) bounds the number of hops; `depth <= 0`
+  is unbounded reachability (≥ 0 hops, the former `link*`).
 - **Optional / default / named arguments**: `fn f(a: int, b: int = 2)` makes
   defaulted parameters optional (required params must come first); call sites
   may use named arguments `call(f, 1, b = 5)` in any order after positional
@@ -57,11 +58,11 @@ On top of 0.2.4 (v0.2.4 is frozen):
   checked against the {0,1,ω} lattice as 0 → null, 1 → linear, n ≥ 2 → ω.
 - New examples: `map-basics.lb`, `custom-index.lb` (positive),
   `bad-map-key.lb`, `bad-map-value.lb`, `bad-custom-index-field.lb`,
-  `grow-array.lb`, `grow-array-ptr.lb`, `method-calls.lb`, `linkstar.lb`
+  `grow-array.lb`, `grow-array-ptr.lb`, `method-calls.lb`, `link-depth.lb`
   (positive), `bad-grow-only-pop.lb`, `bad-grow-ptr-drop.lb` (negative).
-  173 unit tests + 18-case suite, 71 examples (30 positive exit 0, 41 `bad-*` exit 1).
+  175 unit tests + 18-case suite, 71 examples (30 positive exit 0, 41 `bad-*` exit 1).
   The suite now covers maps, index signatures, Goose grow arrays, stable
-  pointer refs, `link*`, numeric grades, and static + dynamic negative cases.
+  pointer refs, `link`, numeric grades, and static + dynamic negative cases.
 - Docs: Maps section + ops table + example index in the language reference,
   README tour / status / releases, guides, safety model, tutorial.
 

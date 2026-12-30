@@ -221,8 +221,8 @@ fn guard_truth_in(g: &Guard, label: &str, facts: &Facts) -> Option<bool> {
         // Var-to-var comparisons depend on two runtime values (and nullness /
         // ADT tags are heap state), so no static truth is available.
         Guard::CmpVar(_, _, _) | Guard::IsNull(_) | Guard::NotNull(_) | Guard::IsCtor(_, _) => None,
-        // link*(x, y) is heap reachability — no static truth
-        Guard::LinkStar(..) => None,
+        // link(x, y) is heap reachability — no static truth
+        Guard::Link(..) => None,
     }
 }
 
@@ -238,9 +238,12 @@ fn guard_reads(g: &Guard, vars: &mut HashSet<String>, fields: &mut HashSet<Strin
         Guard::Eq(v, _) | Guard::Ne(v, _) | Guard::Cmp(v, _, _) | Guard::IsCtor(v, _) => {
             vars.insert(v.clone());
         }
-        Guard::LinkStar(x, y) => {
+        Guard::Link(x, y, depth) => {
             vars.insert(x.clone());
             vars.insert(y.clone());
+            if let Some(crate::ast::LinkDepth::Var(v)) = depth {
+                vars.insert(v.clone());
+            }
         }
         Guard::CmpVar(v, _, w) => {
             vars.insert(v.clone());

@@ -80,10 +80,11 @@ state 'sum {
   **index signature** (`type Box = { next: @Box, [key: 'sym]: int }`) can be
   bracket-indexed (`b['val]`, `b[k] = v`, `b['val] = null`) with the
   signature's key/value sorts; types without one reject bracket indexing.
-- **Goose-style resizable arrays, link* guards, numeric grades (v0.2.5)**:
+- **Goose-style resizable arrays, `link` guards, numeric grades (v0.2.5)**:
   `T[>..]` / `T[>..<]` with `a.push(v)` / `a.pop()` / `a.len` (growth never
-  moves slots, so refs stay stable), `link*(x, y)` reachability guards (§8.1:
-  `link` is one direct edge, `link*` its reflexive-transitive closure),
+  moves slots, so refs stay stable), `link(x, y, depth)` guards (§8.1: default
+  depth 1 is a direct `@T` edge, `depth > 1` bounds hops, `depth <= 0` is
+  unbounded reachability),
   and exact-count invariant grades `[h: 2]` (R5). Builtins are callable as
   member methods on their main argument (`a.push(v)`, `a.filter(f)`,
   `m.has(k)`, `h.drop()`). Functions support optional parameters with literal
@@ -128,7 +129,7 @@ runner executes a flat bytecode IR over an interned (`u32`-id) dense heap
 (`src/bytecode.rs`, `src/sym.rs`): no per-step string/clone allocation, O(1)
 exact-link `drop` check, semantics and error output unchanged. Comptime dispatch
 specialization (`src/compile.rs`) prunes statically false guards and dispatches
-directly when one candidate remains. **173 unit tests + 18-case suite + 71 examples**
+directly when one candidate remains. **175 unit tests + 18-case suite + 71 examples**
 (27 positive exit 0, 41 `bad-*` exit 1).
 
 Not yet done: machine-checked (Rocq) proof of the core calculus, SMT-inferred loop
@@ -150,9 +151,9 @@ and `docs/language-reference.md` → Known v1 limitations.
   without a signature reject bracket indexing. New examples:
   `map-basics.lb`, `bad-map-key.lb`, `bad-map-value.lb`, `custom-index.lb`,
   `bad-custom-index-field.lb`, plus `grow-array.lb`, `grow-array-ptr.lb`,
-  `method-calls.lb`, `linkstar.lb`, `bad-grow-only-pop.lb`,
+  `method-calls.lb`, `link-depth.lb`, `bad-grow-only-pop.lb`,
   `bad-grow-ptr-drop.lb`, `fn-defaults.lb`, `bad-fn-default-order.lb`,
-  `bad-fn-named-arg.lb`. 173 tests, 71 examples.
+  `bad-fn-named-arg.lb`. 175 tests, 71 examples.
 - **v0.2.4** (2026-12-23, retagged) — the v0.2.4 tag now points here (supersedes
   the earlier v0.2.4 commit; includes v0.2.5's §9.10 work):
   - **Higher-order array built-ins**: `array_filter(a, pred)` /

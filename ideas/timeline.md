@@ -13,7 +13,7 @@
 - resizable array (Goose-style T[>..] / T[>..<], a.push/a.pop, member builtins)
 - index signature
 - numeric grade (R5, [h: n])
-- Deeper link pattern (link*(x, y))
+- Deeper link pattern (link(x, y, depth))
 - optinal paramater
 ## 0.2.6
 - Counterexample-driven error messages (Z-3), colored error message

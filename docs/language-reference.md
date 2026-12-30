@@ -383,7 +383,7 @@ agree on key/element sorts and §2 link effects. User-defined `fn` calls use
 the same checker via `FnSig::call_sig` (`Kind` / `OwnMove` parameter types),
 and the old coarse flat `Builtin::sig()` has been removed.
 
-### Link patterns — `link()` and `link*(x, y)` (§8.1, v0.2.5)
+### Link patterns — `link(x, y, depth)` (§8.1, v0.2.5)
 
 In the bigraph model (`ideas/bigraph-memory-safety.md` §8.1), a **link** is a
 named edge joining every port that references the same heap object: the
@@ -395,27 +395,34 @@ pointing to it. Link patterns refine how ports are connected:
 | `?x ⊥` | `x` is null (`when (x == null)` / `[x: 0]`). |
 | `?x ~ ?y` | `x` and `y` share a link — e.g. `borrow(y, x)` or `b.f = x` joins them. |
 | `link(?x, ?s)` | **Direct link**: the handle `x` references the object at address `s` — the one-hop edge created by `alloc(x, T)`, `borrow(y, x)`, or `p.f = x`. Its exact-link condition `{own(x), selfOf(s)}` is what licenses `drop(x)` (§2): any extra `ref` or field port on the same link blocks the drop. |
-| `link*(?x, ?s)` | **Reachability**: a path of ≥ 0 direct links from `x`'s object to `s`'s object through pointer fields — exposed in v0.2.5 as `when (link*(x, y)) => …`. Since ≥ 0 hops includes the empty path, `link*(a, a)` holds when `a` is live. |
+| `link*(?x, ?s)` | **Unbounded reachability**: a path of ≥ 0 direct links from `x`'s object to `s`'s object through pointer fields. In the surface language this is `link(x, y, 0)` (or any depth ≤ 0), where ≥ 0 hops includes the empty path, so `link(a, a, 0)` holds when `a` is live. |
 | `?x : 1 / ω / 0` | Grade refinement: linear / shared / null (`[h: 1]`, `[h: w]`, `[h: 0]`, or numeric `[h: 2]`). |
 
-`link(x, y)` is the *local* relation (one edge); `link*(x, y)` is its
-**reflexive-transitive closure** (any number of edges). For example, with
-`a.next = b; b.next = c`, both `link(a, b)` and `link(b, c)` hold, so
-`link*(a, c)` holds too; `link(a, c)` does not.
+The **surface guard** unifies both relations into one form with an optional
+search depth:
 
-The surface language exposes `link*(x, y)` as a structural guard in `when`
-conditions and `if`/`while`. Direct `link(x, y)` is tested with path guards
-such as `when (a.next != null)` (or by comparing a ref to an object); the
-`drop` rule checks the exact single-link condition automatically. `link*` is
-evaluated by a bounded BFS over the heap's link partition at runtime
-(`Heap::link_star`) and is **not** encoded in z3 exclusivity checks — like
+```
+when (link(x, y))         // depth = 1: direct @T field edge from x's object to y's
+when (link(x, y, 2))      // path of 1..=2 @T field hops
+when (link(x, y, 0))      // depth <= 0: unbounded reachability (>= 0 hops, old link*)
+when (link(x, y, d))      // depth may also be an int var
+```
+
+So `link(x, y)` is the *local* one-hop relation, and `depth <= 0` is its
+**reflexive-transitive closure**. With `a.next = b; b.next = c`:
+`link(a, b)` and `link(a, c, 2)` hold, `link(a, c)` (depth 1) does not, and
+`link(a, c, 0)` / `link(a, a, 0)` do. Direct `link(x, y)` also underpins the
+exact-link condition checked automatically by `drop`.
+
+`link` is evaluated by a BFS over the heap's link partition at runtime
+(`Heap::link_depth`) and is **not** encoded in z3 exclusivity checks — like
 nullness and ADT tags, it is a structural heap fact, not an arithmetic one.
 Complementary conjuncts are proved exclusive by propositional logic without
-priority: `p` / `!p` (including `link*(a, b)` / `!(link*(a, b))`), flipped
+priority: `p` / `!p` (including `link(a, b)` / `!(link(a, b))`), flipped
 comparisons (`x < n` / `x >= n`, `x <= n` / `x > n`, also var-to-var),
 `x == v` / `x != v`, and `x == null` / `x != null` — on any operand pair,
 even alongside unmodeled structural atoms. Non-complementary structural pairs
-(e.g. `link*(a, b)` / `link*(b, a)`) are conservatively treated as overlapping
+(e.g. `link(a, b)` / `link(b, a)`) are conservatively treated as overlapping
 and need `priority`.
 
 ### Numeric grades (v0.2.5, R5)
@@ -617,7 +624,7 @@ A variable may hold **only one sort** in its whole scope:
 | `v = m[k]` / `m[k] = v` / `m[k] = null` | map read/write/delete (`'sym` or `string` key, literal or var); `len(m)` gives the live entry count |
 | `alloc(v, T[>..])` / `alloc(v, T[>..<])` | Goose-style grow-only / grow-shrink array (v0.2.5): `v.push(x)`, `v.pop()`, `v.len`, dynamic-bounds `v[i]` |
 | `x.method(args)` | member-style builtin call (v0.2.5): `a.push(v)`, `a.filter(f)`, `m.has(k)`, `h.drop()`, … |
-| `when (link*(x, y)) =>` | deeper link pattern (v0.2.5): reachability guard — y's object reachable from x's via pointer fields |
+| `when (link(x, y[, depth])) =>` | link pattern (v0.2.5): default depth 1 = direct `@T` edge, `depth > 1` = bounded hops, `depth <= 0` = unbounded reachability |
 | `v = b['f]` / `b["f"] = v` / `b['f] = null` | index-signature indexing on a custom type that declares `[key: 'sym]: V` / `[key: string]: V` (read/write/delete); named fields use dot syntax |
 | `call builtin map_has(m, k)` / `map_remove(m, k)` / `map_filter(m, pred)` / `map_find(m, pred)` | map membership, delete, and higher-order filter/find (§v0.2.5) |
 | `match x { C { … } \| _ { … } }` | **sugar** — desugars to `x is C` guarded dispatch rules; checked exhaustive statically |
@@ -711,8 +718,7 @@ enough even when the body handles `own` values and the loop is followed by
 | `examples/grow-array.lb` | **v0.2.5 Goose grow arrays**: `int[>..]` / `int[>..<]`, `.push()`, `.pop()`, `.len`, indexing; acc = 35 |
 | `examples/grow-array-ptr.lb` | **v0.2.5 `Node[>..]`**: pointer elements + stable ref from `.push()`; acc = 2 |
 | `examples/method-calls.lb` | **v0.2.5 member builtins**: `m.has`, `m.remove`, `a.filter`, `a.count`, `a.drop`; acc = 2 |
-| `examples/linkstar.lb` | **v0.2.5 link\*(a, b)**: reachability guard dispatches on the pointer graph; v = 42 |
-| `examples/linkstar.lb` | **v0.2.5 link\*(a, b)**: reachability guard dispatches on the pointer graph; v = 42 |
+| `examples/link-depth.lb` | **v0.2.5 `link(a, c, 2)`**: bounded-depth link guard dispatches on the pointer graph; v = 42 |
 | `examples/fn-defaults.lb` | **v0.2.5 fn defaults & named args**: `call(f)`, `call(f, 10, b = 20)`, all-named calls; acc = 115 |
 | `examples/bad-fn-default-order.lb` | **parse error (v0.2.5)**: required parameter after a defaulted parameter |
 | `examples/bad-fn-named-arg.lb` | **rejected statically (v0.2.5)**: unknown named parameter `nope` |

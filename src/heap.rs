@@ -674,9 +674,50 @@ impl Heap {
         }
     }
 
-    /// Reachability in the link graph (§8.1 link*(x, y)): is the object
-    /// behind var `y` reachable from the object behind var `x` through ≥ 0
-    /// pointer-field hops? x == y (same object) counts as reachable.
+    /// Bounded / unbounded link reachability (§8.1 `link(x, y, depth)`):
+    /// - `depth == 1` (default): a direct @T field edge from x's object to
+    ///   y's object (one hop).
+    /// - `depth > 1`: a path of 1..=depth field hops.
+    /// - `depth <= 0`: unbounded reachability over ≥ 0 hops (`link`), where
+    ///   x == y (same live object) counts as reachable.
+    pub fn link_depth(&self, x: Name, y: Name, depth: i64) -> bool {
+        if depth <= 0 {
+            return self.link_star(x, y);
+        }
+        let Some(cur) = self.obj_of_var(x) else {
+            return false;
+        };
+        let Some(goal) = self.obj_of_var(y) else {
+            return false;
+        };
+        let mut frontier = vec![(cur, 0usize)];
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(cur);
+        while let Some((id, hops)) = frontier.pop() {
+            if hops as i64 >= depth {
+                continue;
+            }
+            let Some(obj) = self.objs.get(&id) else {
+                continue;
+            };
+            for f in &obj.fields {
+                if let Some(li) = self.link_of(&Port::Field(id, *f))
+                    && let Some(next) = self.links[li].self_of
+                    && seen.insert(next)
+                {
+                    if next == goal {
+                        return true;
+                    }
+                    frontier.push((next, hops + 1));
+                }
+            }
+        }
+        false
+    }
+
+    /// Unbounded reachability in the link graph (§8.1, `depth <= 0`):
+    /// is y's object reachable from x's object through ≥ 0 pointer-field
+    /// hops? x == y (same object) counts as reachable.
     pub fn link_star(&self, x: Name, y: Name) -> bool {
         let Some(cur) = self.obj_of_var(x) else {
             return false;
@@ -1280,7 +1321,7 @@ mod tests {
         );
     }
 
-    // ---- v0.2.5 grow-array / link* heap tests ----
+    // ---- v0.2.5 grow-array / link heap tests ----
 
     #[test]
     fn grow_array_push_len_pop_and_shrink_flag() {
@@ -1336,5 +1377,29 @@ mod tests {
         // cycle: c.next = a — terminates
         h.set_ptr_field(oc, "next", a);
         assert!(h.link_star(c, b));
+    }
+
+    #[test]
+    fn link_depth_default_bounded_and_unbounded() {
+        let mut h = Heap::default();
+        let a = h.fresh();
+        let b = h.fresh();
+        let c = h.fresh();
+        let oa = h.alloc(a, vec!["next".into()]);
+        let ob = h.alloc(b, vec!["next".into()]);
+        let _oc = h.alloc(c, vec!["next".into()]);
+        h.set_ptr_field(oa, "next", b);
+        h.set_ptr_field(ob, "next", c);
+        // depth 1 (default): direct field edge only
+        assert!(h.link_depth(a, b, 1));
+        assert!(!h.link_depth(a, c, 1));
+        assert!(!h.link_depth(a, a, 1));
+        // depth 2: up to two hops
+        assert!(h.link_depth(a, c, 2));
+        assert!(!h.link_depth(c, a, 2));
+        // depth <= 0: unbounded, >= 0 hops
+        assert!(h.link_depth(a, c, 0));
+        assert!(h.link_depth(a, a, -1));
+        assert!(!h.link_depth(c, a, 0));
     }
 }

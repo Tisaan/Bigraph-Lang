@@ -647,12 +647,28 @@ impl Runner {
                     None => false, // not an ADT object (or null) → test fails
                 }
             }
-            // §8.1 deeper link pattern: link*(x, y) — y's object reachable
-            // from x's object through pointer fields (≥ 0 hops).
-            Atom::LinkStar(x, y) => {
-                let xn = self.var_num_at(label, *x);
-                let yn = self.var_num_at(label, *y);
-                self.heap.link_star(xn, yn)
+            // §8.1 link pattern: link(x, y, depth) — default 1 (direct @T
+            // field edge), depth > 1 bounds hops, depth <= 0 unbounded.
+            Atom::Link(x, y, depth) => {
+                let d = match depth {
+                    None => Some(1i64),
+                    Some(bytecode::LinkDepthI::Lit(n)) => Some(*n),
+                    Some(bytecode::LinkDepthI::Var(v)) => {
+                        let vn = self.var_num_at(label, *v);
+                        self.heap
+                            .get_value(vn)
+                            .and_then(|x| x.as_num())
+                            .map(|n| n as i64)
+                    }
+                };
+                match d {
+                    Some(d) => {
+                        let xn = self.var_num_at(label, *x);
+                        let yn = self.var_num_at(label, *y);
+                        self.heap.link_depth(xn, yn, d)
+                    }
+                    None => false,
+                }
             }
         };
         if cache.len() <= i {
@@ -2848,7 +2864,7 @@ state 'start {
 }
 state 'check {
   rule reachable {
-    when (link*(a, b)) =>
+    when (link(a, b)) =>
     v = a.val;
     acc = v;
     goto(end, acc)
@@ -2988,7 +3004,7 @@ state 'start {
     }
 
     #[test]
-    fn link_star_multihop_and_nonreachable() {
+    fn link_depth_multihop_and_nonreachable() {
         let acc = run_acc(
             r#"type Node = { next: @Node, val: int }
 state 'start {
@@ -3005,7 +3021,7 @@ state 'start {
 }
 state 'check {
   rule far {
-    when (link*(a, c)) =>
+    when (link(a, c, 0)) =>
     acc = 100;
     goto(end, acc)
   }
@@ -3026,7 +3042,7 @@ state 'start {
 }
 state 'check {
   rule near {
-    when (link*(a, a)) =>
+    when (link(a, a, 0)) =>
     acc = a.val;
     goto(end, acc)
   }
@@ -3067,11 +3083,11 @@ state 'start {
 }
 state 'check {
   rule yes {
-    when (link*(a, b)) =>
+    when (link(a, b)) =>
     v = a.val; acc = v; goto(end, acc)
   }
   rule no {
-    when (!(link*(a, b))) =>
+    when (!(link(a, b))) =>
     acc = 0; goto(end, acc)
   }
 }
@@ -3099,5 +3115,46 @@ state 'start {
 "#,
         );
         assert_eq!(acc, Value::Int(114));
+    }
+
+    #[test]
+    fn link_depth_guard_variants_run() {
+        let acc = run_acc(
+            r#"type Node = { next: @Node, val: int }
+state 'start {
+  rule start {
+    alloc(a, Node); alloc(b, Node); alloc(c, Node);
+    a.next = b; b.next = c; a.val = 42;
+    d = 2;
+    goto(check, a, c, d)
+  }
+}
+state 'check (a: @Node, c: @Node, d: int) {
+  rule bounded {
+    when (link(a, c, d)) =>
+    v = a.val; acc = v; goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(42));
+        // default depth 1 must NOT fire on a 2-hop path; use a direct-edge rule
+        let acc = run_acc(
+            r#"type Node = { next: @Node, val: int }
+state 'start {
+  rule start {
+    alloc(a, Node); alloc(b, Node); a.next = b; a.val = 7;
+    goto(check, a, b)
+  }
+}
+state 'check {
+  rule direct {
+    when (link(a, b)) =>
+    v = a.val; acc = v; goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(7));
     }
 }

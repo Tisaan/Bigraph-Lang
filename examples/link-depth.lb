@@ -1,0 +1,29 @@
+// POSITIVE (v0.2.5): link(x, y, depth) guard — §8.1 link pattern with an
+// optional search depth. Default depth 1 is a direct @T field edge;
+// depth > 1 bounds the number of hops; depth <= 0 is unbounded reachability.
+
+type Node = { next: @Node, val: int }
+
+state 'start {
+  rule start {
+    alloc(a, Node);
+    alloc(b, Node);
+    alloc(c, Node);
+    a.next = b;
+    b.next = c;
+    a.val = 42;
+    goto(check, a, c)
+  }
+}
+
+state 'check {
+  // c is two hops from a via @T fields: link(a, c, 2) and link(a, c, 0) hold,
+  // but default link(a, c) (depth 1) does not.
+  rule bounded {
+    when (link(a, c, 2)) =>
+    v = a.val;
+    goto(end, v)
+  }
+}
+
+// unbounded: `link(a, c, 0)` and `link(a, a, 0)` also hold

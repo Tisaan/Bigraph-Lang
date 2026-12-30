@@ -1435,20 +1435,45 @@ impl Parser {
         Ok(g)
     }
 
+    /// Parse `link(x, y)` or `link(x, y, depth)` where depth is an int
+    /// literal or int var. Default depth is 1 (direct @T field edge);
+    /// depth <= 0 means unbounded reachability.
+    fn parse_link_guard(&mut self) -> PResult<Guard> {
+        self.next(); // 'link'
+        self.eat_punct('(')?;
+        let x = self.ident()?;
+        self.eat_punct(',')?;
+        let y = self.ident()?;
+        let depth = if matches!(self.peek(), Tok::Punct(',')) {
+            self.next();
+            let loc = self.loc();
+            let d = match self.next() {
+                Tok::Int(n) => crate::ast::LinkDepth::Lit(n),
+                Tok::Ident(v) => crate::ast::LinkDepth::Var(v),
+                t => {
+                    return Err(self.err_at(
+                        &loc,
+                        format!(
+                            "link depth must be an int literal or int var, got {}",
+                            tok_desc(&t)
+                        ),
+                    ));
+                }
+            };
+            Some(d)
+        } else {
+            None
+        };
+        self.eat_punct(')')?;
+        Ok(Guard::Link(x, y, depth))
+    }
+
     fn parse_cond_atom(&mut self) -> PResult<Guard> {
-        // Deeper link pattern (§8.1): `link*(x, y)` — reachability guard.
-        // Checked before '!' so `!link*(x, y)` negates the reachability test.
+        // `link(x, y[, depth])` — checked before '!' so `!link(x, y)` negates it.
         if matches!(self.peek(), Tok::Ident(s) if s == "link")
-            && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct('*')))
+            && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct('(')))
         {
-            self.next(); // link
-            self.next(); // *
-            self.eat_punct('(')?;
-            let x = self.ident()?;
-            self.eat_punct(',')?;
-            let y = self.ident()?;
-            self.eat_punct(')')?;
-            return Ok(Guard::LinkStar(x, y));
+            return self.parse_link_guard();
         }
         // optional '!' negation
         if matches!(self.peek(), Tok::Punct('!')) {
@@ -1462,7 +1487,7 @@ impl Parser {
         if had_paren {
             self.next();
         }
-        // `!(cond)` — negation after an opening paren (e.g. `when (!(link*(a, b)))`).
+        // `!(cond)` — negation after an opening paren (e.g. `when (!(link(a, b)))`).
         if matches!(self.peek(), Tok::Punct('!')) {
             self.next();
             let inner = self.parse_cond_atom()?;
@@ -1472,21 +1497,13 @@ impl Parser {
             return Ok(Guard::Not(Box::new(inner)));
         }
         if matches!(self.peek(), Tok::Ident(s) if s == "link")
-            && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct('*')))
+            && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct('(')))
         {
-            self.next(); // link
-            self.next(); // *
-            self.eat_punct('(')?;
-            let x = self.ident()?;
-            self.eat_punct(',')?;
-            let y = self.ident()?;
-            self.eat_punct(')')?;
-            return Ok(if had_paren {
+            let g = self.parse_link_guard()?;
+            if had_paren {
                 self.eat_punct(')')?;
-                Guard::LinkStar(x, y)
-            } else {
-                Guard::LinkStar(x, y)
-            });
+            }
+            return Ok(g);
         }
         let path = self.parse_path()?;
         let head = path[0].clone();
@@ -2872,7 +2889,7 @@ state 'start {
     }
 
     #[test]
-    fn link_star_and_numeric_grade_parse() {
+    fn link_depth_and_numeric_grade_parse() {
         let p = parse(
             r#"type N = { next: @N }
 state 'start {
@@ -2882,15 +2899,15 @@ state 'start {
 }
 state 'check {
   rule c [h: 3] {
-    when (link*(x, y)) =>
+    when (link(x, y, 2)) =>
     goto(end)
   }
 }
 "#,
         )
-        .expect("link* and numeric grade must parse");
+        .expect("link depth and numeric grade must parse");
         let c = p.rules.iter().find(|r| r.name == "c").unwrap();
-        assert!(format!("{:?}", c.guard).contains("LinkStar"));
+        assert!(format!("{:?}", c.guard).contains("Link(\"x\", \"y\", Some(Lit(2)))"));
         assert!(format!("{:?}", c.inv).contains("Num(3)"));
     }
 
@@ -2913,18 +2930,18 @@ state 'check {
     }
 
     #[test]
-    fn negated_link_star_parses() {
+    fn negated_link_parses() {
         let p = parse(
             r#"state 'start {
   rule start {
-    when (!(link*(a, b))) =>
+    when (!(link(a, b))) =>
     goto(end)
   }
 }
 "#,
         )
-        .expect("negated link* guard must parse");
-        assert!(format!("{:?}", p.rules[0].guard).contains("Not(LinkStar"));
+        .expect("negated link guard must parse");
+        assert!(format!("{:?}", p.rules[0].guard).contains("Not(Link"));
     }
 
     #[test]

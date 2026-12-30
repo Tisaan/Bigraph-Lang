@@ -1135,7 +1135,7 @@ fn refine_ctors(ctx: &mut Summary, g: &Guard) {
         | Guard::Ne(..)
         | Guard::Cmp(..)
         | Guard::CmpVar(..)
-        | Guard::LinkStar(..) => {}
+        | Guard::Link(..) => {}
         Guard::And(a, b) => {
             refine_ctors(ctx, a);
             refine_ctors(ctx, b);
@@ -1308,7 +1308,7 @@ fn collect_label_refs(g: &Guard, used: &mut HashSet<String>) {
         | Guard::IsNull(_)
         | Guard::NotNull(_)
         | Guard::IsCtor(_, _)
-        | Guard::LinkStar(..) => {}
+        | Guard::Link(..) => {}
         Guard::Eq(_, Value::Label(l)) | Guard::Ne(_, Value::Label(l)) => {
             used.insert(l.clone());
         }
@@ -4289,7 +4289,7 @@ fn guard_constraints(g: &Guard, cols: &mut GuardCols) {
         Guard::IsCtor(v, c) => cols.ctors.push((v.clone(), c.clone())),
         Guard::IsNull(v) => cols.nulls.push(v.clone()),
         Guard::NotNull(v) => cols.notnulls.push(v.clone()),
-        Guard::LinkStar(..) => {} // structural reachability — not an SMT constraint
+        Guard::Link(..) => {} // structural reachability — not an SMT constraint
         Guard::Not(inner) => {
             // Negations must be asserted as negations, not approximated.
             // v1: handle Not(Cmp), Not(Eq), Not(Ne), Not(IsNull/NotNull);
@@ -4320,8 +4320,8 @@ fn guard_constraints(g: &Guard, cols: &mut GuardCols) {
                 Guard::IsNull(v) => cols.notnulls.push(v.clone()),
                 Guard::NotNull(v) => cols.nulls.push(v.clone()),
                 Guard::IsCtor(v, c) => cols.neg_ctors.push((v.clone(), c.clone())),
-                Guard::LinkStar(..) => {} // conservative: negated reachability not encoded in z3
-                _ => {}                   // conservative: ignore complex negations in v1
+                Guard::Link(..) => {} // conservative: negated reachability not encoded in z3
+                _ => {}               // conservative: ignore complex negations in v1
             }
         }
     }
@@ -4552,7 +4552,7 @@ fn flip_cmp(op: CmpOp) -> CmpOp {
 
 /// Complementary atom pairs: any two predicates that partition their domain
 /// into disjoint halves can never both hold, regardless of other conjuncts.
-/// This includes structural atoms z3 cannot encode (e.g. `link*(x, y)`),
+/// This includes structural atoms z3 cannot encode (e.g. `link(x, y)`),
 /// and lets the common data complements be proved without invoking z3.
 fn atoms_complementary(p: &Guard, q: &Guard) -> bool {
     use Guard::*;
@@ -4590,7 +4590,7 @@ fn atoms_complementary(p: &Guard, q: &Guard) -> bool {
 }
 
 /// Prove exclusivity by propositional logic over complementary conjuncts
-/// (no z3 needed), including structural atoms like `link*(x, y)`.
+/// (no z3 needed), including structural atoms like `link(x, y)`.
 fn syntactically_exclusive(a: &Rule, b: &Rule) -> bool {
     let mut ca = Vec::new();
     let mut cb = Vec::new();
@@ -5952,7 +5952,7 @@ state 'start {
         .expect("CmpVar + Not(CmpVar) guards must be provably exclusive");
     }
 
-    // ---- v0.2.5 remainder: resizable vecs, numeric grades, link* ----
+    // ---- v0.2.5 remainder: resizable vecs, numeric grades, link ----
 
     #[test]
     fn numeric_grade_inv_accepts_exact_counts() {
@@ -6014,14 +6014,14 @@ state 'start {
 }
 state 'check {
   rule reachable {
-    when (link*(a, b)) =>
+    when (link(a, b)) =>
     v = a.val;
     goto(end, v)
   }
 }
 "#,
         )
-        .expect("link* guard must check");
+        .expect("link guard must check");
     }
 
     // ---- Goose-style grow arrays + member builtins (v0.2.5) ----
@@ -6332,11 +6332,11 @@ state 'start {
 }
 state 'check {
   rule yes {
-    when (link*(a, b)) =>
+    when (link(a, b)) =>
     v = a.val; goto(end, v)
   }
   rule no {
-    when (!(link*(a, b))) =>
+    when (!(link(a, b))) =>
     z = 0; goto(end, z)
   }
 }
@@ -6357,11 +6357,11 @@ state 'start {
 }
 state 'check {
   rule yes [x:const] {
-    when (x > 0) && (link*(a, b)) =>
+    when (x > 0) && (link(a, b)) =>
     v = a.val; goto(end, v)
   }
   rule no [x:const] {
-    when (!(link*(a, b))) =>
+    when (!(link(a, b))) =>
     z = 0; goto(end, z)
   }
 }
@@ -6382,11 +6382,11 @@ state 'start {
 }
 state 'check {
   rule ab {
-    when (link*(a, b)) =>
+    when (link(a, b)) =>
     v = a.val; goto(end, v)
   }
   rule ba {
-    when (link*(b, a)) =>
+    when (link(b, a)) =>
     z = 0; goto(end, z)
   }
 }
@@ -6464,7 +6464,7 @@ state 'check {
 
     #[test]
     fn complementary_data_atom_overrides_unmodeled_link_star() {
-        // Even though link* is not in z3, the flipped cmp pair alone proves
+        // Even though link is not in z3, the flipped cmp pair alone proves
         // the two rules exclusive.
         check_src(
             r#"type Node = { next: @Node }
@@ -6476,7 +6476,7 @@ state 'start {
 }
 state 'check (a: @Node, b: @Node, x: int) {
   rule lt {
-    when (x < 2) && (link*(a, b)) =>
+    when (x < 2) && (link(a, b)) =>
     goto(end)
   }
   rule ge {

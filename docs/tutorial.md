@@ -441,11 +441,11 @@ Custom types can declare an index signature to enable bracket indexing: with
 read/write index-signature entries (named fields like `next` use dot syntax).
 See `examples/custom-index.lb`. Goose-style arrays `int[>..]` / `int[>..<]` with `a.push(v)` / `a.pop()` /
 `a.len`, member-style builtins (`m.has(k)`, `a.filter(f)`, `h.drop()`),
-`link*(x, y)` reachability guards and numeric grades `[h: 2]` are covered by
+`link(x, y, depth)` guards and numeric grades `[h: 2]` are covered by
 `examples/grow-array.lb`, `examples/method-calls.lb` and
-`examples/linkstar.lb`. `link(x, y)` is the one-hop edge (`x` references
-`y`'s object); `link*(x, y)` asks whether such edges form a path of ≥ 0 hops
-from `x` to `y`. Functions can give parameters defaults
+`examples/link-depth.lb`. Default `link(x, y)` is the one-hop `@T` edge from
+`x`'s object to `y`'s; `link(x, y, 2)` bounds the path to 2 hops, and
+`link(x, y, 0)` asks whether such edges form a path of ≥ 0 hops. Functions can give parameters defaults
 (`fn f(a: int, b: int = 2)`) and be called with named arguments
 (`call(f, 1, b = 5)`) — see `examples/fn-defaults.lb`.
 
