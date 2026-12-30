@@ -4156,18 +4156,41 @@ fn check_op_inner(
         Op::Move(dst, src) => {
             ctx.require_assigned(src)?;
             ctx.mark_assigned(dst);
-            let sn = ctx.var_num(src, VarKind::Own);
-            let dn = ctx.var_num(dst, VarKind::Own);
-            ctx.heap.rewire_own(sn, dn);
-            let g = ctx.grade_of_var(src);
-            ctx.grades.insert(dst.clone(), g);
-            ctx.alive.insert(dst.clone());
-            ctx.alive.remove(src);
-            if let Some(t) = ctx.types.remove(src) {
-                ctx.types.insert(dst.clone(), t);
-            }
-            if let Some(tags) = ctx.tags.remove(src) {
-                ctx.tags.insert(dst.clone(), tags);
+            // Check the source kind: own handles are moved, value vars are copied
+            let src_kind = ctx.kinds.get(src).copied().unwrap_or(VarKind::Const);
+            if src_kind == VarKind::Own {
+                // Ownership move: transfer the own port
+                let sn = ctx.var_num(src, VarKind::Own);
+                let dn = ctx.var_num(dst, VarKind::Own);
+                ctx.heap.rewire_own(sn, dn);
+                let g = ctx.grade_of_var(src);
+                ctx.kinds.insert(dst.clone(), VarKind::Own);
+                ctx.grades.insert(dst.clone(), g);
+                ctx.alive.insert(dst.clone());
+                ctx.alive.remove(src);
+                if let Some(t) = ctx.types.remove(src) {
+                    ctx.types.insert(dst.clone(), t);
+                }
+                if let Some(tags) = ctx.tags.remove(src) {
+                    ctx.tags.insert(dst.clone(), tags);
+                }
+                // Clear container metadata from source
+                ctx.arrays.remove(src);
+                ctx.grows.remove(src);
+                ctx.maps.remove(src);
+                ctx.index_sigs.remove(src);
+            } else {
+                // Value copy: copy the value and sort
+                let dn = ctx.var_num(dst, src_kind);
+                ctx.kinds.insert(dst.clone(), src_kind);
+                if let Some(val) = ctx.lit.get(src).cloned() {
+                    ctx.heap.set_value(dn, val.clone());
+                    ctx.lit.insert(dst.clone(), val);
+                }
+                if let Some(s) = ctx.sorts.get(src).copied() {
+                    ctx.set_sort(dst, s)?;
+                }
+                ctx.grades.insert(dst.clone(), 0);
             }
             Ok(())
         }

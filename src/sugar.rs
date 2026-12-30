@@ -436,26 +436,17 @@ pub fn builtin_call_op(
             Op::WriteNull(obj, path)
         }
         B::Move => {
-            // move(src) with dst, or move(dst, src). A const-to-const copy
-            // (`dst = move src` where src is a value var) lowers to Set.
+            // move(src) with dst, or move(dst, src). Always produces Op::Move;
+            // the checker distinguishes own-handle moves from value copies
+            // based on the source variable's kind.
             if args.len() == 1 {
                 let d = dst.clone().expect("move needs a destination var");
                 let src = var(args);
-                Op::Assign {
-                    dst: d,
-                    src: Arg::Var(src),
-                }
+                Op::Move(d, src)
             } else {
                 let d = var(args);
                 let src = var(args);
-                if args.is_empty() {
-                    Op::Assign {
-                        dst: d,
-                        src: Arg::Var(src),
-                    }
-                } else {
-                    Op::Move(d, src)
-                }
+                Op::Move(d, src)
             }
         }
         B::MoveField => {

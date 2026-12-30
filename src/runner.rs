@@ -817,10 +817,11 @@ impl Runner {
             .iter()
             .map(|(n, k, _)| (n.clone(), *k))
             .collect();
-        // return address: the calling rule's name id + the op index after
-        // the call (the logical pc is keyed by rule name, as in the AST runner)
+        // return address: the calling rule's at() label + the op index after
+        // the call (the logical pc is keyed by at() label, not rule name)
+        let _ = ret_label; // unused: we use next_pc.0 (the at() label) instead
         self.heap
-            .call(ret_label, next_pc.1, dst.map(sym::name), fname.to_string());
+            .call(next_pc.0, next_pc.1, dst.map(sym::name), fname.to_string());
         // Inside the new frame the scope owner is the fn's reserved label, so
         // params bind under (new_depth, __fn_<name>, param).
         let fn_scope = sym::intern(&fn_label(fname));
@@ -1212,7 +1213,11 @@ impl Runner {
                 let n = self.var_num(*x);
                 let xn = sym::name(*x);
                 match self.heap.get_value(n) {
-                    Some(Value::Label(l)) => *next_pc = (sym::intern(l), 0),
+                    Some(Value::Label(l)) => {
+                        let target = sym::intern(l);
+                        // Use enter_state for proper variable-scope transfer (§9.7)
+                        *next_pc = self.enter_state(target, &[])?;
+                    }
                     Some(other) => {
                         return Err(format!(
                             "goto *{xn}: {xn} holds {other:?}, not a @label value"
@@ -1865,7 +1870,16 @@ impl Runner {
             Ins::Move(dst, src) => {
                 let sn = self.var_num(*src);
                 let dn = self.var_num(*dst);
-                self.heap.rewire_own(sn, dn);
+                // Check if source is an own handle (has an own port link)
+                if self.heap.link_of(&crate::heap::Port::Own(sn)).is_some() {
+                    // Ownership move
+                    self.heap.rewire_own(sn, dn);
+                } else {
+                    // Value copy
+                    if let Some(val) = self.heap.get_value(sn).cloned() {
+                        self.heap.set_value(dn, val);
+                    }
+                }
             }
             Ins::MoveField(dst, src, path) => {
                 let sn = self.var_num(*src);
