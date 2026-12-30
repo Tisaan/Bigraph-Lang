@@ -274,8 +274,10 @@ mod tests {
                 "helper".into(),
                 crate::ast::FnSig {
                     params: vec![],
+                    param_types: vec![],
                     defaults: vec![],
                     ret: None,
+                    ret_type: None,
                 },
                 vec![Op::Ret(None)],
             )],

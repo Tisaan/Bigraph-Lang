@@ -509,12 +509,14 @@ impl Parser {
         let sig = if matches!(self.peek(), Tok::Punct('(')) {
             self.next();
             let mut params = Vec::new();
+            let mut param_types = Vec::new();
             if !matches!(self.peek(), Tok::Punct(')')) {
                 loop {
                     let pname = self.ident()?;
                     self.eat_punct(':')?;
-                    let (_, kind, sort) = self.parse_type_as_kind_sort()?;
+                    let (typ, kind, sort) = self.parse_type_as_kind_sort()?;
                     params.push((pname, kind, sort));
+                    param_types.push(typ);
                     if matches!(self.peek(), Tok::Punct(',')) {
                         self.next();
                     } else {
@@ -525,8 +527,10 @@ impl Parser {
             self.eat_punct(')')?;
             Some(crate::ast::FnSig {
                 params,
+                param_types,
                 defaults: vec![],
                 ret: None,
+                ret_type: None,
             })
         } else {
             None
@@ -918,6 +922,7 @@ impl Parser {
         let mut params = Vec::new();
         let mut defaults: Vec<Option<crate::ast::Expr>> = Vec::new();
         let mut param_types = Vec::new();
+        let mut sig_param_types = Vec::new();
         if !matches!(self.peek(), Tok::Punct(')')) {
             loop {
                 let pname = self.ident()?;
@@ -936,7 +941,8 @@ impl Parser {
                 }
                 params.push((pname.clone(), kind, sort));
                 defaults.push(default);
-                param_types.push((Some(pname), typ));
+                param_types.push((Some(pname.clone()), typ.clone()));
+                sig_param_types.push(typ);
                 if matches!(self.peek(), Tok::Punct(',')) {
                     self.next();
                 } else {
@@ -957,11 +963,14 @@ impl Parser {
         } else {
             None
         };
+        let ret_type = ret.as_ref().map(|(t, _, _)| t.clone());
         let body = self.parse_block_ops()?;
         let sig = FnSig {
             params,
+            param_types: sig_param_types,
             defaults,
             ret: ret.as_ref().map(|(_, k, s)| (*k, *s)),
+            ret_type,
         };
         Ok(FnDecl {
             name: name.clone(),

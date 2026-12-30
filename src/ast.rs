@@ -119,14 +119,24 @@ pub struct PathUse {
 /// (`state 'mid(n: int, acc: int)`). Return type is explicit: `None` means
 /// unit, otherwise the kind plus the static sort of the returned value (for
 /// typed call results and dynamic calls through a callable value).
+///
+/// v0.2.6: also stores the full parsed `Type` for each parameter and the
+/// return type, preserving @T, array/map element types, and function
+/// signatures that would otherwise be erased by the (VarKind, Option<Sort>)
+/// projection.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnSig {
     /// parameter name, kind and (for value parameters) static sort
     pub params: Vec<(String, VarKind, Option<Sort>)>,
+    /// v0.2.6: full parsed type for each parameter (parallel to `params`).
+    /// Preserves @T, [T; n], map[K, V], fn sig types, etc.
+    pub param_types: Vec<Type>,
     /// Optional default expressions, parallel to `params` (v0.2.5).
     /// A parameter with a default is optional at call sites.
     pub defaults: Vec<Option<Expr>>,
     pub ret: Option<(VarKind, Option<Sort>)>,
+    /// v0.2.6: full parsed return type. `None` means unit.
+    pub ret_type: Option<Type>,
 }
 
 /// A function is independent of rules: it has its own typed parameters,
@@ -483,8 +493,10 @@ impl Type {
         match kind {
             VarKind::Fn => Type::Fn(FnSigType::from(&FnSig {
                 params: vec![],
+                param_types: vec![],
                 defaults: vec![],
                 ret: sort.map(|s| (VarKind::Const, Some(s))),
+                ret_type: sort.map(|s| Type::Prim(s)),
             })),
             VarKind::Own | VarKind::Ref => Type::Handle(kind, None),
             _ => Type::Prim(sort.unwrap_or(Sort::Top)),
