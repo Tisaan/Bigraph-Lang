@@ -1971,86 +1971,18 @@ impl Parser {
         self.emit_expr(e)
     }
 
-    /// Lower an expression into a literal or variable argument, emitting
-    /// `Op::EvalExpr` / `Op::Call` pre-ops into `self.pending`.
+    /// Lower an expression into a literal or variable argument using the
+    /// shared `sugar::flatten_expr` pass (pre-ops go into `self.pending`).
     fn emit_expr(&mut self, e: crate::ast::Expr) -> PResult<Arg> {
-        use crate::ast::Expr;
         let mut ctr = self.pending.len() as u32;
-        fn fresh(ctr: &mut u32) -> String {
-            *ctr += 1;
-            format!("__expr{}", ctr)
-        }
-        fn flatten(e: Expr, pending: &mut Vec<Op>, ctr: &mut u32) -> Expr {
-            match e {
-                Expr::Lit(v) => Expr::Lit(v),
-                Expr::Var(v) => Expr::Var(v),
-                Expr::Field(v, p) => {
-                    let tmp = fresh(ctr);
-                    pending.push(Op::Read(tmp.clone(), v, p));
-                    Expr::Var(tmp)
-                }
-                Expr::Index(v, idx) => {
-                    let tmp = fresh(ctr);
-                    pending.push(Op::ArrayRead {
-                        dst: tmp.clone(),
-                        arr: v,
-                        idx,
-                    });
-                    Expr::Var(tmp)
-                }
-                Expr::Neg(a) => {
-                    let a = flatten(*a, pending, ctr);
-                    let tmp = fresh(ctr);
-                    pending.push(Op::EvalExpr {
-                        dst: tmp.clone(),
-                        expr: Expr::Neg(Box::new(a)),
-                    });
-                    Expr::Var(tmp)
-                }
-                Expr::Not(a) => {
-                    let a = flatten(*a, pending, ctr);
-                    let tmp = fresh(ctr);
-                    pending.push(Op::EvalExpr {
-                        dst: tmp.clone(),
-                        expr: Expr::Not(Box::new(a)),
-                    });
-                    Expr::Var(tmp)
-                }
-                Expr::Binary(op, a, b) => {
-                    let a = flatten(*a, pending, ctr);
-                    let b = flatten(*b, pending, ctr);
-                    let tmp = fresh(ctr);
-                    pending.push(Op::EvalExpr {
-                        dst: tmp.clone(),
-                        expr: Expr::Binary(op, Box::new(a), Box::new(b)),
-                    });
-                    Expr::Var(tmp)
-                }
-                Expr::Call { name, args } => {
-                    let flat: Vec<Arg> = args
-                        .into_iter()
-                        .map(|a| match flatten(a, pending, ctr) {
-                            Expr::Lit(v) => Arg::Lit(v),
-                            Expr::Var(v) => Arg::Var(v),
-                            _ => unreachable!(),
-                        })
-                        .collect();
-                    let tmp = fresh(ctr);
-                    pending.push(Op::Call {
-                        name,
-                        args: flat,
-                        dst: Some(tmp.clone()),
-                    });
-                    Expr::Var(tmp)
-                }
-            }
-        }
-        let flat = flatten(e, &mut self.pending, &mut ctr);
-        Ok(match flat {
-            Expr::Lit(v) => Arg::Lit(v),
-            Expr::Var(v) => Arg::Var(v),
-            _ => unreachable!(),
-        })
+        Ok(crate::sugar::flatten_expr(
+            e,
+            &mut self.pending,
+            &mut || {
+                ctr += 1;
+                format!("__expr{}", ctr)
+            },
+        ))
     }
 
     fn parse_op(&mut self) -> PResult<Op> {

@@ -677,6 +677,78 @@ fn parse_array_desc(s: &str) -> Option<crate::ast::FieldSort> {
 /// Resolve named arguments and default parameter values for calls to declared
 /// functions. Rewrites `Op::Call { args }` into fully positional arguments so
 /// the checker, bytecode lowerer and runner need no changes.
+
+/// Flatten a nested expression into plain `Arg` (Lit or Var), emitting
+/// `Op::EvalExpr` / `Op::Call` / `Op::Read` / `Op::ArrayRead` pre-ops.
+/// Shared by the parser (all value positions) and desugaring (defaults and
+/// named/expression call arguments).
+pub fn flatten_expr<F: FnMut() -> String>(
+    expr: crate::ast::Expr,
+    pre: &mut Vec<Op>,
+    fresh: &mut F,
+) -> Arg {
+    use crate::ast::Expr;
+    match expr {
+        Expr::Lit(v) => Arg::Lit(v),
+        Expr::Var(v) => Arg::Var(v),
+        Expr::Field(v, path) => {
+            let tmp = fresh();
+            pre.push(Op::Read(tmp.clone(), v, path));
+            Arg::Var(tmp)
+        }
+        Expr::Index(v, idx) => {
+            let tmp = fresh();
+            pre.push(Op::ArrayRead {
+                dst: tmp.clone(),
+                arr: v,
+                idx,
+            });
+            Arg::Var(tmp)
+        }
+        Expr::Neg(a) => {
+            let a = arg_to_expr(&flatten_expr(*a, pre, fresh));
+            let tmp = fresh();
+            pre.push(Op::EvalExpr {
+                dst: tmp.clone(),
+                expr: Expr::Neg(Box::new(a)),
+            });
+            Arg::Var(tmp)
+        }
+        Expr::Not(a) => {
+            let a = arg_to_expr(&flatten_expr(*a, pre, fresh));
+            let tmp = fresh();
+            pre.push(Op::EvalExpr {
+                dst: tmp.clone(),
+                expr: Expr::Not(Box::new(a)),
+            });
+            Arg::Var(tmp)
+        }
+        Expr::Binary(op, a, b) => {
+            let a = arg_to_expr(&flatten_expr(*a, pre, fresh));
+            let b = arg_to_expr(&flatten_expr(*b, pre, fresh));
+            let tmp = fresh();
+            pre.push(Op::EvalExpr {
+                dst: tmp.clone(),
+                expr: Expr::Binary(op, Box::new(a), Box::new(b)),
+            });
+            Arg::Var(tmp)
+        }
+        Expr::Call { name, args } => {
+            let flat: Vec<Arg> = args
+                .into_iter()
+                .map(|a| flatten_expr(a, pre, fresh))
+                .collect();
+            let tmp = fresh();
+            pre.push(Op::Call {
+                name,
+                args: flat,
+                dst: Some(tmp.clone()),
+            });
+            Arg::Var(tmp)
+        }
+    }
+}
+
 fn arg_to_expr(a: &Arg) -> crate::ast::Expr {
     match a {
         Arg::Lit(v) => crate::ast::Expr::Lit(v.clone()),
@@ -714,72 +786,9 @@ fn resolve_call_args(p: &mut Program) {
     /// Lower a possibly nested default expression into flat `EvalExpr` ops
     /// (each operand is a literal or variable) and return the final flat expr.
     fn lower_expr(expr: crate::ast::Expr, pre: &mut Vec<Op>, ctx: &mut Ctx) -> crate::ast::Expr {
-        use crate::ast::Expr;
-        match expr {
-            Expr::Lit(v) => Expr::Lit(v),
-            Expr::Var(v) => Expr::Var(v),
-            Expr::Field(v, path) => {
-                let tmp = ctx.fresh();
-                pre.push(Op::Read(tmp.clone(), v, path));
-                Expr::Var(tmp)
-            }
-            Expr::Index(v, idx) => {
-                let tmp = ctx.fresh();
-                pre.push(Op::ArrayRead {
-                    dst: tmp.clone(),
-                    arr: v,
-                    idx,
-                });
-                Expr::Var(tmp)
-            }
-            Expr::Neg(inner) => {
-                let flat = lower_expr(*inner, pre, ctx);
-                let tmp = ctx.fresh();
-                pre.push(Op::EvalExpr {
-                    dst: tmp.clone(),
-                    expr: Expr::Neg(Box::new(flat)),
-                });
-                Expr::Var(tmp)
-            }
-            Expr::Not(inner) => {
-                let flat = lower_expr(*inner, pre, ctx);
-                let tmp = ctx.fresh();
-                pre.push(Op::EvalExpr {
-                    dst: tmp.clone(),
-                    expr: Expr::Not(Box::new(flat)),
-                });
-                Expr::Var(tmp)
-            }
-            Expr::Binary(op, l, r) => {
-                let lf = lower_expr(*l, pre, ctx);
-                let rf = lower_expr(*r, pre, ctx);
-                let tmp = ctx.fresh();
-                pre.push(Op::EvalExpr {
-                    dst: tmp.clone(),
-                    expr: Expr::Binary(op, Box::new(lf), Box::new(rf)),
-                });
-                Expr::Var(tmp)
-            }
-            Expr::Call { name, args } => {
-                let flat_args: Vec<Arg> = args
-                    .into_iter()
-                    .map(|a| match lower_expr(a, pre, ctx) {
-                        Expr::Lit(v) => Arg::Lit(v),
-                        Expr::Var(v) => Arg::Var(v),
-                        _ => unreachable!("lower_expr returns flat expressions"),
-                    })
-                    .collect();
-                let tmp = ctx.fresh();
-                // A real Op::Call runs through normal call/ret control flow.
-                pre.push(Op::Call {
-                    name,
-                    args: flat_args,
-                    dst: Some(tmp.clone()),
-                });
-                Expr::Var(tmp)
-            }
-        }
+        arg_to_expr(&flatten_expr(expr, pre, &mut || ctx.fresh()))
     }
+
     fn resolve_args(
         sig: &crate::ast::FnSig,
         args: &[Arg],
