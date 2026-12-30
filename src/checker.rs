@@ -950,6 +950,28 @@ impl Summary {
                     let elem = recv.as_ref().and_then(|r| r.1.clone());
                     match elem {
                         Some(FieldSort::Ptr(_)) => VarKind::Ref,
+                        // v0.2.6: nested container — the element is itself
+                        // an array/grow, so register it as a container.
+                        Some(FieldSort::Array(inner, n)) => {
+                            self.arrays.insert(d.clone(), ((*inner).clone(), n));
+                            self.kinds.insert(d.clone(), VarKind::Own);
+                            self.grades.insert(d.clone(), 1);
+                            self.alive.insert(d.clone());
+                            self.sorts.remove(d);
+                            self.lit.remove(d);
+                            self.mark_assigned(d);
+                            return Ok(());
+                        }
+                        Some(FieldSort::Grow(inner, shrink)) => {
+                            self.grows.insert(d.clone(), ((*inner).clone(), shrink));
+                            self.kinds.insert(d.clone(), VarKind::Own);
+                            self.grades.insert(d.clone(), 1);
+                            self.alive.insert(d.clone());
+                            self.sorts.remove(d);
+                            self.lit.remove(d);
+                            self.mark_assigned(d);
+                            return Ok(());
+                        }
                         Some(fs) => {
                             self.set_sort(d, elem_sort(&fs))?;
                             VarKind::Const
@@ -1114,22 +1136,17 @@ impl Summary {
         match expr {
             Expr::Lit(v) => Ok(Sort::of_value(v)),
             Expr::Var(_) => operand(self, expr),
-            Expr::Index(v, idx) => {
-                self.require_assigned(v)?;
-                let elem = self
-                    .arrays
-                    .get(v)
-                    .map(|(e, _)| e.clone())
-                    .or_else(|| self.grows.get(v).map(|(e, _)| e.clone()))
-                    .or_else(|| {
-                        self.maps
-                            .get(v)
-                            .or_else(|| self.index_sigs.get(v))
-                            .map(|(_, e)| e.clone())
-                    })
-                    .ok_or_else(|| format!("{what}: '{v}' is not an array or map"))?;
-                let _ = idx;
-                Ok(elem_sort(&elem))
+            Expr::Index(base, idx) => {
+                // v0.2.6: base is Box<Expr> to support chained indexing.
+                // In practice, flatten_expr flattens chained indexing into
+                // separate ArrayRead ops before the checker sees them, so
+                // the base is typically a simple Var here.
+                let base_sort = self.check_expr(program, &base, what)?;
+                let _ = (base_sort, idx);
+                // We can't determine the element sort from a Sort alone —
+                // this path is only hit for unflattened expressions in
+                // guards, where chained indexing isn't supported.
+                Ok(Sort::Top)
             }
             Expr::Field(v, path) => {
                 self.require_assigned(v)?;
@@ -1750,10 +1767,9 @@ fn check_guard_expr(
     match expr {
         Expr::Lit(_) => Ok(()),
         Expr::Var(_) => operand(ctx, expr, rule).map(|_| ()),
-        Expr::Index(v, _idx) => {
-            ctx.require_assigned(v)
-                .map_err(|e| format!("rule {rule}: guard expr: {e}"))?;
-            Ok(())
+        Expr::Index(base, _idx) => {
+            // v0.2.6: base is Box<Expr> — recursively check it
+            check_guard_expr(ctx, program, &base, rule)
         }
         Expr::Field(v, _path) => {
             ctx.require_assigned(v)
@@ -3925,9 +3941,24 @@ fn check_op_inner(
                 if ctx.grade_of_var(arr) == 0 {
                     return Err(format!("{what}: {arr} is null — allocate it first"));
                 }
+                // v0.2.6: propagate container types through ArrayRead so
+                // chained indexing (a[0][0]) works — the result of reading
+                // an array-of-arrays is itself an array.
                 match val {
                     FieldSort::Ptr(_) => {
                         ctx.var_num(dst, VarKind::Ref);
+                    }
+                    FieldSort::Array(inner, n) => {
+                        ctx.var_num(dst, VarKind::Own);
+                        ctx.arrays.insert(dst.clone(), ((*inner).clone(), n));
+                        ctx.grades.insert(dst.clone(), 1);
+                        ctx.alive.insert(dst.clone());
+                    }
+                    FieldSort::Grow(inner, shrink) => {
+                        ctx.var_num(dst, VarKind::Own);
+                        ctx.grows.insert(dst.clone(), ((*inner).clone(), shrink));
+                        ctx.grades.insert(dst.clone(), 1);
+                        ctx.alive.insert(dst.clone());
                     }
                     fs => {
                         ctx.var_num(dst, VarKind::Const);
@@ -3948,6 +3979,18 @@ fn check_op_inner(
                 match elem {
                     FieldSort::Ptr(_) => {
                         ctx.var_num(dst, VarKind::Ref);
+                    }
+                    FieldSort::Array(inner, n) => {
+                        ctx.var_num(dst, VarKind::Own);
+                        ctx.arrays.insert(dst.clone(), ((*inner).clone(), n));
+                        ctx.grades.insert(dst.clone(), 1);
+                        ctx.alive.insert(dst.clone());
+                    }
+                    FieldSort::Grow(inner, shrink) => {
+                        ctx.var_num(dst, VarKind::Own);
+                        ctx.grows.insert(dst.clone(), ((*inner).clone(), shrink));
+                        ctx.grades.insert(dst.clone(), 1);
+                        ctx.alive.insert(dst.clone());
                     }
                     fs => {
                         ctx.var_num(dst, VarKind::Const);
@@ -3980,6 +4023,18 @@ fn check_op_inner(
             match elem {
                 FieldSort::Ptr(_) => {
                     ctx.var_num(dst, VarKind::Ref); // pointer element yields a ref
+                }
+                FieldSort::Array(inner, n) => {
+                    ctx.var_num(dst, VarKind::Own);
+                    ctx.arrays.insert(dst.clone(), ((*inner).clone(), n));
+                    ctx.grades.insert(dst.clone(), 1);
+                    ctx.alive.insert(dst.clone());
+                }
+                FieldSort::Grow(inner, shrink) => {
+                    ctx.var_num(dst, VarKind::Own);
+                    ctx.grows.insert(dst.clone(), ((*inner).clone(), shrink));
+                    ctx.grades.insert(dst.clone(), 1);
+                    ctx.alive.insert(dst.clone());
                 }
                 fs => {
                     ctx.var_num(dst, VarKind::Const);

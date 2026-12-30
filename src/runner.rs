@@ -1969,7 +1969,13 @@ impl Runner {
         Ok(match expr {
             Expr::Lit(v) => v.clone(),
             Expr::Var(_) => operand(self, expr)?,
-            Expr::Index(v, idx) => {
+            Expr::Index(base, idx) => {
+                // v0.2.6: base is Box<Expr>. In practice, flatten_expr
+                // flattens chained indexing before the runner sees it, so
+                // the base is typically a simple Var here.
+                let Expr::Var(v) = base.as_ref() else {
+                    return Err("chained indexing not supported in this expression context".into());
+                };
                 let an = sym::name(crate::sym::intern(v));
                 let i = match idx {
                     crate::ast::Index::Lit(n) => *n,
@@ -3773,7 +3779,8 @@ state 'start {
 
     #[test]
     fn fn_body_full_ops_run() {
-        // Fn body with writes, reads, indirect calls, field access
+        // Fn body with writes, reads, indirect calls, field access,
+        // and ret with general expressions (v0.2.6)
         let acc = run_acc(
             r#"fn helper(x: int) -> int { ret x * 2 }
 type Node = { val: int }
@@ -3783,9 +3790,7 @@ fn complex(f: fn(int) -> int) -> int {
   a[1] = call *f (a[0]);
   alloc(n, Node);
   n.val = a[1];
-  r = n.val;
-  r += a[0];
-  ret r
+  ret n.val + a[0]
 }
 state 'start {
   rule start {
@@ -3798,6 +3803,52 @@ state 'start {
 "#,
         );
         assert_eq!(acc, Value::Int(30));
+    }
+
+    #[test]
+    fn ret_with_general_expression_run() {
+        // ret with arithmetic expression (v0.2.6)
+        let acc = run_acc(
+            r#"fn compute() -> int {
+  alloc(a, [int; 3]);
+  a[0] = 10;
+  a[1] = 5;
+  ret a[0] + a[1] * 2
+}
+state 'start {
+  rule start {
+    x = call(compute);
+    acc = x;
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(20));
+    }
+
+    #[test]
+    fn ret_with_field_and_array_expr_run() {
+        // ret with field access + array index in expression (v0.2.6)
+        let acc = run_acc(
+            r#"type Node = { val: int }
+fn compute() -> int {
+  alloc(n, Node);
+  n.val = 10;
+  alloc(a, [int; 3]);
+  a[0] = 5;
+  ret n.val + a[0]
+}
+state 'start {
+  rule start {
+    x = call(compute);
+    acc = x;
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(15));
     }
 
     #[test]

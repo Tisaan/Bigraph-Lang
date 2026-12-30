@@ -196,7 +196,7 @@ pub fn fold_pure_calls(expr: &Expr, program: &Program) -> Expr {
     match expr {
         Expr::Lit(_) | Expr::Var(_) => expr.clone(),
         Expr::Field(v, p) => Expr::Field(v.clone(), p.clone()),
-        Expr::Index(v, i) => Expr::Index(v.clone(), i.clone()),
+        Expr::Index(b, i) => Expr::Index(Box::new(fold_pure_calls(b, program)), i.clone()),
         Expr::Neg(a) => Expr::Neg(Box::new(fold_pure_calls(a, program))),
         Expr::Not(a) => Expr::Not(Box::new(fold_pure_calls(a, program))),
         Expr::Binary(op, a, b) => Expr::Binary(
@@ -1257,7 +1257,8 @@ pub enum Expr {
     /// Dotted field path `h.next.val` (head var + remaining path).
     Field(String, String),
     /// Indexed read `a[i]` / `m[k]` inside an expression.
-    Index(String, Index),
+    /// v0.2.6: takes Box<Expr> to support chained indexing `a[0][0]`.
+    Index(Box<Expr>, Index),
     Call {
         name: String,
         args: Vec<Expr>,

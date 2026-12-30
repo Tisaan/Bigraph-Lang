@@ -897,15 +897,29 @@ impl Parser {
             | Tok::Kw("builtin") => Ok(Expr::Lit(self.parse_value()?)),
             Tok::Ident(v) => {
                 self.next();
-                if matches!(self.peek(), Tok::Punct('[')) {
-                    let idx = self.parse_index()?;
-                    Ok(Expr::Index(v, idx))
-                } else if matches!(self.peek(), Tok::Punct('.')) && !self.is_method_call() {
-                    let path = self.parse_path_tail()?;
-                    Ok(Expr::Field(v, path))
-                } else {
-                    Ok(Expr::Var(v))
+                let mut base = Expr::Var(v);
+                // Support chained indexing: a[0][1], a[0].field, etc.
+                loop {
+                    if matches!(self.peek(), Tok::Punct('[')) {
+                        let idx = self.parse_index()?;
+                        base = Expr::Index(Box::new(base), idx);
+                    } else if matches!(self.peek(), Tok::Punct('.')) && !self.is_method_call() {
+                        let path = self.parse_path_tail()?;
+                        // Field access on a non-var base (e.g. a[0].field)
+                        // is not supported — field access requires a var.
+                        if let Expr::Var(name) = base {
+                            base = Expr::Field(name, path);
+                        } else {
+                            return Err(self.err(
+                                "field access requires a variable, not a chained expression"
+                            ));
+                        }
+                        break;
+                    } else {
+                        break;
+                    }
                 }
+                Ok(base)
             }
             t => Err(self.err_at(
                 &loc,
@@ -2089,9 +2103,22 @@ impl Parser {
                         if matches!(self.toks.get(self.pos + 1), Some(Tok::Punct('.')))
                             && !matches!(self.toks.get(self.pos + 2), Some(Tok::Punct('('))) =>
                     {
-                        self.next();
+                        // Potential field access — parse the path, then check
+                        // if it's the complete expression or part of a larger one.
+                        let start = self.pos;
+                        self.next(); // consume ident
                         let f = self.parse_path_tail()?;
-                        Some(RetVal::Field(s, f))
+                        if matches!(self.peek(), Tok::Punct(';') | Tok::Punct('}') | Tok::Eof) {
+                            Some(RetVal::Field(s, f))
+                        } else {
+                            // More expression follows — rewind and parse generally
+                            self.pos = start;
+                            match self.parse_value_expr()? {
+                                Arg::Lit(val) => Some(RetVal::Lit(val)),
+                                Arg::Var(tmp) => Some(RetVal::Var(tmp)),
+                                _ => unreachable!(),
+                            }
+                        }
                     }
                     _ => match self.parse_value_expr()? {
                         Arg::Lit(val) => Some(RetVal::Lit(val)),

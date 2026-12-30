@@ -688,11 +688,22 @@ pub fn flatten_expr<F: FnMut() -> String>(
             pre.push(Op::Read(tmp.clone(), v, path));
             Arg::Var(tmp)
         }
-        Expr::Index(v, idx) => {
+        Expr::Index(base, idx) => {
+            // v0.2.6: flatten the base expression first (supports chained
+            // indexing like a[0][0] where the base is itself an Index).
+            let base_arg = flatten_expr(*base, pre, fresh);
+            let arr = match base_arg {
+                Arg::Var(v) => v,
+                Arg::Lit(_) => {
+                    // Literal base — not supported for indexing
+                    return Arg::Lit(crate::ast::Value::Null);
+                }
+                _ => return Arg::Lit(crate::ast::Value::Null),
+            };
             let tmp = fresh();
             pre.push(Op::ArrayRead {
                 dst: tmp.clone(),
-                arr: v,
+                arr,
                 idx,
             });
             Arg::Var(tmp)
