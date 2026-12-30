@@ -179,6 +179,204 @@ fn is_simple_pure_expr(expr: &Expr) -> bool {
     }
 }
 
+/// Compile-time constant folding for pure function calls (v0.2.6).
+/// If `expr` contains `Expr::Call` to a simple-pure function with all-literal
+/// arguments, evaluate it at compile time and replace with a literal.
+pub fn fold_pure_calls(expr: &Expr, program: &Program) -> Expr {
+    match expr {
+        Expr::Lit(_) | Expr::Var(_) => expr.clone(),
+        Expr::Field(v, p) => Expr::Field(v.clone(), p.clone()),
+        Expr::Index(v, i) => Expr::Index(v.clone(), i.clone()),
+        Expr::Neg(a) => Expr::Neg(Box::new(fold_pure_calls(a, program))),
+        Expr::Not(a) => Expr::Not(Box::new(fold_pure_calls(a, program))),
+        Expr::Binary(op, a, b) => Expr::Binary(
+            *op,
+            Box::new(fold_pure_calls(a, program)),
+            Box::new(fold_pure_calls(b, program)),
+        ),
+        Expr::Call { name, args } => {
+            let Some(decl) = program.fns.iter().find(|f| &f.name == name) else {
+                return expr.clone();
+            };
+            if !decl.is_simple_pure() {
+                return expr.clone();
+            }
+            let mut literal_args = Vec::new();
+            for a in args {
+                match a {
+                    Expr::Lit(v) => literal_args.push(v.clone()),
+                    _ => return expr.clone(),
+                }
+            }
+            if decl.sig.params.len() != literal_args.len() {
+                return expr.clone();
+            }
+            match eval_simple_pure_const(decl, &literal_args) {
+                Some(val) => Expr::Lit(val),
+                None => expr.clone(),
+            }
+        }
+    }
+}
+
+/// Fold pure calls in a guard expression tree.
+pub fn fold_pure_calls_in_guard(g: &Guard, program: &Program) -> Guard {
+    match g {
+        Guard::At(l) => Guard::At(l.clone()),
+        Guard::And(a, b) => Guard::And(
+            Box::new(fold_pure_calls_in_guard(a, program)),
+            Box::new(fold_pure_calls_in_guard(b, program)),
+        ),
+        Guard::Not(inner) => Guard::Not(Box::new(fold_pure_calls_in_guard(inner, program))),
+        Guard::IsNull(v) => Guard::IsNull(v.clone()),
+        Guard::NotNull(v) => Guard::NotNull(v.clone()),
+        Guard::Cmp(v, op, val) => Guard::Cmp(v.clone(), *op, val.clone()),
+        Guard::CmpVar(v, op, w) => Guard::CmpVar(v.clone(), *op, w.clone()),
+        Guard::Eq(v, val) => Guard::Eq(v.clone(), val.clone()),
+        Guard::Ne(v, val) => Guard::Ne(v.clone(), val.clone()),
+        Guard::EqExpr(v, e) => Guard::EqExpr(v.clone(), Box::new(fold_pure_calls(e, program))),
+        Guard::NeExpr(v, e) => Guard::NeExpr(v.clone(), Box::new(fold_pure_calls(e, program))),
+        Guard::CmpExpr(v, op, e) => {
+            Guard::CmpExpr(v.clone(), *op, Box::new(fold_pure_calls(e, program)))
+        }
+        Guard::IsCtor(v, c) => Guard::IsCtor(v.clone(), c.clone()),
+        Guard::Link(x, y, d) => Guard::Link(x.clone(), y.clone(), d.clone()),
+    }
+}
+
+/// Evaluate a simple-pure function at compile time with literal arguments.
+/// Returns Some(value) on success, None if evaluation fails.
+fn eval_simple_pure_const(decl: &FnDecl, args: &[Value]) -> Option<Value> {
+    let mut locals: std::collections::HashMap<String, Value> =
+        std::collections::HashMap::new();
+    for ((pname, _, _), val) in decl.sig.params.iter().zip(args.iter().cloned()) {
+        locals.insert(pname.clone(), val);
+    }
+    fn eval_const(expr: &Expr, locals: &std::collections::HashMap<String, Value>) -> Option<Value> {
+        match expr {
+            Expr::Lit(v) => Some(v.clone()),
+            Expr::Var(v) => locals.get(v).cloned(),
+            Expr::Neg(a) => match eval_const(a, locals)? {
+                Value::Int(i) => Some(Value::Int(-i)),
+                Value::Float(f) => Some(Value::Float(-f)),
+                _ => None,
+            },
+            Expr::Not(a) => {
+                let v = eval_const(a, locals)?;
+                let b = match v {
+                    Value::Bool(b) => b,
+                    Value::Int(i) => i == 0,
+                    Value::Float(f) => f == 0.0,
+                    _ => return None,
+                };
+                Some(Value::Bool(!b))
+            }
+            Expr::Binary(op, a, b) => {
+                let va = eval_const(a, locals)?;
+                let vb = eval_const(b, locals)?;
+                let num = |v: &Value| -> Option<f64> {
+                    match v {
+                        Value::Int(i) => Some(*i as f64),
+                        Value::Float(f) => Some(*f),
+                        _ => None,
+                    }
+                };
+                let truthy = |v: &Value| -> bool {
+                    match v {
+                        Value::Bool(b) => *b,
+                        Value::Int(i) => *i != 0,
+                        Value::Float(f) => *f != 0.0,
+                        _ => false,
+                    }
+                };
+                Some(match op {
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                        match (&va, &vb, op) {
+                            (Value::Int(x), Value::Int(y), BinOp::Add) => Value::Int(x + y),
+                            (Value::Int(x), Value::Int(y), BinOp::Sub) => Value::Int(x - y),
+                            (Value::Int(x), Value::Int(y), BinOp::Mul) => Value::Int(x * y),
+                            (Value::Int(x), Value::Int(y), BinOp::Div) if *y != 0 => {
+                                Value::Int(x / y)
+                            }
+                            (Value::Int(x), Value::Int(y), BinOp::Mod) if *y != 0 => {
+                                Value::Int(x % y)
+                            }
+                            _ => {
+                                let (x, y) = (num(&va)?, num(&vb)?);
+                                match op {
+                                    BinOp::Add => Value::Float(x + y),
+                                    BinOp::Sub => Value::Float(x - y),
+                                    BinOp::Mul => Value::Float(x * y),
+                                    BinOp::Div if y != 0.0 => Value::Float(x / y),
+                                    BinOp::Mod if y != 0.0 => Value::Float(x % y),
+                                    _ => return None,
+                                }
+                            }
+                        }
+                    }
+                    BinOp::Eq => Value::Bool(va == vb),
+                    BinOp::Ne => Value::Bool(va != vb),
+                    BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        let (x, y) = (num(&va)?, num(&vb)?);
+                        Value::Bool(match op {
+                            BinOp::Lt => x < y,
+                            BinOp::Le => x <= y,
+                            BinOp::Gt => x > y,
+                            BinOp::Ge => x >= y,
+                            _ => unreachable!(),
+                        })
+                    }
+                    BinOp::And => Value::Bool(truthy(&va) && truthy(&vb)),
+                    BinOp::Or => Value::Bool(truthy(&va) || truthy(&vb)),
+                })
+            }
+            _ => None,
+        }
+    }
+    for op in &decl.body {
+        match op {
+            Op::Assign { dst, src } => {
+                let val = match src {
+                    Arg::Lit(v) => v.clone(),
+                    Arg::Var(v) => locals.get(v).cloned()?,
+                    _ => return None,
+                };
+                locals.insert(dst.clone(), val);
+            }
+            Op::Add { dst, rhs } => {
+                let cur = locals.get(dst)?.clone();
+                let add = match rhs {
+                    Arg::Lit(v) => v.clone(),
+                    Arg::Var(v) => locals.get(v).cloned()?,
+                    _ => return None,
+                };
+                let sum = match (&cur, &add) {
+                    (Value::Int(x), Value::Int(y)) => Value::Int(x + y),
+                    (Value::Int(x), Value::Float(y)) => Value::Float(*x as f64 + y),
+                    (Value::Float(x), Value::Int(y)) => Value::Float(x + *y as f64),
+                    (Value::Float(x), Value::Float(y)) => Value::Float(x + y),
+                    _ => return None,
+                };
+                locals.insert(dst.clone(), sum);
+            }
+            Op::EvalExpr { dst, expr } => {
+                let val = eval_const(expr, &locals)?;
+                locals.insert(dst.clone(), val);
+            }
+            Op::Ret(rv) => {
+                return match rv {
+                    None => Some(Value::Null),
+                    Some(RetVal::Var(v)) => locals.get(v).cloned(),
+                    Some(RetVal::Lit(v)) => Some(v.clone()),
+                    Some(RetVal::Field(..)) => None,
+                };
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// A function-signature type: `fn name(p: T, …) -> T` (nominal, `name` set)
 /// or `fn(T, …) -> T` (structural, `name` = None). Bare `fn` is no longer a
 /// type — callers must state the signature.

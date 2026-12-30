@@ -995,7 +995,9 @@ pub fn desugar(program: &Program) -> Program {
         }
     }
     let mut prog = program.clone();
+    // v0.2.6: fold pure function calls in guard expressions at compile time.
     for r in &mut prog.rules {
+        r.guard = fold_pure_calls_in_guard(&r.guard, program);
         rewrite_allocs(&mut r.effect, &type_names, &ctors);
         lower_builtin_calls(&mut r.effect);
     }
