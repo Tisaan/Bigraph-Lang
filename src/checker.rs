@@ -4011,7 +4011,11 @@ fn check_op_inner(
                 match sort {
                     FieldSort::Ptr(_) => {
                         // pointer field: yields a ref, never an own (§2)
+                        // v0.2.6: explicitly set kind — var_num uses or_insert
+                        // which won't overwrite the Const set by check_call
                         let _ = ctx.var_num(dst, VarKind::Ref);
+                        ctx.kinds.insert(dst.clone(), VarKind::Ref);
+                        ctx.grades.insert(dst.clone(), 0);
                         return Ok(());
                     }
                     FieldSort::Array(_, _) => {
@@ -4036,12 +4040,16 @@ fn check_op_inner(
             }
             if let Some(v) = ctx.heap.resolve_field(sn, field).cloned() {
                 let dn = ctx.var_num(dst, VarKind::Const);
+                // v0.2.6: explicitly set kind — var_num uses or_insert
+                ctx.kinds.insert(dst.clone(), VarKind::Const);
                 ctx.heap.set_value(dn, v.clone());
                 ctx.lit.insert(dst.clone(), v.clone());
                 ctx.set_sort(dst, Sort::of_value(&v))?;
             } else {
                 // pointer field or unknown: yields a ref, never an own (§2)
                 let _ = ctx.var_num(dst, VarKind::Ref);
+                ctx.kinds.insert(dst.clone(), VarKind::Ref);
+                ctx.grades.insert(dst.clone(), 0);
             }
             Ok(())
         }
