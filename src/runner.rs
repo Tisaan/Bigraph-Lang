@@ -859,9 +859,16 @@ impl Runner {
                         }
                     }
                 },
-                (ArgI::Var(_), None) => unreachable!(),
+                (ArgI::Var(v), None) => {
+                    // v0.2.6: return an error instead of panicking — the
+                    // variable may not be defined in the caller's scope
+                    return Err(format!(
+                        "call({fname}): argument '{}' is not defined in the caller's scope",
+                        sym::name(*v)
+                    ));
+                }
                 (ArgI::All | ArgI::SameAsEntry, _) => {
-                    unreachable!("parser emits All/@ only in goto")
+                    return Err("parser emits All/@ only in goto".into());
                 }
             }
         }
