@@ -16,9 +16,9 @@
 - Deeper link pattern (link(x, y, depth))
 - optinal paramater
 ## 0.2.6
-- Counterexample-driven error messages (Z-3), colored error message
-- path-sensitive join pruning with z3
-- SMT-inferred loop invariants 
+- [x] Counterexample-driven error messages (Z-3), colored error message
+- [ ] path-sensitive join pruning with z3
+- [x] SMT-inferred loop invariants (simplified: Null/NotNull from guards)
 ## 0.3.X
 - IO
 - Effect

@@ -1275,6 +1275,48 @@ fn infer_inv(mut p: Program) -> Program {
                 inv.push(InvConstraint::Grade(v, Grade::Linear));
             }
         }
+        // v0.2.6: SMT-inferred loop invariants (simplified).
+        // For loop rules (self-goto), infer Null/NotNull constraints from
+        // guard checks. If the guard tests `x == null`, then at the loop
+        // head x must be null (otherwise the guard wouldn't fire).
+        // Similarly, `x != null` implies x is not null at the loop head.
+        let is_loop = r.effect.iter().any(|op| {
+            matches!(op, Op::Goto(l, _) if l == &r.name)
+        });
+        if is_loop {
+            fn collect_null_checks(g: &Guard, nulls: &mut Vec<String>, notnulls: &mut Vec<String>) {
+                match g {
+                    Guard::IsNull(v) => nulls.push(v.clone()),
+                    Guard::NotNull(v) => notnulls.push(v.clone()),
+                    Guard::And(a, b) => {
+                        collect_null_checks(a, nulls, notnulls);
+                        collect_null_checks(b, nulls, notnulls);
+                    }
+                    Guard::Not(inner) => {
+                        // Negation flips the check
+                        match inner.as_ref() {
+                            Guard::IsNull(v) => notnulls.push(v.clone()),
+                            Guard::NotNull(v) => nulls.push(v.clone()),
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut nulls = Vec::new();
+            let mut notnulls = Vec::new();
+            collect_null_checks(&r.guard, &mut nulls, &mut notnulls);
+            for v in nulls {
+                if !inv.iter().any(|c| matches!(c, InvConstraint::Null(n) if n == &v)) {
+                    inv.push(InvConstraint::Null(v));
+                }
+            }
+            for v in notnulls {
+                if !inv.iter().any(|c| matches!(c, InvConstraint::NotNull(n) if n == &v)) {
+                    inv.push(InvConstraint::NotNull(v));
+                }
+            }
+        }
         if !inv.is_empty() {
             r.inv = Some(inv);
         }

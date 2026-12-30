@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.6 — 2026-12-30
+
+On top of 0.2.5:
+
+- **General expressions in guards**: Guard RHS now accepts general
+  expressions (not just constants) — arithmetic, field access, indexing, and
+  calls to simple-pure functions. `when (x > y * 2)` and
+  `when (x == call(base, 4))` both work. Calls in guards require the function
+  to be *simple-pure* (body contains only `Assign`/`Add`/`EvalExpr`/`Ret` with
+  literal and local-var operands).
+- **Compile-time constant folding for pure calls**: Calls to simple-pure
+  functions with all-literal arguments are evaluated at compile time during
+  desugaring and replaced with literals. `call(base, 4)` becomes `5`.
+- **Counterexample-driven error messages with colored output**: When Z3 finds
+  overlapping guards (SAT), the error message now includes a counterexample
+  showing variable values that satisfy both guards, with ANSI color coding.
+  Example: `rules 'r1' and 'r2' ... counterexample: x = 4.0`.
+- **Simplified SMT-inferred loop invariants**: Loop rules (self-goto) without
+  explicit `inv:` annotations now automatically get `Null`/`NotNull`
+  constraints inferred from guard checks. If the guard tests `x == null`,
+  the inferred invariant includes `x: null`; `x != null` implies `x: notnull`.
+
 ## 0.2.5 — 2026-12-24
 
 On top of 0.2.4 (v0.2.4 is frozen):
