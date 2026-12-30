@@ -1,0 +1,20 @@
+// NEGATIVE (v0.2.6): overlapping guards produce a counterexample.
+// Both rules can be true at once when x = 5.
+
+state 'start {
+  rule start {
+    x = 5; acc = 0;
+    goto(check, x, acc)
+  }
+}
+
+state 'check (x: int, acc: int) {
+  rule r1 {
+    when (x > 3) =>
+    acc = 1; goto(end, acc)
+  }
+  rule r2 {
+    when (x < 10) =>
+    acc = 2; goto(end, acc)
+  }
+}

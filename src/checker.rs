@@ -4762,16 +4762,23 @@ fn check_exclusivity(program: &Program, errors: &mut Vec<String>) {
                 let pa = index.priority_of(label, &a.name);
                 let pb = index.priority_of(label, &b.name);
                 let same_level = pa == pb;
-                if same_level && !guards_exclusive(a, b) {
-                    errors.push(format!(
-                        "rules '{an}' and '{bn}' both guard at({label}) at the same priority level but their guards can both be true at once — \
-                         make them mutually exclusive (checked with z3) or give one a higher priority with 'priority {label}: …'. \
-                         guard of '{an}': {ag:?}; guard of '{bn}': {bg:?}",
-                        an = a.name,
-                        bn = b.name,
-                        ag = a.guard,
-                        bg = b.guard,
-                    ));
+                if same_level {
+                    match guards_exclusive(a, b) {
+                        ExclusivityResult::Exclusive | ExclusivityResult::Unknown => {}
+                        ExclusivityResult::Overlap(ce) => {
+                            let mut msg = format!(
+                                "{}rules '{}' and '{}'{} both guard at({}) at the same priority level but their guards can both be true at once — \
+                                 make them mutually exclusive (checked with z3) or give one a higher priority with 'priority {}: …'. \
+                                 guard of '{}': {:?}; guard of '{}': {:?}",
+                                color::RED, a.name, b.name, color::RESET,
+                                label, label, a.name, a.guard, b.name, b.guard,
+                            );
+                            if !ce.is_empty() {
+                                msg.push_str(&format_counterexample(&ce));
+                            }
+                            errors.push(msg);
+                        }
+                    }
                 }
             }
         }
@@ -5121,11 +5128,50 @@ fn syntactically_exclusive(a: &Rule, b: &Rule) -> bool {
         .any(|p| cb.iter().any(|q| atoms_complementary(p, q)))
 }
 
-fn guards_exclusive(a: &Rule, b: &Rule) -> bool {
-    if syntactically_exclusive(a, b) {
-        return true;
+/// Result of checking guard exclusivity with counterexample information (v0.2.6).
+pub enum ExclusivityResult {
+    /// Guards are mutually exclusive (proven).
+    Exclusive,
+    /// Guards can overlap. Contains a counterexample: var name -> value.
+    Overlap(Vec<(String, String)>),
+    /// Could not determine (Z3 unknown).
+    Unknown,
+}
+
+/// ANSI color codes for error output (v0.2.6).
+pub mod color {
+    pub const RED: &str = "\x1b[31m";
+    pub const GREEN: &str = "\x1b[32m";
+    pub const YELLOW: &str = "\x1b[33m";
+    pub const BLUE: &str = "\x1b[34m";
+    pub const MAGENTA: &str = "\x1b[35m";
+    pub const CYAN: &str = "\x1b[36m";
+    pub const BOLD: &str = "\x1b[1m";
+    pub const RESET: &str = "\x1b[0m";
+}
+
+/// Format a counterexample for display with colors (v0.2.6).
+fn format_counterexample(ce: &[(String, String)]) -> String {
+    let mut s = String::new();
+    s.push_str(&format!("{}counterexample:{}{}\n", color::YELLOW, color::BOLD, color::RESET));
+    for (var, val) in ce {
+        s.push_str(&format!(
+            "  {} {} = {}{}",
+            color::CYAN,
+            var,
+            val,
+            color::RESET
+        ));
+        s.push('\n');
     }
-    // v1: use z3 over the guard constraints; if SAT, the guards overlap.
+    s
+}
+
+fn guards_exclusive(a: &Rule, b: &Rule) -> ExclusivityResult {
+    if syntactically_exclusive(a, b) {
+        return ExclusivityResult::Exclusive;
+    }
+    // v0.2.6: use z3 over the guard constraints; if SAT, extract a counterexample.
     use z3::{Config, Context, SatResult, Solver};
 
     let cfg = Config::new();
@@ -5137,9 +5183,35 @@ fn guards_exclusive(a: &Rule, b: &Rule) -> bool {
     z3util::assert_guard(&ctx, &solver, &b.guard, &mut atoms);
 
     match solver.check() {
-        SatResult::Unsat => true,   // no overlap — exclusive
-        SatResult::Sat => false,    // overlap possible — not exclusive
-        SatResult::Unknown => true, // be permissive in v1
+        SatResult::Unsat => ExclusivityResult::Exclusive,
+        SatResult::Sat => {
+            // Extract counterexample from the model
+            if let Some(model) = solver.get_model() {
+                let mut ce = Vec::new();
+                // Collect variable values from the model
+                for (name, real_var) in &atoms.vars {
+                    if let Some(val) = model.eval(real_var, true) {
+                        ce.push((name.clone(), val.to_string()));
+                    }
+                }
+                // Collect null/ctor boolean values
+                for (name, bool_var) in &atoms.nulls {
+                    if let Some(val) = model.eval(bool_var, true) {
+                        ce.push((format!("{} (null?)", name), val.to_string()));
+                    }
+                }
+                for ((v, c), bool_var) in &atoms.ctors {
+                    if let Some(val) = model.eval(bool_var, true) {
+                        ce.push((format!("{} is {}", v, c), val.to_string()));
+                    }
+                }
+                ce.sort();
+                ExclusivityResult::Overlap(ce)
+            } else {
+                ExclusivityResult::Overlap(Vec::new())
+            }
+        }
+        SatResult::Unknown => ExclusivityResult::Unknown,
     }
 }
 
