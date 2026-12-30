@@ -28,6 +28,12 @@ On top of 0.2.5:
   available, preserving `@T`, `[T; n]`, `map[K, V]`, fn signatures, and unions
   that would be erased by the `(VarKind, Option<Sort>)` projection. The checker
   validates arguments and return bindings against the full type.
+- **Deep structural type checking (issues 1+6)**: Call arguments and return
+  values are now checked against full structural types — arrays compare element
+  types and lengths, maps compare key/value types, handles compare target type
+  names. `Type::fits()` provides structural subtyping; `Summary::reconstruct_type()`
+  rebuilds a `Type` from the checker's parallel maps so `Type` serves as the
+  unified representation at the call-checking boundary.
 
 ## 0.2.5 — 2026-12-24
 
