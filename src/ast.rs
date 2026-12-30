@@ -614,6 +614,8 @@ impl Type {
     }
 
     /// Does a value of type `actual` fit this (possibly union / fn-sig) type?
+    /// Structural: arrays compare element types and lengths, maps compare
+    /// key/value types, handles with names compare target type names.
     pub fn fits(&self, actual: &Type) -> bool {
         match (self, actual) {
             (Type::Union(ts), _) => ts.iter().any(|t| t.fits(actual)),
@@ -626,6 +628,33 @@ impl Type {
                         && Sort::bit(*got) != 0
             }
             (Type::Fn(w), Type::Fn(g)) => w.matches(g, w.name.is_some()),
+            // Structural: arrays must match element type and length
+            (Type::Array(we, wn), Type::Array(ge, gn)) => {
+                wn == gn && we.fits(ge)
+            }
+            // Grow arrays: element type must fit; shrinkability must match
+            (Type::Grow(we, ws), Type::Grow(ge, gs)) => {
+                ws == gs && we.fits(ge)
+            }
+            // Maps: key and value types must fit
+            (Type::Map(wk, wv), Type::Map(gk, gv)) => {
+                wk.fits(gk) && wv.fits(gv)
+            }
+            // Handles with named targets: target type names must match
+            // (or the actual must be a subtype — checked via declared_types)
+            (Type::Handle(wk, Some(wn)), Type::Handle(gk, Some(gn))) => {
+                wk == gk && wn == gn
+            }
+            (Type::Handle(wk, Some(wn)), Type::Handle(gk, None)) => {
+                // Expected @T, actual is bare own/ref — too vague, reject
+                let _ = (wk, gk, wn);
+                false
+            }
+            // Named types: resolve by name equality (subtype resolution
+            // requires declared_types context, done at the call site)
+            (Type::Named(wn), Type::Named(gn)) => wn == gn,
+            (Type::Named(wn), Type::Handle(_, Some(gn))) => wn == gn,
+            (Type::Handle(_, Some(wn)), Type::Named(gn)) => wn == gn,
             _ => self == actual,
         }
     }

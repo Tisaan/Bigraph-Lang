@@ -269,6 +269,60 @@ impl Summary {
         None
     }
 
+    /// v0.2.6 (Issue 6): Reconstruct a full `Type` for a variable from the
+    /// checker's parallel maps (arrays/grows/maps/types/sorts/kinds).
+    /// This is the canonical type representation used at the call-checking
+    /// boundary — the internal maps remain for efficient static analysis,
+    /// but deep structural checks (Issue 1) use this unified `Type`.
+    pub fn reconstruct_type(&self, v: &str) -> Option<Type> {
+        use crate::ast::Type;
+        // Fixed-size array
+        if let Some((elem, len)) = self.arrays.get(v) {
+            let elem_ty = field_sort_to_type(elem);
+            return Some(Type::Array(Box::new(elem_ty), *len));
+        }
+        // Grow array
+        if let Some((elem, shrink)) = self.grows.get(v) {
+            let elem_ty = field_sort_to_type(elem);
+            return Some(Type::Grow(Box::new(elem_ty), *shrink));
+        }
+        // Map
+        if let Some((k, val)) = self.maps.get(v) {
+            let key_ty = field_sort_to_type(k);
+            let val_ty = field_sort_to_type(val);
+            return Some(Type::Map(Box::new(key_ty), Box::new(val_ty)));
+        }
+        // Custom type handle (@T)
+        if let Some(tname) = self.types.get(v) {
+            let kind = self.kinds.get(v).copied().unwrap_or(VarKind::Own);
+            return Some(Type::Handle(kind, Some(tname.clone())));
+        }
+        // Index signature (custom type with [key: K]: V)
+        if let Some((k, val)) = self.index_sigs.get(v) {
+            let key_ty = field_sort_to_type(k);
+            let val_ty = field_sort_to_type(val);
+            return Some(Type::Map(Box::new(key_ty), Box::new(val_ty)));
+        }
+        // Fn value
+        if self.kinds.get(v) == Some(&VarKind::Fn) {
+            return Some(Type::Prim(Sort::Fn));
+        }
+        // Primitive value sort
+        if let Some(s) = self.sorts.get(v) {
+            if *s != Sort::Top {
+                let kind = self.kinds.get(v).copied().unwrap_or(VarKind::Const);
+                if kind == VarKind::Const {
+                    return Some(Type::Prim(*s));
+                }
+            }
+        }
+        // Fall back to kind-only
+        if let Some(k) = self.kinds.get(v) {
+            return Some(Type::from_kind_sort(*k, None));
+        }
+        None
+    }
+
     /// Error for bracket indexing on a custom type without an index signature.
     pub fn no_index_sig_error(&self, program: &Program, v: &str) -> String {
         let tname = self
@@ -677,9 +731,67 @@ impl Summary {
                     }
                 }
                 P::FullType(t) => {
-                    // v0.2.6: full type check — project the Type to (kind, sort)
-                    // and reuse the same validation as P::Kind.
-                    // Sort::Top means "unconstrained" → treat as None.
+                    // v0.2.6 (Issues 1+6): full type check with deep structural
+                    // validation. For structural types (Array, Map, Grow,
+                    // Handle with name, Fn), reconstruct the argument's Type
+                    // from checker state and use Type::fits().
+                    // For primitive types, project to (kind, sort) as before.
+                    let is_structural = matches!(
+                        t,
+                        Type::Array(..) | Type::Map(..) | Type::Grow(..) | Type::Fn(_)
+                            | Type::Handle(_, Some(_)) | Type::Named(_)
+                    );
+
+                    if is_structural {
+                        // Deep structural check for variables
+                        if let Arg::Var(a) = arg {
+                            self.require_assigned(a).map_err(|_| {
+                                format!("{what}: argument '{a}' is never assigned on this path")
+                            })?;
+                            let actual_ty = self.reconstruct_type(a);
+                            match actual_ty {
+                                Some(at) => {
+                                    if !t.fits(&at) {
+                                        return Err(format!(
+                                            "{what}: argument '{a}' has type {}, expected {}",
+                                            at.name(),
+                                            t.name()
+                                        ));
+                                    }
+                                    // Own handles are consumed by the call
+                                    if let Type::Handle(VarKind::Own, _) | Type::Array(..) | Type::Grow(..) | Type::Map(..) | Type::Named(_) = t {
+                                        if self.kinds.get(a) == Some(&VarKind::Own) {
+                                            if self.grade_of_var(a) != 1 || !self.alive.contains(a) {
+                                                return Err(format!(
+                                                    "{what}: argument '{a}' must be a live, unborrowed own handle (grade 1)"
+                                                ));
+                                            }
+                                            self.grades.insert(a.clone(), 0);
+                                            self.alive.remove(a);
+                                            self.types.remove(a);
+                                            self.tags.remove(a);
+                                        }
+                                    }
+                                }
+                                None => {
+                                    // Can't reconstruct type — fall back to kind check
+                                    let have = self.kinds.get(a).copied().ok_or_else(|| {
+                                        format!("{what}: argument '{a}' is never assigned on this path")
+                                    })?;
+                                    let (want_kind, _) = t.kind_and_sort().map_err(|e| format!("{what}: {e}"))?;
+                                    if have != want_kind {
+                                        return Err(format!(
+                                            "{what}: argument '{a}' has kind {have:?}, expected {want_kind:?} for argument #{i}"
+                                        ));
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        // For literals, fall back to kind/sort projection
+                    }
+
+                    // Primitive / fallback: project to (kind, sort)
                     match t.kind_and_sort() {
                         Ok((want_kind, want_sort)) => {
                             let want_sort = want_sort.filter(|s| *s != Sort::Top);
@@ -846,24 +958,87 @@ impl Summary {
                     }
                 }
                 Some(P::FullType(t)) => {
-                    // v0.2.6: full return type — project to (kind, sort)
-                    match t.kind_and_sort() {
-                        Ok((k, s)) => {
-                            let s = s.filter(|sort| *sort != Sort::Top);
-                            if k == VarKind::Own {
-                                self.grades.remove(d);
-                                self.alive.remove(d);
-                                self.types.remove(d);
-                                self.tags.remove(d);
+                    // v0.2.6 (Issues 1+6): full return type — populate the
+                    // structural maps (arrays/grows/maps/types) so downstream
+                    // ops can do deep type checking on the result var.
+                    match t {
+                        Type::Array(elem, n) => {
+                            if let Ok(fs) = elem.to_field_sort() {
+                                self.arrays.insert(d.clone(), (fs, *n));
                             }
-                            if let Some(sort) = s {
-                                self.set_sort(d, sort)?;
-                            } else {
-                                self.sorts.remove(d);
-                            }
-                            k
+                            self.kinds.insert(d.clone(), VarKind::Own);
+                            self.grades.insert(d.clone(), 1);
+                            self.alive.insert(d.clone());
+                            self.sorts.remove(d);
+                            self.lit.remove(d);
+                            self.mark_assigned(d);
+                            return Ok(());
                         }
-                        Err(_) => VarKind::Const,
+                        Type::Grow(elem, shrink) => {
+                            if let Ok(fs) = elem.to_field_sort() {
+                                self.grows.insert(d.clone(), (fs, *shrink));
+                            }
+                            self.kinds.insert(d.clone(), VarKind::Own);
+                            self.grades.insert(d.clone(), 1);
+                            self.alive.insert(d.clone());
+                            self.sorts.remove(d);
+                            self.lit.remove(d);
+                            self.mark_assigned(d);
+                            return Ok(());
+                        }
+                        Type::Map(k, v) => {
+                            if let (Ok(ks), Ok(vs)) = (k.to_field_sort(), v.to_field_sort()) {
+                                self.maps.insert(d.clone(), (ks, vs));
+                            }
+                            self.kinds.insert(d.clone(), VarKind::Own);
+                            self.grades.insert(d.clone(), 1);
+                            self.alive.insert(d.clone());
+                            self.sorts.remove(d);
+                            self.lit.remove(d);
+                            self.mark_assigned(d);
+                            return Ok(());
+                        }
+                        Type::Handle(kind, Some(tname)) => {
+                            self.types.insert(d.clone(), tname.clone());
+                            self.kinds.insert(d.clone(), *kind);
+                            self.grades.insert(d.clone(), if *kind == VarKind::Own { 1 } else { 0 });
+                            self.alive.insert(d.clone());
+                            self.sorts.remove(d);
+                            self.lit.remove(d);
+                            self.mark_assigned(d);
+                            return Ok(());
+                        }
+                        Type::Named(tname) => {
+                            self.types.insert(d.clone(), tname.clone());
+                            self.kinds.insert(d.clone(), VarKind::Own);
+                            self.grades.insert(d.clone(), 1);
+                            self.alive.insert(d.clone());
+                            self.sorts.remove(d);
+                            self.lit.remove(d);
+                            self.mark_assigned(d);
+                            return Ok(());
+                        }
+                        _ => {
+                            // Primitive / Fn / Union: project to (kind, sort)
+                            match t.kind_and_sort() {
+                                Ok((k, s)) => {
+                                    let s = s.filter(|sort| *sort != Sort::Top);
+                                    if k == VarKind::Own {
+                                        self.grades.remove(d);
+                                        self.alive.remove(d);
+                                        self.types.remove(d);
+                                        self.tags.remove(d);
+                                    }
+                                    if let Some(sort) = s {
+                                        self.set_sort(d, sort)?;
+                                    } else {
+                                        self.sorts.remove(d);
+                                    }
+                                    k
+                                }
+                                Err(_) => VarKind::Const,
+                            }
+                        }
                     }
                 }
                 _ => VarKind::Const,
@@ -2608,6 +2783,29 @@ fn elem_sort(fs: &FieldSort) -> Sort {
             Sort::Union(bits)
         }
         FieldSort::Ptr(_) | FieldSort::Array(_, _) | FieldSort::Grow(_, _) => Sort::Top,
+    }
+}
+
+/// v0.2.6 (Issue 6): Convert a `FieldSort` (container element/key sort) to a
+/// full `Type`. This is the reverse of `Type::to_field_sort()`.
+fn field_sort_to_type(fs: &FieldSort) -> Type {
+    match fs {
+        FieldSort::Int => Type::Prim(Sort::Int),
+        FieldSort::Float => Type::Prim(Sort::Float),
+        FieldSort::Str => Type::Prim(Sort::Str),
+        FieldSort::Bool => Type::Prim(Sort::Bool),
+        FieldSort::Sym => Type::Prim(Sort::Sym),
+        FieldSort::Ptr(t) => Type::Handle(VarKind::Own, Some(t.clone())),
+        FieldSort::Array(elem, n) => {
+            Type::Array(Box::new(field_sort_to_type(elem)), *n)
+        }
+        FieldSort::Grow(elem, shrink) => {
+            Type::Grow(Box::new(field_sort_to_type(elem)), *shrink)
+        }
+        FieldSort::Union(ts) => {
+            Type::Union(ts.iter().map(field_sort_to_type).collect())
+        }
+        FieldSort::Fn(sig) => Type::Fn(sig.clone()),
     }
 }
 
