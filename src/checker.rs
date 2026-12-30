@@ -2326,7 +2326,55 @@ fn verify_inv(ctx: &mut Summary, inv: &[InvConstraint], rule: &str, errors: &mut
                     }
                 }
             }
-            _ => {}
+            InvConstraint::Null(v) => {
+                // Check if the var is known to be non-null
+                if ctx.grade_of_var(v) > 0 && ctx.alive.contains(v) {
+                    errors.push(format!(
+                        "rule {rule}: inv: says '{v}:null' but incoming flow has a live value on {v}"
+                    ));
+                }
+            }
+            InvConstraint::NotNull(v) => {
+                // Check if the var is known to be null
+                if ctx.grade_of_var(v) == 0 && !ctx.alive.contains(v) {
+                    // grade 0 means null — but only error if we know it's null
+                    if ctx.kinds.contains_key(v) {
+                        errors.push(format!(
+                            "rule {rule}: inv: says '{v}:notnull' but incoming flow has {v} as null (grade 0)"
+                        ));
+                    }
+                }
+            }
+            InvConstraint::NumBound(v, op, val) => {
+                // Check against known literal value if available
+                if let Some(lit) = ctx.lit.get(v) {
+                    if let (Some(cur), Some(bound)) = (lit.as_num(), val.as_num()) {
+                        let ok = match op {
+                            CmpOp::Lt => cur < bound,
+                            CmpOp::Le => cur <= bound,
+                            CmpOp::Gt => cur > bound,
+                            CmpOp::Ge => cur >= bound,
+                        };
+                        if !ok {
+                            errors.push(format!(
+                                "rule {rule}: inv: says '{v} {op:?} {val:?}' but incoming flow has {v} = {lit:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+            InvConstraint::BoolEq(v, b) => {
+                // Check against known literal value if available
+                if let Some(lit) = ctx.lit.get(v) {
+                    if let Value::Bool(have) = lit {
+                        if have != b {
+                            errors.push(format!(
+                                "rule {rule}: inv: says '{v} == {b}' but incoming flow has {v} = {lit:?}"
+                            ));
+                        }
+                    }
+                }
+            }
         }
     }
 }

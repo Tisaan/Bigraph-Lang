@@ -1147,6 +1147,11 @@ pub enum InvConstraint {
     NotNull(String),
     /// grade of the link target of var: linear (1) or shared (ω)
     Grade(String, Grade),
+    /// v0.2.6: numeric bound from guard, e.g. `x < 4`, `x >= 0`.
+    /// Z3-verifiable arithmetic constraint.
+    NumBound(String, CmpOp, Value),
+    /// v0.2.6: boolean equality from guard, e.g. `flag == true`.
+    BoolEq(String, bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

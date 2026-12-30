@@ -1284,19 +1284,45 @@ fn infer_inv(mut p: Program) -> Program {
             matches!(op, Op::Goto(l, _) if l == &r.name)
         });
         if is_loop {
-            fn collect_null_checks(g: &Guard, nulls: &mut Vec<String>, notnulls: &mut Vec<String>) {
+            fn collect_guard_constraints(
+                g: &Guard,
+                nulls: &mut Vec<String>,
+                notnulls: &mut Vec<String>,
+                num_bounds: &mut Vec<(String, CmpOp, Value)>,
+                bool_eqs: &mut Vec<(String, bool)>,
+            ) {
                 match g {
                     Guard::IsNull(v) => nulls.push(v.clone()),
                     Guard::NotNull(v) => notnulls.push(v.clone()),
+                    Guard::Cmp(v, op, val) => {
+                        if let Some(n) = val.as_num() {
+                            num_bounds.push((v.clone(), *op, val.clone()));
+                        }
+                    }
+                    Guard::Eq(v, Value::Bool(b)) => bool_eqs.push((v.clone(), *b)),
+                    Guard::Ne(v, Value::Bool(b)) => bool_eqs.push((v.clone(), !b)),
                     Guard::And(a, b) => {
-                        collect_null_checks(a, nulls, notnulls);
-                        collect_null_checks(b, nulls, notnulls);
+                        collect_guard_constraints(a, nulls, notnulls, num_bounds, bool_eqs);
+                        collect_guard_constraints(b, nulls, notnulls, num_bounds, bool_eqs);
                     }
                     Guard::Not(inner) => {
                         // Negation flips the check
                         match inner.as_ref() {
                             Guard::IsNull(v) => notnulls.push(v.clone()),
                             Guard::NotNull(v) => nulls.push(v.clone()),
+                            Guard::Cmp(v, op, val) => {
+                                let flipped = match op {
+                                    CmpOp::Lt => CmpOp::Ge,
+                                    CmpOp::Le => CmpOp::Gt,
+                                    CmpOp::Gt => CmpOp::Le,
+                                    CmpOp::Ge => CmpOp::Lt,
+                                };
+                                if let Some(_) = val.as_num() {
+                                    num_bounds.push((v.clone(), flipped, val.clone()));
+                                }
+                            }
+                            Guard::Eq(v, Value::Bool(b)) => bool_eqs.push((v.clone(), !b)),
+                            Guard::Ne(v, Value::Bool(b)) => bool_eqs.push((v.clone(), *b)),
                             _ => {}
                         }
                     }
@@ -1305,7 +1331,15 @@ fn infer_inv(mut p: Program) -> Program {
             }
             let mut nulls = Vec::new();
             let mut notnulls = Vec::new();
-            collect_null_checks(&r.guard, &mut nulls, &mut notnulls);
+            let mut num_bounds = Vec::new();
+            let mut bool_eqs = Vec::new();
+            collect_guard_constraints(
+                &r.guard,
+                &mut nulls,
+                &mut notnulls,
+                &mut num_bounds,
+                &mut bool_eqs,
+            );
             for v in nulls {
                 if !inv.iter().any(|c| matches!(c, InvConstraint::Null(n) if n == &v)) {
                     inv.push(InvConstraint::Null(v));
@@ -1314,6 +1348,16 @@ fn infer_inv(mut p: Program) -> Program {
             for v in notnulls {
                 if !inv.iter().any(|c| matches!(c, InvConstraint::NotNull(n) if n == &v)) {
                     inv.push(InvConstraint::NotNull(v));
+                }
+            }
+            for (v, op, val) in num_bounds {
+                if !inv.iter().any(|c| matches!(c, InvConstraint::NumBound(n, _, _) if n == &v)) {
+                    inv.push(InvConstraint::NumBound(v, op, val));
+                }
+            }
+            for (v, b) in bool_eqs {
+                if !inv.iter().any(|c| matches!(c, InvConstraint::BoolEq(n, _) if n == &v)) {
+                    inv.push(InvConstraint::BoolEq(v, b));
                 }
             }
         }

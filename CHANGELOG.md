@@ -18,9 +18,11 @@ On top of 0.2.5:
   showing variable values that satisfy both guards, with ANSI color coding.
   Example: `rules 'r1' and 'r2' ... counterexample: x = 4.0`.
 - **Simplified SMT-inferred loop invariants**: Loop rules (self-goto) without
-  explicit `inv:` annotations now automatically get `Null`/`NotNull`
-  constraints inferred from guard checks. If the guard tests `x == null`,
-  the inferred invariant includes `x: null`; `x != null` implies `x: notnull`.
+  explicit `inv:` annotations now automatically get constraints inferred from
+  guard checks. If the guard tests `x == null`, the inferred invariant includes
+  `x: null`; `x != null` implies `x: notnull`. Numeric bounds (`x < 4`,
+  `x >= 0`) and boolean equalities (`flag == true`) are also inferred and
+  verified against known literal values in the summary.
 
 ## 0.2.5 — 2026-12-24
 
