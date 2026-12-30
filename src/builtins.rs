@@ -115,7 +115,7 @@ impl Builtin {
 /// call site uniformly (method calls, `call builtin …`, `call *op`).
 /// `ReceiverKey` / `ReceiverElem` / `ReceiverIndex` are resolved from the
 /// container passed as the receiver (argument 0).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ParamType {
     /// Live, unborrowed own handle (grade 1).
     Own,
@@ -142,9 +142,13 @@ pub enum ParamType {
     /// Index of the container at argument 0: `ReceiverKey` for maps and index
     /// signatures, static `int` for fixed/grow arrays.
     ReceiverIndex,
+    /// v0.2.6: full parsed type — preserves @T, [T; n], map[K, V], fn sig
+    /// types, unions, etc. that would be erased by the (VarKind, Option<Sort>)
+    /// projection. Used by FnSig::call_sig() for user-defined functions.
+    FullType(crate::ast::Type),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CallSig {
     pub params: Vec<ParamType>,
     /// Type of the `dst` binding, if the built-in produces a value/handle.

@@ -676,6 +676,92 @@ impl Summary {
                         },
                     }
                 }
+                P::FullType(t) => {
+                    // v0.2.6: full type check — project the Type to (kind, sort)
+                    // and reuse the same validation as P::Kind.
+                    // Sort::Top means "unconstrained" → treat as None.
+                    match t.kind_and_sort() {
+                        Ok((want_kind, want_sort)) => {
+                            let want_sort = want_sort.filter(|s| *s != Sort::Top);
+                            match arg {
+                                Arg::Named(name, _) => {
+                                    return Err(format!("{what}: unresolved named argument '{name}'"));
+                                }
+                                Arg::Expr(_) => {
+                                    return Err(format!("{what}: unresolved expression argument"));
+                                }
+                                Arg::All | Arg::SameAsEntry => {
+                                    return Err(format!(
+                                        "{what}: '*' and '@' are only valid in a goto, not a call"
+                                    ));
+                                }
+                                Arg::Lit(v) => {
+                                    let have = match v {
+                                        Value::Label(_) => VarKind::Label,
+                                        Value::Fn(_) => VarKind::Fn,
+                                        Value::Builtin(_) => VarKind::Builtin,
+                                        _ => VarKind::Const,
+                                    };
+                                    if have != want_kind {
+                                        return Err(format!(
+                                            "{what}: literal {v:?} has kind {:?}, expected {want_kind:?} for argument #{i}",
+                                            have
+                                        ));
+                                    }
+                                    if let Some(w) = want_sort {
+                                        let got = Sort::of_value(v);
+                                        if !sort_fits(w, got) {
+                                            return Err(format!(
+                                                "{what}: literal {v:?} has sort {}, expected {}",
+                                                got.name(),
+                                                w.name()
+                                            ));
+                                        }
+                                    }
+                                }
+                                Arg::Var(a) => {
+                                    self.require_assigned(a).map_err(|_| {
+                                        format!("{what}: argument '{a}' is never assigned on this path")
+                                    })?;
+                                    let have = self.kinds.get(a).copied().ok_or_else(|| {
+                                        format!("{what}: argument '{a}' is never assigned on this path")
+                                    })?;
+                                    if have != want_kind {
+                                        return Err(format!(
+                                            "{what}: argument '{a}' has kind {have:?}, expected {want_kind:?} for argument #{i}"
+                                        ));
+                                    }
+                                    if want_kind == VarKind::Own {
+                                        if self.grade_of_var(a) != 1 || !self.alive.contains(a) {
+                                            return Err(format!(
+                                                "{what}: argument '{a}' must be a live, unborrowed own handle (grade 1)"
+                                            ));
+                                        }
+                                        self.grades.insert(a.clone(), 0);
+                                        self.alive.remove(a);
+                                        self.types.remove(a);
+                                        self.tags.remove(a);
+                                    } else if let Some(w) = want_sort {
+                                        let got = self
+                                            .sorts
+                                            .get(a)
+                                            .copied()
+                                            .or_else(|| self.lit.get(a).map(Sort::of_value))
+                                            .unwrap_or(Sort::Top);
+                                        if !sort_fits(w, got) {
+                                            return Err(format!(
+                                                "{what}: argument '{a}' has static sort {}, expected {}",
+                                                got.name(),
+                                                w.name()
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => return Err(format!("{what}: {e}")),
+                    }
+                }
             }
         }
         // Higher-order callbacks must match the operation's fn signature
@@ -712,15 +798,15 @@ impl Summary {
                     d
                 ));
             }
-            let ret_kind = match sig.ret {
+            let ret_kind = match &sig.ret {
                 Some(P::Kind(k, s)) => {
-                    self.kinds.insert(d.clone(), k);
+                    self.kinds.insert(d.clone(), *k);
                     self.grades.remove(d);
                     self.alive.remove(d);
                     self.types.remove(d);
                     self.tags.remove(d);
                     if let Some(s) = s {
-                        self.set_sort(d, s)?;
+                        self.set_sort(d, *s)?;
                     } else {
                         self.sorts.remove(d);
                     }
@@ -744,7 +830,7 @@ impl Summary {
                 Some(P::Ref) => VarKind::Ref,
                 Some(P::Const(s)) => {
                     if let Some(s) = s {
-                        self.set_sort(d, s)?;
+                        self.set_sort(d, *s)?;
                     }
                     VarKind::Const
                 }
@@ -757,6 +843,27 @@ impl Summary {
                             VarKind::Const
                         }
                         None => VarKind::Const,
+                    }
+                }
+                Some(P::FullType(t)) => {
+                    // v0.2.6: full return type — project to (kind, sort)
+                    match t.kind_and_sort() {
+                        Ok((k, s)) => {
+                            let s = s.filter(|sort| *sort != Sort::Top);
+                            if k == VarKind::Own {
+                                self.grades.remove(d);
+                                self.alive.remove(d);
+                                self.types.remove(d);
+                                self.tags.remove(d);
+                            }
+                            if let Some(sort) = s {
+                                self.set_sort(d, sort)?;
+                            } else {
+                                self.sorts.remove(d);
+                            }
+                            k
+                        }
+                        Err(_) => VarKind::Const,
                     }
                 }
                 _ => VarKind::Const,

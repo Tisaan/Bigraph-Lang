@@ -443,12 +443,27 @@ impl FnSig {
             params: self
                 .params
                 .iter()
-                .map(|(_, k, s)| match k {
-                    VarKind::Own => P::OwnMove,
-                    _ => P::Kind(*k, *s),
+                .enumerate()
+                .map(|(i, (_, k, s))| {
+                    // v0.2.6: use FullType when available (preserves @T, [T; n], etc.)
+                    if let Some(t) = self.param_types.get(i) {
+                        P::FullType(t.clone())
+                    } else {
+                        match k {
+                            VarKind::Own => P::OwnMove,
+                            _ => P::Kind(*k, *s),
+                        }
+                    }
                 })
                 .collect(),
-            ret: self.ret.map(|(k, s)| P::Kind(k, s)),
+            ret: self.ret.map(|(k, s)| {
+                // v0.2.6: use FullType for return when available
+                if let Some(t) = &self.ret_type {
+                    P::FullType(t.clone())
+                } else {
+                    P::Kind(k, s)
+                }
+            }),
         }
     }
 }
