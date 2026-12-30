@@ -365,7 +365,11 @@ fn transfer(program: &Program, effects: &[Op], facts: &mut Facts) -> Transfer {
                         .iter()
                         .filter_map(|a| match a {
                             Arg::Var(v) => Some(v),
-                            Arg::Lit(_) | Arg::Named(..) | Arg::All | Arg::SameAsEntry => None,
+                            Arg::Lit(_)
+                            | Arg::Named(..)
+                            | Arg::Expr(..)
+                            | Arg::All
+                            | Arg::SameAsEntry => None,
                         })
                         .collect();
                     facts.lit.retain(|k, _| keep.contains(k));
@@ -434,7 +438,8 @@ fn transfer(program: &Program, effects: &[Op], facts: &mut Facts) -> Transfer {
             | Op::Drop(v) => {
                 facts.lit.remove(v);
             }
-            Op::ArrayLen { dst, .. }
+            Op::EvalExpr { dst, .. }
+            | Op::ArrayLen { dst, .. }
             | Op::ArrayRead { dst, .. }
             | Op::ArrayFilter { dst, .. }
             | Op::ArrayFind { dst, .. }

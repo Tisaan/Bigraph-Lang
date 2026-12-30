@@ -48,7 +48,10 @@ On top of 0.2.4 (v0.2.4 is frozen):
   may use named arguments `call(f, 1, b = 5)` in any order after positional
   ones. `sugar::resolve_call_args` expands defaults and reorders named args
   into positional form before checking; duplicates, unknown names and missing
-  required parameters are compile errors.
+  required parameters are compile errors. Default values are general
+  expressions (literals, caller-scope vars, arithmetic `+ - * / %`, unary `-`,
+  comparisons, logical `&& || !`, parentheses, `call(f, …)`), evaluated at the
+  call site only when omitted and type-checked against the parameter's sort.
 - **Unified call checking**: `CallSig` / `ParamType` (dependent parameter
   types `ReceiverKey`, `ReceiverElem`, `ReceiverIndex`, plus `Kind` /
   `OwnMove` for user functions) replace per-op checks; `Builtin::sig()` /
@@ -60,7 +63,7 @@ On top of 0.2.4 (v0.2.4 is frozen):
   `bad-map-key.lb`, `bad-map-value.lb`, `bad-custom-index-field.lb`,
   `grow-array.lb`, `grow-array-ptr.lb`, `method-calls.lb`, `link-depth.lb`
   (positive), `bad-grow-only-pop.lb`, `bad-grow-ptr-drop.lb` (negative).
-  175 unit tests + 18-case suite, 71 examples (30 positive exit 0, 41 `bad-*` exit 1).
+  179 unit tests + 18-case suite, 73 examples (32 positive exit 0, 41 `bad-*` exit 1).
   The suite now covers maps, index signatures, Goose grow arrays, stable
   pointer refs, `link`, numeric grades, and static + dynamic negative cases.
 - Docs: Maps section + ops table + example index in the language reference,

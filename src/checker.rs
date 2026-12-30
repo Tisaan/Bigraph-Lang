@@ -362,6 +362,9 @@ impl Summary {
                         Arg::Named(name, _) => {
                             return Err(format!("{what}: unresolved named argument '{name}'"));
                         }
+                        Arg::Expr(_) => {
+                            return Err(format!("{what}: unresolved expression argument"));
+                        }
                         Arg::All | Arg::SameAsEntry => {
                             return Err(format!(
                                 "{what}: '*' and '@' are only valid in a goto, not a call"
@@ -732,6 +735,114 @@ impl Summary {
             _ => {}
         }
         Ok(())
+    }
+    /// Statically type a flat default-value expression (operands are literals
+    /// or already-evaluated vars produced by sugar::lower_expr).
+    fn check_expr(
+        &mut self,
+        _program: &Program,
+        expr: &crate::ast::Expr,
+        what: &str,
+    ) -> Result<Sort, String> {
+        use crate::ast::{BinOp, Expr};
+        let operand = |ctx: &mut Self, e: &Expr| -> Result<Sort, String> {
+            match e {
+                Expr::Lit(v) => Ok(Sort::of_value(v)),
+                Expr::Var(v) => {
+                    ctx.require_assigned(v)?;
+                    Ok(ctx
+                        .sorts
+                        .get(v)
+                        .copied()
+                        .or_else(|| ctx.lit.get(v).map(Sort::of_value))
+                        .unwrap_or(Sort::Top))
+                }
+                _ => Err(format!("{what}: non-flat expression operand")),
+            }
+        };
+        let is_num = |s: Sort| matches!(s, Sort::Int | Sort::Float | Sort::Num);
+        match expr {
+            Expr::Lit(v) => Ok(Sort::of_value(v)),
+            Expr::Var(_) => operand(self, expr),
+            Expr::Neg(a) => {
+                let s = operand(self, a)?;
+                if !is_num(s) {
+                    return Err(format!(
+                        "{what}: unary '-' expects a numeric operand, got {}",
+                        s.name()
+                    ));
+                }
+                Ok(s)
+            }
+            Expr::Not(a) => {
+                let s = operand(self, a)?;
+                if !matches!(s, Sort::Bool | Sort::Int | Sort::Num) {
+                    return Err(format!(
+                        "{what}: '!' expects a bool or numeric operand, got {}",
+                        s.name()
+                    ));
+                }
+                Ok(Sort::Bool)
+            }
+            Expr::Binary(op, a, b) => {
+                let (sa, sb) = (operand(self, a)?, operand(self, b)?);
+                match op {
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                        if !is_num(sa) || !is_num(sb) {
+                            return Err(format!(
+                                "{what}: '{}' expects numeric operands, got {} and {}",
+                                op.symbol(),
+                                sa.name(),
+                                sb.name()
+                            ));
+                        }
+                        Ok(if sa == Sort::Int && sb == Sort::Int {
+                            Sort::Int
+                        } else {
+                            Sort::Num
+                        })
+                    }
+                    BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        if !is_num(sa) || !is_num(sb) {
+                            return Err(format!(
+                                "{what}: '{}' expects numeric operands, got {} and {}",
+                                op.symbol(),
+                                sa.name(),
+                                sb.name()
+                            ));
+                        }
+                        Ok(Sort::Bool)
+                    }
+                    BinOp::Eq | BinOp::Ne => {
+                        if sa != Sort::Top && sb != Sort::Top && sa != sb {
+                            return Err(format!(
+                                "{what}: '{}' operands have different sorts {} and {}",
+                                op.symbol(),
+                                sa.name(),
+                                sb.name()
+                            ));
+                        }
+                        Ok(Sort::Bool)
+                    }
+                    BinOp::And | BinOp::Or => {
+                        if !matches!(sa, Sort::Bool | Sort::Int | Sort::Num)
+                            || !matches!(sb, Sort::Bool | Sort::Int | Sort::Num)
+                        {
+                            return Err(format!(
+                                "{what}: '{}' expects bool/numeric operands, got {} and {}",
+                                op.symbol(),
+                                sa.name(),
+                                sb.name()
+                            ));
+                        }
+                        Ok(Sort::Bool)
+                    }
+                }
+            }
+            Expr::Call { .. } => Err(format!(
+                "{what}: calls in default expressions must be lowered to Op::Call"
+            )),
+        }
     }
 }
 
@@ -1474,7 +1585,7 @@ fn project_goto(ctx: &Summary, args: &[Arg]) -> Summary {
         .iter()
         .filter_map(|a| match a {
             Arg::Var(v) => Some(v),
-            Arg::Lit(_) | Arg::Named(..) | Arg::All | Arg::SameAsEntry => None,
+            Arg::Lit(_) | Arg::Named(..) | Arg::Expr(..) | Arg::All | Arg::SameAsEntry => None,
         })
         .collect();
     let mut out = Summary::default();
@@ -2238,6 +2349,17 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
         )?;
     }
     match op {
+        Op::EvalExpr { dst, expr } => {
+            let sort = ctx.check_expr(program, expr, &format!("expr -> {dst}"))?;
+            let n = ctx.var_num(dst, VarKind::Const);
+            ctx.kinds.insert(dst.clone(), VarKind::Const);
+            ctx.set_sort(dst, sort)?;
+            ctx.grades.insert(dst.clone(), 0);
+            ctx.lit.remove(dst);
+            ctx.mark_assigned(dst);
+            let _ = n;
+            Ok(())
+        }
         // §9.10: `var x: T` — declare without assigning. The var enters the
         // scope with the declared kind/sort but stays in `unassigned` until
         // some assigning op runs. Re-declaring the same var in the same rule
@@ -2267,7 +2389,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             let cross = program.scope_owner(target) != program.scope_owner(label);
             for a in args {
                 match a {
-                    Arg::Lit(_) | Arg::Named(..) => {
+                    Arg::Lit(_) | Arg::Named(..) | Arg::Expr(..) => {
                         return Err("goto args must be variables, not literals (§9.7)".into());
                     }
                     Arg::Var(v) => {
@@ -6572,6 +6694,45 @@ state 'start {
         assert!(
             err.iter()
                 .any(|e| e.contains("positional argument cannot follow")),
+            "got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn expression_defaults_type_check() {
+        check_src(
+            r#"fn base(x: int) -> int { r = x; r += 1; ret r }
+fn f(a: int = 1 + 2 * 3, b: int = call(base, 4), c: bool = (2 < 3) && !(1 == 2)) -> int {
+  r = a; r += b; ret r
+}
+state 'start {
+  rule start {
+    x = call(f);
+    y = call(f, 10, b = call(base, 9));
+    acc = x; acc += y;
+    goto(end, acc)
+  }
+}
+"#,
+        )
+        .expect("expression defaults must check");
+    }
+
+    #[test]
+    fn expression_default_sort_mismatch_is_rejected() {
+        let err = check_src(
+            r#"fn bad(x: int = 1 + true) -> int { ret x }
+state 'start {
+  rule start {
+    v = call(bad);
+    goto(end, v)
+  }
+}
+"#,
+        )
+        .expect_err("int + bool default must be rejected");
+        assert!(
+            err.iter().any(|e| e.contains("expects numeric operands")),
             "got: {err:?}"
         );
     }

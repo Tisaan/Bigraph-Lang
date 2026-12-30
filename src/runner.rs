@@ -1151,6 +1151,11 @@ impl Runner {
         next_pc: &mut (u32, usize),
     ) -> Result<(), String> {
         match op {
+            Ins::EvalExpr(v, expr) => {
+                let val = self.eval_expr(expr)?;
+                let n = self.var_num(*v);
+                self.heap.set_value(n, val);
+            }
             Ins::Goto(l, args) => *next_pc = self.enter_state(*l, args)?,
             Ins::GotoVar(x) => {
                 let n = self.var_num(*x);
@@ -1968,6 +1973,118 @@ impl Runner {
             }
         }
         Ok(())
+    }
+    /// Evaluate a flat default-value expression at the call site.
+    fn eval_expr(&mut self, expr: &crate::ast::Expr) -> Result<Value, String> {
+        use crate::ast::{BinOp, Expr};
+        let operand = |r: &mut Self, e: &Expr| -> Result<Value, String> {
+            match e {
+                Expr::Lit(v) => Ok(v.clone()),
+                Expr::Var(v) => {
+                    let n = r.var_num(crate::sym::intern(v));
+                    r.heap
+                        .get_value(n)
+                        .cloned()
+                        .ok_or_else(|| format!("expression operand '{v}' has no value"))
+                }
+                _ => Err("non-flat expression operand".into()),
+            }
+        };
+        let num = |v: &Value| -> Option<f64> {
+            match v {
+                Value::Int(i) => Some(*i as f64),
+                Value::Float(f) => Some(*f),
+                _ => None,
+            }
+        };
+        let truthy = |v: &Value| -> bool {
+            match v {
+                Value::Bool(b) => *b,
+                Value::Int(i) => *i != 0,
+                Value::Float(f) => *f != 0.0,
+                _ => false,
+            }
+        };
+        Ok(match expr {
+            Expr::Lit(v) => v.clone(),
+            Expr::Var(_) => operand(self, expr)?,
+            Expr::Neg(a) => {
+                let v = operand(self, a)?;
+                match v {
+                    Value::Int(i) => Value::Int(-i),
+                    Value::Float(f) => Value::Float(-f),
+                    _ => return Err(format!("unary '-' expects a number, got {v:?}")),
+                }
+            }
+            Expr::Not(a) => Value::Bool(!truthy(&operand(self, a)?)),
+            Expr::Binary(op, a, b) => {
+                let (va, vb) = (operand(self, a)?, operand(self, b)?);
+                match op {
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                        match (&va, &vb, op) {
+                            (Value::Int(x), Value::Int(y), _) => {
+                                let (x, y) = (*x, *y);
+                                match op {
+                                    BinOp::Add => Value::Int(x.wrapping_add(y)),
+                                    BinOp::Sub => Value::Int(x.wrapping_sub(y)),
+                                    BinOp::Mul => Value::Int(x.wrapping_mul(y)),
+                                    BinOp::Div if y != 0 => Value::Int(x / y),
+                                    BinOp::Mod if y != 0 => Value::Int(x % y),
+                                    _ => {
+                                        return Err(format!(
+                                            "'{}' with invalid/zero divisor",
+                                            op.symbol()
+                                        ));
+                                    }
+                                }
+                            }
+                            _ => {
+                                let (x, y) = (num(&va), num(&vb));
+                                match (x, y, op) {
+                                    (Some(x), Some(y), BinOp::Add) => Value::Float(x + y),
+                                    (Some(x), Some(y), BinOp::Sub) => Value::Float(x - y),
+                                    (Some(x), Some(y), BinOp::Mul) => Value::Float(x * y),
+                                    (Some(x), Some(y), BinOp::Div) if y != 0.0 => {
+                                        Value::Float(x / y)
+                                    }
+                                    (Some(x), Some(y), BinOp::Mod) if y != 0.0 => {
+                                        Value::Float(x % y)
+                                    }
+                                    _ => {
+                                        return Err(format!(
+                                            "'{}' expects numbers, got {va:?} and {vb:?}",
+                                            op.symbol()
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    BinOp::Eq => Value::Bool(va == vb),
+                    BinOp::Ne => Value::Bool(va != vb),
+                    BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => match (num(&va), num(&vb)) {
+                        (Some(x), Some(y)) => Value::Bool(match op {
+                            BinOp::Lt => x < y,
+                            BinOp::Le => x <= y,
+                            BinOp::Gt => x > y,
+                            BinOp::Ge => x >= y,
+                            _ => unreachable!(),
+                        }),
+                        _ => {
+                            return Err(format!(
+                                "'{}' expects numbers, got {va:?} and {vb:?}",
+                                op.symbol()
+                            ));
+                        }
+                    },
+                    BinOp::And => Value::Bool(truthy(&va) && truthy(&vb)),
+                    BinOp::Or => Value::Bool(truthy(&va) || truthy(&vb)),
+                }
+            }
+            Expr::Call { .. } => {
+                return Err("calls in default expressions must be lowered to Op::Call".into());
+            }
+        })
     }
 }
 
@@ -3156,5 +3273,26 @@ state 'check {
 "#,
         );
         assert_eq!(acc, Value::Int(7));
+    }
+
+    #[test]
+    fn expression_defaults_evaluate_at_call_site() {
+        let acc = run_acc(
+            r#"fn base(x: int) -> int { r = x; r += 1; ret r }
+fn calc(a: int = 1 + 2 * 3, b: int = call(base, 4), c: int = -(1 + 2) + 4) -> int {
+  r = a; r += b; r += c; ret r
+}
+state 'start {
+  rule start {
+    x = call(calc);                          // 7 + 5 + 1 = 13
+    y = call(calc, 10);                      // 10 + 5 + 1 = 16
+    z = call(calc, 10, b = call(base, 9));   // 10 + 10 + 1 = 21
+    acc = x; acc += y; acc += z;             // 50
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(50));
     }
 }

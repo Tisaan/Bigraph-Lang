@@ -447,7 +447,9 @@ See `examples/custom-index.lb`. Goose-style arrays `int[>..]` / `int[>..<]` with
 `x`'s object to `y`'s; `link(x, y, 2)` bounds the path to 2 hops, and
 `link(x, y, 0)` asks whether such edges form a path of ≥ 0 hops. Functions can give parameters defaults
 (`fn f(a: int, b: int = 2)`) and be called with named arguments
-(`call(f, 1, b = 5)`) — see `examples/fn-defaults.lb`.
+(`call(f, 1, b = 5)`); defaults can be full expressions
+(`fn f(a: int = 1 + 2 * 3, b: int = call(base, 4))`) — see
+`examples/fn-defaults.lb` and `examples/fn-expr-defaults.lb`.
 
 ## Step 10 — subtyping
 

@@ -729,8 +729,168 @@ impl Parser {
         Ok(Op::Match { scrutinee, arms })
     }
 
-    /// `fn name(p1: T, …) -> R { ops }` — a function with its own typed body,
-    /// independent of rule labels.
+    // ---- expression grammar for default parameter values (v0.2.5) ----
+    // Precedence (low to high): ||, &&, == != < <= > >=, + -, * / %, unary - !,
+    // primary (literals, vars, call(f, …), parenthesized expressions).
+
+    fn parse_expr(&mut self) -> PResult<crate::ast::Expr> {
+        use crate::ast::{BinOp, Expr};
+        let mut lhs = self.parse_expr_and()?;
+        while matches!(self.peek(), Tok::Punct('|'))
+            && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct('|')))
+        {
+            self.next();
+            self.next();
+            let rhs = self.parse_expr_and()?;
+            lhs = Expr::Binary(BinOp::Or, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_expr_and(&mut self) -> PResult<crate::ast::Expr> {
+        use crate::ast::{BinOp, Expr};
+        let mut lhs = self.parse_expr_cmp()?;
+        while matches!(self.peek(), Tok::Punct('&')) {
+            self.next();
+            let rhs = self.parse_expr_cmp()?;
+            lhs = Expr::Binary(BinOp::And, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_expr_cmp(&mut self) -> PResult<crate::ast::Expr> {
+        use crate::ast::{BinOp, Expr};
+        let mut lhs = self.parse_expr_add()?;
+        loop {
+            let op = match self.peek() {
+                Tok::Punct('Q') => BinOp::Eq,
+                Tok::Punct('N') => BinOp::Ne,
+                Tok::Punct('<') => BinOp::Lt,
+                Tok::Punct('L') => BinOp::Le,
+                Tok::Punct('>') => BinOp::Gt,
+                Tok::Punct('G') => BinOp::Ge,
+                _ => break,
+            };
+            self.next();
+            let rhs = self.parse_expr_add()?;
+            lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_expr_add(&mut self) -> PResult<crate::ast::Expr> {
+        use crate::ast::{BinOp, Expr};
+        let mut lhs = self.parse_expr_mul()?;
+        loop {
+            let op = match self.peek() {
+                Tok::Punct('+') => BinOp::Add,
+                Tok::Punct('-') => BinOp::Sub,
+                _ => break,
+            };
+            self.next();
+            let rhs = self.parse_expr_mul()?;
+            lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_expr_mul(&mut self) -> PResult<crate::ast::Expr> {
+        use crate::ast::{BinOp, Expr};
+        let mut lhs = self.parse_expr_unary()?;
+        loop {
+            let op = match self.peek() {
+                Tok::Punct('*') => BinOp::Mul,
+                Tok::Punct('/') => BinOp::Div,
+                Tok::Punct('%') => BinOp::Mod,
+                _ => break,
+            };
+            self.next();
+            let rhs = self.parse_expr_unary()?;
+            lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_expr_unary(&mut self) -> PResult<crate::ast::Expr> {
+        use crate::ast::Expr;
+        match self.peek() {
+            Tok::Punct('-') => {
+                self.next();
+                Ok(Expr::Neg(Box::new(self.parse_expr_unary()?)))
+            }
+            Tok::Punct('!') => {
+                self.next();
+                Ok(Expr::Not(Box::new(self.parse_expr_unary()?)))
+            }
+            _ => self.parse_expr_atom(),
+        }
+    }
+
+    fn parse_expr_atom(&mut self) -> PResult<crate::ast::Expr> {
+        use crate::ast::Expr;
+        let loc = self.loc();
+        match self.peek().clone() {
+            Tok::Punct('(') => {
+                self.next();
+                let e = self.parse_expr()?;
+                self.eat_punct(')')?;
+                Ok(e)
+            }
+            Tok::Kw("call") => {
+                self.next();
+                let parenthesised = matches!(self.peek(), Tok::Punct('('));
+                if parenthesised {
+                    self.next();
+                }
+                let name = self.ident()?;
+                if name == "builtin" {
+                    return Err(self.err_at(
+                        &loc,
+                        "builtin calls are not allowed inside default expressions".to_string(),
+                    ));
+                }
+                let mut args = Vec::new();
+                if matches!(self.peek(), Tok::Punct(',')) {
+                    self.next();
+                }
+                if !matches!(self.peek(), Tok::Punct(')')) {
+                    loop {
+                        args.push(self.parse_expr()?);
+                        if matches!(self.peek(), Tok::Punct(',')) {
+                            self.next();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if parenthesised {
+                    self.eat_punct(')')?;
+                }
+                Ok(Expr::Call { name, args })
+            }
+            Tok::Int(_)
+            | Tok::Float(_)
+            | Tok::Str(_)
+            | Tok::Bool(_)
+            | Tok::Sym(_)
+            | Tok::Label(_)
+            | Tok::Kw("null")
+            | Tok::Kw("fn")
+            | Tok::Kw("builtin") => Ok(Expr::Lit(self.parse_value()?)),
+            Tok::Ident(v) => {
+                self.next();
+                Ok(Expr::Var(v))
+            }
+            t => Err(self.err_at(
+                &loc,
+                format!(
+                    "expected an expression in default value, got {}",
+                    tok_desc(&t)
+                ),
+            )),
+        }
+    }
+
     fn parse_fn_decl(&mut self) -> PResult<FnDecl> {
         self.eat_kw("fn")?;
         let name = self.ident()?;
@@ -743,7 +903,7 @@ impl Parser {
         }
         self.eat_punct('(')?;
         let mut params = Vec::new();
-        let mut defaults: Vec<Option<Value>> = Vec::new();
+        let mut defaults: Vec<Option<crate::ast::Expr>> = Vec::new();
         let mut param_types = Vec::new();
         if !matches!(self.peek(), Tok::Punct(')')) {
             loop {
@@ -752,7 +912,7 @@ impl Parser {
                 let (typ, kind, sort) = self.parse_type_as_kind_sort()?;
                 let default = if matches!(self.peek(), Tok::Punct('=')) {
                     self.next();
-                    Some(self.parse_value()?)
+                    Some(self.parse_expr()?)
                 } else {
                     None
                 };
@@ -964,6 +1124,9 @@ impl Parser {
     }
 
     fn parse_arg(&mut self) -> PResult<Arg> {
+        if matches!(self.peek(), Tok::Kw("call")) {
+            return Ok(Arg::Expr(Box::new(self.parse_expr()?)));
+        }
         if matches!(self.peek(), Tok::Ident(_))
             && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct('=')))
         {
@@ -2959,7 +3122,11 @@ state 'start {
         .expect("default params and named args must parse");
         assert_eq!(
             p.fns[0].sig.defaults,
-            vec![None, Some(Value::Int(2)), Some(Value::Int(3))]
+            vec![
+                None,
+                Some(crate::ast::Expr::Lit(Value::Int(2))),
+                Some(crate::ast::Expr::Lit(Value::Int(3)))
+            ]
         );
         assert!(matches!(
             p.rules[0].effect[0],
@@ -2974,5 +3141,23 @@ state 'start { rule start { goto(end) } }
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn expression_defaults_parse_with_precedence() {
+        let p = parse(
+            r#"fn base(x: int) -> int { ret x }
+fn f(a: int = 1 + 2 * 3, b: bool = !(2 < 3) || (1 == 1 && 2 != 3), c: int = call(base, 4)) -> int { ret a }
+state 'start {
+  rule start {
+    x = call(f, c = call(base, 9));
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect("expression defaults must parse");
+        assert_eq!(p.fns[1].sig.defaults.len(), 3);
+        assert!(format!("{:?}", p.fns[1].sig.defaults[0]).contains("Binary(Add"));
     }
 }

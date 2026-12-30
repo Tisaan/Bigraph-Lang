@@ -146,7 +146,7 @@ pub struct Heap {
     pub values: HashMap<Name, Value>,
     /// D-sorted values held in object fields ((obj id, interned field id) -> value)
     pub field_values: HashMap<(Name, u32), Value>,
-    next_name: Name,
+    pub next_name: Name,
 }
 
 impl Default for Heap {

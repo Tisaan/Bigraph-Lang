@@ -1,0 +1,26 @@
+// POSITIVE (v0.2.5): default parameter values may be full expressions —
+// literals, vars in the caller's scope, arithmetic (+ - * / %, unary -),
+// comparisons, logical ops (&& || !), parentheses, and calls to declared fns.
+// Default expressions are evaluated at the call site only when the argument
+// is omitted.
+
+fn base(x: int) -> int { r = x; r += 1; ret r }
+
+fn calc(
+  a: int = 1 + 2 * 3,
+  b: int = call(base, 4),
+  c: int = -(1 + 2) + 4,
+  ok: bool = (2 < 3) && !(1 == 2)
+) -> int {
+  r = a; r += b; r += c; ret r
+}
+
+state 'start {
+  rule start {
+    x = call(calc);                          // 7 + 5 + 1 = 13
+    y = call(calc, 10);                      // 10 + 5 + 1 = 16
+    z = call(calc, 10, b = call(base, 9));   // 10 + 10 + 1 = 21
+    acc = x; acc += y; acc += z;             // 50
+    goto(end, acc)
+  }
+}

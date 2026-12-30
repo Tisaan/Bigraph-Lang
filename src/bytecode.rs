@@ -28,6 +28,8 @@ use std::collections::HashMap;
 /// the target's interned label id (the runner keeps a logical pc).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ins {
+    /// Evaluate a default-value expression into a const var.
+    EvalExpr(u32, crate::ast::Expr),
     /// target label id + entry-interface args (§9.7)
     Goto(u32, Vec<ArgI>),
     GotoVar(u32), // goto *x — label held in var (sym id)
@@ -243,7 +245,7 @@ fn lower_arg(a: &Arg, low: &mut Lower) -> ArgI {
     match a {
         Arg::Var(v) => ArgI::Var(low.var(v)),
         Arg::Lit(v) => ArgI::Lit(v.clone()),
-        Arg::Named(..) | Arg::All => ArgI::All,
+        Arg::Named(..) | Arg::Expr(..) | Arg::All => ArgI::All,
         Arg::SameAsEntry => ArgI::SameAsEntry,
     }
 }
@@ -262,7 +264,7 @@ fn lower_args(args: &[Arg], low: &mut Lower) -> Vec<ArgI> {
         .map(|a| match a {
             Arg::Var(v) => ArgI::Var(low.var(v)),
             Arg::Lit(v) => ArgI::Lit(v.clone()),
-            Arg::Named(..) | Arg::All => ArgI::All,
+            Arg::Named(..) | Arg::Expr(..) | Arg::All => ArgI::All,
             Arg::SameAsEntry => ArgI::SameAsEntry,
         })
         .collect()
@@ -270,6 +272,7 @@ fn lower_args(args: &[Arg], low: &mut Lower) -> Vec<ArgI> {
 
 fn lower_op(op: &Op, low: &mut Lower) -> Ins {
     match op {
+        Op::EvalExpr { dst, expr } => Ins::EvalExpr(low.var(dst), expr.clone()),
         Op::Goto(l, args) => Ins::Goto(low.lbl(l), lower_args(args, low)),
         Op::GotoVar(x) => Ins::GotoVar(low.var(x)),
         Op::Call { name, args, dst } => Ins::Call {
@@ -279,7 +282,7 @@ fn lower_op(op: &Op, low: &mut Lower) -> Ins {
                 .map(|a| match a {
                     Arg::Var(v) => ArgI::Var(low.var(v)),
                     Arg::Lit(v) => ArgI::Lit(v.clone()),
-                    Arg::Named(..) | Arg::All => ArgI::All,
+                    Arg::Named(..) | Arg::Expr(..) | Arg::All => ArgI::All,
                     Arg::SameAsEntry => ArgI::SameAsEntry,
                 })
                 .collect(),
@@ -292,7 +295,7 @@ fn lower_op(op: &Op, low: &mut Lower) -> Ins {
                 .map(|a| match a {
                     Arg::Var(v) => ArgI::Var(low.var(v)),
                     Arg::Lit(v) => ArgI::Lit(v.clone()),
-                    Arg::Named(..) | Arg::All => ArgI::All,
+                    Arg::Named(..) | Arg::Expr(..) | Arg::All => ArgI::All,
                     Arg::SameAsEntry => ArgI::SameAsEntry,
                 })
                 .collect(),
@@ -465,6 +468,10 @@ pub fn lower_op_shim(op: &Op) -> Ins {
 /// error messages and `LB_TRACE` print exactly like the AST-level runner.
 pub fn op_to_ast(i: &Ins) -> Op {
     match i {
+        Ins::EvalExpr(v, expr) => Op::EvalExpr {
+            dst: sym::name(*v),
+            expr: expr.clone(),
+        },
         Ins::Goto(l, args) => Op::Goto(
             sym::name(*l),
             args.iter()

@@ -123,9 +123,9 @@ pub struct PathUse {
 pub struct FnSig {
     /// parameter name, kind and (for value parameters) static sort
     pub params: Vec<(String, VarKind, Option<Sort>)>,
-    /// Optional default literal values, parallel to `params` (v0.2.5).
+    /// Optional default expressions, parallel to `params` (v0.2.5).
     /// A parameter with a default is optional at call sites.
-    pub defaults: Vec<Option<Value>>,
+    pub defaults: Vec<Option<Expr>>,
     pub ret: Option<(VarKind, Option<Sort>)>,
 }
 
@@ -888,6 +888,8 @@ pub enum Arg {
     Lit(Value),
     /// Named argument `name = value` at a call site (resolved by desugaring).
     Named(String, Box<Arg>),
+    /// Expression argument (e.g. `call(base, 9)`) lowered by desugaring.
+    Expr(Box<Expr>),
     All,
     SameAsEntry,
 }
@@ -953,8 +955,63 @@ pub enum Grade {
     Num(u32),
 }
 
+/// Expression used in optional parameter defaults (v0.2.5). Evaluated at
+/// each call site when the corresponding argument is omitted.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    Lit(Value),
+    Var(String),
+    Call { name: String, args: Vec<Expr> },
+    Neg(Box<Expr>),
+    Not(Box<Expr>),
+    Binary(BinOp, Box<Expr>, Box<Expr>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+impl BinOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            BinOp::Add => "+",
+            BinOp::Sub => "-",
+            BinOp::Mul => "*",
+            BinOp::Div => "/",
+            BinOp::Mod => "%",
+            BinOp::Eq => "==",
+            BinOp::Ne => "!=",
+            BinOp::Lt => "<",
+            BinOp::Le => "<=",
+            BinOp::Gt => ">",
+            BinOp::Ge => ">=",
+            BinOp::And => "&&",
+            BinOp::Or => "||",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {
+    /// Evaluate an expression into `dst` (used to materialise non-literal
+    /// default parameter values at a call site).
+    EvalExpr {
+        dst: String,
+        expr: Expr,
+    },
     /// `goto('label)` or `goto('label, x, y, …)` — jump to a state. The
     /// optional argument list is the target's **entry interface**: those
     /// variables are moved/copied into the target state's scope (own handles

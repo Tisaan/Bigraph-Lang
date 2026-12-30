@@ -1,0 +1,11 @@
+// NEGATIVE (compile-time, v0.2.5): a default expression must match the
+// parameter's sort — '+' expects numeric operands, got int and bool.
+
+fn bad(x: int = 1 + true) -> int { ret x }
+
+state 'start {
+  rule start {
+    v = call(bad);
+    goto(end, v)
+  }
+}

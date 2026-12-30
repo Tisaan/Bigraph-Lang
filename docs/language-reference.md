@@ -363,11 +363,18 @@ z = call(f, c = 30, b = 20, a = 10);     // all named, any order
 
 Named arguments must come after positional ones; passing a parameter twice
 (positionally and by name, or twice by name), an unknown parameter name, or
-omitting a required parameter is a compile error. Defaults are literal values
-matching the parameter's sort, checked by the unified call checker
-(`Summary::check_call`). `sugar::resolve_call_args` expands defaults and
-reorders named arguments into positional form before checking, so all later
-stages are unchanged.
+omitting a required parameter is a compile error.
+
+Default values are **general expressions** evaluated at the call site only
+when the argument is omitted: literals, variables from the caller's scope,
+arithmetic (`+ - * / %`, unary `-`), comparisons (`== != < <= > >=`), logical
+ops (`&& || !`), parentheses, and calls to declared functions (`call(f, …)`).
+Standard precedence applies (`||` < `&&` < comparisons < `+ -` < `* / %` <
+unary). Expression arguments (`b = call(base, 9)`) are also allowed at call
+sites. Default expressions are type-checked against their parameter's sort by
+`Summary::check_expr`; `sugar::resolve_call_args` lowers them into `EvalExpr`
+and `Op::Call` instructions inserted immediately before the call, so all later
+stages see plain positional arguments.
 
 ### Builtins as member methods (v0.2.5)
 
@@ -722,6 +729,8 @@ enough even when the body handles `own` values and the loop is followed by
 | `examples/fn-defaults.lb` | **v0.2.5 fn defaults & named args**: `call(f)`, `call(f, 10, b = 20)`, all-named calls; acc = 115 |
 | `examples/bad-fn-default-order.lb` | **parse error (v0.2.5)**: required parameter after a defaulted parameter |
 | `examples/bad-fn-named-arg.lb` | **rejected statically (v0.2.5)**: unknown named parameter `nope` |
+| `examples/fn-expr-defaults.lb` | **v0.2.5 expression defaults**: arithmetic, unary `-`, logical, calls in defaults & named args; acc = 50 |
+| `examples/bad-fn-expr-default.lb` | **rejected statically (v0.2.5)**: `1 + true` in an `int` default |
 | `examples/custom-index.lb` | **v0.2.5 index signatures**: `type Box = { next: @Box, [key: 'sym]: int }` — `b['val]` reads/writes index-signature entries (not named fields); `StrBox` with `[key: string]: int`; acc = 11 |
 | `examples/bad-drop-borrow.lb` | **rejected**: drop with live borrow (static + runtime) |
 | `examples/bad-double-drop.lb` | **rejected**: double free (static + runtime) |

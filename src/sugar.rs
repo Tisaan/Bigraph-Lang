@@ -677,8 +677,33 @@ fn parse_array_desc(s: &str) -> Option<crate::ast::FieldSort> {
 /// Resolve named arguments and default parameter values for calls to declared
 /// functions. Rewrites `Op::Call { args }` into fully positional arguments so
 /// the checker, bytecode lowerer and runner need no changes.
+fn arg_to_expr(a: &Arg) -> crate::ast::Expr {
+    match a {
+        Arg::Lit(v) => crate::ast::Expr::Lit(v.clone()),
+        Arg::Var(v) => crate::ast::Expr::Var(v.clone()),
+        _ => crate::ast::Expr::Lit(crate::ast::Value::Null),
+    }
+}
+
+fn arg_from_expr(e: crate::ast::Expr) -> Arg {
+    match e {
+        crate::ast::Expr::Lit(v) => Arg::Lit(v),
+        crate::ast::Expr::Var(v) => Arg::Var(v),
+        other => Arg::Expr(Box::new(other)),
+    }
+}
+
 fn resolve_call_args(p: &mut Program) {
     use std::collections::HashMap;
+    struct Ctx {
+        ctr: u32,
+    }
+    impl Ctx {
+        fn fresh(&mut self) -> String {
+            self.ctr += 1;
+            format!("__def{}", self.ctr)
+        }
+    }
     let sigs: HashMap<String, crate::ast::FnSig> = p
         .fns
         .iter()
@@ -686,11 +711,68 @@ fn resolve_call_args(p: &mut Program) {
         .collect();
     let mut errors = Vec::new();
 
+    /// Lower a possibly nested default expression into flat `EvalExpr` ops
+    /// (each operand is a literal or variable) and return the final flat expr.
+    fn lower_expr(expr: crate::ast::Expr, pre: &mut Vec<Op>, ctx: &mut Ctx) -> crate::ast::Expr {
+        use crate::ast::Expr;
+        match expr {
+            Expr::Lit(v) => Expr::Lit(v),
+            Expr::Var(v) => Expr::Var(v),
+            Expr::Neg(inner) => {
+                let flat = lower_expr(*inner, pre, ctx);
+                let tmp = ctx.fresh();
+                pre.push(Op::EvalExpr {
+                    dst: tmp.clone(),
+                    expr: Expr::Neg(Box::new(flat)),
+                });
+                Expr::Var(tmp)
+            }
+            Expr::Not(inner) => {
+                let flat = lower_expr(*inner, pre, ctx);
+                let tmp = ctx.fresh();
+                pre.push(Op::EvalExpr {
+                    dst: tmp.clone(),
+                    expr: Expr::Not(Box::new(flat)),
+                });
+                Expr::Var(tmp)
+            }
+            Expr::Binary(op, l, r) => {
+                let lf = lower_expr(*l, pre, ctx);
+                let rf = lower_expr(*r, pre, ctx);
+                let tmp = ctx.fresh();
+                pre.push(Op::EvalExpr {
+                    dst: tmp.clone(),
+                    expr: Expr::Binary(op, Box::new(lf), Box::new(rf)),
+                });
+                Expr::Var(tmp)
+            }
+            Expr::Call { name, args } => {
+                let flat_args: Vec<Arg> = args
+                    .into_iter()
+                    .map(|a| match lower_expr(a, pre, ctx) {
+                        Expr::Lit(v) => Arg::Lit(v),
+                        Expr::Var(v) => Arg::Var(v),
+                        _ => unreachable!("lower_expr returns flat expressions"),
+                    })
+                    .collect();
+                let tmp = ctx.fresh();
+                // A real Op::Call runs through normal call/ret control flow.
+                pre.push(Op::Call {
+                    name,
+                    args: flat_args,
+                    dst: Some(tmp.clone()),
+                });
+                Expr::Var(tmp)
+            }
+        }
+    }
     fn resolve_args(
         sig: &crate::ast::FnSig,
         args: &[Arg],
         what: &str,
         errors: &mut Vec<String>,
+        pre: &mut Vec<Op>,
+        ctx: &mut Ctx,
     ) -> Option<Vec<Arg>> {
         let mut positional: Vec<Arg> = Vec::new();
         let mut named: HashMap<String, Arg> = HashMap::new();
@@ -700,7 +782,11 @@ fn resolve_call_args(p: &mut Program) {
             match a {
                 Arg::Named(n, v) => {
                     seen_named = true;
-                    if named.insert(n.clone(), (**v).clone()).is_some() {
+                    let v = match v.as_ref() {
+                        Arg::Expr(e) => lower_expr((**e).clone(), pre, ctx),
+                        other => arg_to_expr(other),
+                    };
+                    if named.insert(n.clone(), arg_from_expr(v)).is_some() {
                         errors.push(format!("{what}: named argument '{n}' given twice"));
                         bad = true;
                     }
@@ -712,7 +798,11 @@ fn resolve_call_args(p: &mut Program) {
                         ));
                         bad = true;
                     }
-                    positional.push(other.clone());
+                    let flat = match other {
+                        Arg::Expr(e) => lower_expr((**e).clone(), pre, ctx),
+                        _ => arg_to_expr(other),
+                    };
+                    positional.push(arg_from_expr(flat));
                 }
             }
         }
@@ -737,7 +827,25 @@ fn resolve_call_args(p: &mut Program) {
             } else if let Some(v) = named.remove(pname) {
                 out.push(v);
             } else if let Some(Some(def)) = sig.defaults.get(i) {
-                out.push(Arg::Lit(def.clone()));
+                match def {
+                    crate::ast::Expr::Lit(v) => out.push(Arg::Lit(v.clone())),
+                    crate::ast::Expr::Var(v) => out.push(Arg::Var(v.clone())),
+                    other => {
+                        let flat = lower_expr(other.clone(), pre, ctx);
+                        match flat {
+                            crate::ast::Expr::Lit(v) => out.push(Arg::Lit(v)),
+                            crate::ast::Expr::Var(v) => out.push(Arg::Var(v)),
+                            e => {
+                                let tmp = ctx.fresh();
+                                pre.push(Op::EvalExpr {
+                                    dst: tmp.clone(),
+                                    expr: e,
+                                });
+                                out.push(Arg::Var(tmp));
+                            }
+                        }
+                    }
+                }
             } else {
                 errors.push(format!("{what}: missing required parameter '{pname}'"));
                 bad = true;
@@ -751,16 +859,20 @@ fn resolve_call_args(p: &mut Program) {
     }
 
     fn visit_ops(
-        ops: &mut [Op],
+        ops: &mut Vec<Op>,
         sigs: &HashMap<String, crate::ast::FnSig>,
         errors: &mut Vec<String>,
+        ctx: &mut Ctx,
     ) {
-        for op in ops.iter_mut() {
-            match op {
+        let mut i = 0;
+        while i < ops.len() {
+            let mut pre = Vec::new();
+            match &mut ops[i] {
                 Op::Call { name, args, .. } => {
-                    if let Some(sig) = sigs.get(name)
+                    let name = name.clone();
+                    if let Some(sig) = sigs.get(&name)
                         && let Some(resolved) =
-                            resolve_args(sig, args, &format!("call({name})"), errors)
+                            resolve_args(sig, args, &format!("call({name})"), errors, &mut pre, ctx)
                     {
                         *args = resolved;
                     }
@@ -773,24 +885,28 @@ fn resolve_call_args(p: &mut Program) {
                     }
                 }
                 Op::If { then, els, .. } => {
-                    visit_ops(then, sigs, errors);
-                    visit_ops(els, sigs, errors);
+                    visit_ops(then, sigs, errors, ctx);
+                    visit_ops(els, sigs, errors, ctx);
                 }
-                Op::While { body, .. } => visit_ops(body, sigs, errors),
+                Op::While { body, .. } => visit_ops(body, sigs, errors, ctx),
                 Op::Match { arms, .. } => {
                     for (_, body) in arms.iter_mut() {
-                        visit_ops(body, sigs, errors);
+                        visit_ops(body, sigs, errors, ctx);
                     }
                 }
                 _ => {}
             }
+            let n = pre.len();
+            ops.splice(i..i, pre);
+            i += 1 + n;
         }
     }
+    let mut ctx = Ctx { ctr: 0 };
     for r in p.rules.iter_mut() {
-        visit_ops(&mut r.effect, &sigs, &mut errors);
+        visit_ops(&mut r.effect, &sigs, &mut errors, &mut ctx);
     }
     for f in p.fns.iter_mut() {
-        visit_ops(&mut f.body, &sigs, &mut errors);
+        visit_ops(&mut f.body, &sigs, &mut errors, &mut ctx);
     }
     p.errors.extend(errors);
 }
@@ -1079,6 +1195,9 @@ fn infer_inv(mut p: Program) -> Program {
                     if !declared(x) {
                         push_kind(&mut inv, &mut seen, x, VarKind::Own);
                     }
+                }
+                Op::EvalExpr { dst: v, .. } => {
+                    push_kind(&mut inv, &mut seen, v, VarKind::Const);
                 }
                 Op::Set(v, val) => {
                     // §9.10: a Set on a declared var is its assignment — do

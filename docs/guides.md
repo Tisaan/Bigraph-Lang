@@ -409,7 +409,8 @@ and numeric invariant grades `[h: 2]` are also in v0.2.5 — see
 Functions may declare literal defaults on trailing parameters
 (`fn f(a: int, b: int = 2)`) and be called with named arguments
 (`call(f, 1, b = 5)`), mixing positional and named forms — see
-`examples/fn-defaults.lb`, `examples/bad-fn-default-order.lb`,
+`examples/fn-defaults.lb`, `examples/fn-expr-defaults.lb` (full expression
+defaults), `examples/bad-fn-default-order.lb`,
 `examples/bad-fn-named-arg.lb`.
 
 Recall §8.1: `link(x, y)` is the underlying one-hop edge (`x` points directly
