@@ -15,6 +15,28 @@ use crate::heap::{Heap, Port};
 use crate::opt::ProgramIndex;
 use std::collections::{HashMap, HashSet, VecDeque};
 
+/// Unified view of a container variable (fixed array, grow array, map, or
+/// custom type with an index signature). Replaces the four parallel maps
+/// (`arrays`/`grows`/`maps`/`index_sigs`) at read sites so key/element/kind
+/// checks are expressed once.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContainerInfo {
+    /// Key sort: `Int` for arrays/grow arrays, `Sym`/`Str` for maps/index sigs.
+    pub key: FieldSort,
+    /// Element (array) or value (map/index sig) sort.
+    pub elem: FieldSort,
+    /// `Some(false)` = grow-only, `Some(true)` = grow-shrink; `None` for
+    /// fixed arrays and maps.
+    pub shrink: Option<bool>,
+    /// True for custom types with an index signature (bracket indexing
+    /// desugars through the declared `[key: K]: V` signature).
+    pub is_index_sig: bool,
+    /// True for fixed-size or grow arrays (int-keyed).
+    pub is_array: bool,
+    /// True for maps and index signatures (sym/string-keyed).
+    pub is_map: bool,
+}
+
 /// Abstract state at a label.
 ///
 /// The joinable parts are explicit maps, not the raw heap:
@@ -194,6 +216,53 @@ impl Summary {
                 .is_some_and(|o| o.type_name.is_some() || o.tag.is_some())
     }
 
+    /// Unified container descriptor for a variable, if it is a container
+    /// (fixed array, grow array, map, or custom type with index signature).
+    /// Replaces the four-way branch over `arrays`/`grows`/`maps`/`index_sigs`.
+    pub fn container_info(&self, v: &str) -> Option<ContainerInfo> {
+        if let Some((elem, _len)) = self.arrays.get(v) {
+            return Some(ContainerInfo {
+                key: FieldSort::Int,
+                elem: elem.clone(),
+                shrink: None,
+                is_index_sig: false,
+                is_array: true,
+                is_map: false,
+            });
+        }
+        if let Some((elem, shrink)) = self.grows.get(v) {
+            return Some(ContainerInfo {
+                key: FieldSort::Int,
+                elem: elem.clone(),
+                shrink: Some(*shrink),
+                is_index_sig: false,
+                is_array: true,
+                is_map: false,
+            });
+        }
+        if let Some((key, val)) = self.maps.get(v) {
+            return Some(ContainerInfo {
+                key: key.clone(),
+                elem: val.clone(),
+                shrink: None,
+                is_index_sig: false,
+                is_array: false,
+                is_map: true,
+            });
+        }
+        if let Some((key, val)) = self.index_sigs.get(v) {
+            return Some(ContainerInfo {
+                key: key.clone(),
+                elem: val.clone(),
+                shrink: None,
+                is_index_sig: true,
+                is_array: false,
+                is_map: true,
+            });
+        }
+        None
+    }
+
     /// Error for bracket indexing on a custom type without an index signature.
     pub fn no_index_sig_error(&self, program: &Program, v: &str) -> String {
         let tname = self
@@ -295,29 +364,15 @@ impl Summary {
                     self.require_assigned(r).map_err(|_| {
                         format!("{what}: receiver '{r}' is never assigned on this path")
                     })?;
-                    let key = if self.arrays.contains_key(r) || self.grows.contains_key(r) {
-                        Some(FieldSort::Int)
-                    } else {
-                        self.maps
-                            .get(r)
-                            .or_else(|| self.index_sigs.get(r))
-                            .map(|(k, _)| k.clone())
-                    };
-                    let elem = self
-                        .arrays
-                        .get(r)
-                        .map(|(e, _)| e.clone())
-                        .or_else(|| self.grows.get(r).map(|(e, _)| e.clone()))
-                        .or_else(|| {
-                            self.maps
-                                .get(r)
-                                .or_else(|| self.index_sigs.get(r))
-                                .map(|(_, v)| v.clone())
-                        });
-                    let shrink = self.grows.get(r).map(|(_, sh)| *sh);
-                    let is_index_sig =
-                        self.index_sigs.contains_key(r) && !self.maps.contains_key(r);
-                    Some((key, elem, shrink, is_index_sig, r.clone()))
+                    self.container_info(r).map(|ci| {
+                        (
+                            Some(ci.key.clone()),
+                            Some(ci.elem.clone()),
+                            ci.shrink,
+                            ci.is_index_sig,
+                            r.clone(),
+                        )
+                    })
                 }
                 _ => None,
             }
@@ -327,7 +382,7 @@ impl Summary {
             && let Some(b) = b
         {
             let is_map = key.is_some() && elem.is_some() && key != &Some(FieldSort::Int);
-            let is_array = self.arrays.contains_key(r) || self.grows.contains_key(r);
+            let is_array = key == &Some(FieldSort::Int);
             if matches!(b, B::MapHas | B::MapRemove | B::MapFilter | B::MapFind) && !is_map {
                 return Err(format!("{what}: '{r}' is not a map"));
             }
