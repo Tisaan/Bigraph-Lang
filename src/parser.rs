@@ -898,26 +898,25 @@ impl Parser {
             Tok::Ident(v) => {
                 self.next();
                 let mut base = Expr::Var(v);
-                // Support chained indexing: a[0][1], a[0].field, etc.
+                // Support chained indexing: a[0][1], a[0][0][1], etc.
+                // Note: field access after indexing (a[0].field) is not
+                // yet supported — requires Expr::Field to take Box<Expr>.
                 loop {
                     if matches!(self.peek(), Tok::Punct('[')) {
                         let idx = self.parse_index()?;
                         base = Expr::Index(Box::new(base), idx);
-                    } else if matches!(self.peek(), Tok::Punct('.')) && !self.is_method_call() {
-                        let path = self.parse_path_tail()?;
-                        // Field access on a non-var base (e.g. a[0].field)
-                        // is not supported — field access requires a var.
-                        if let Expr::Var(name) = base {
-                            base = Expr::Field(name, path);
-                        } else {
-                            return Err(self.err(
-                                "field access requires a variable, not a chained expression"
-                            ));
-                        }
-                        break;
                     } else {
                         break;
                     }
+                }
+                // Field access after indexing: only for simple var base
+                if matches!(self.peek(), Tok::Punct('.')) && !self.is_method_call() {
+                    if let Expr::Var(name) = base {
+                        let path = self.parse_path_tail()?;
+                        base = Expr::Field(name, path);
+                    }
+                    // If base is Index, leave the '.' — it will be a parse
+                    // error downstream (field access on indexed expr not supported)
                 }
                 Ok(base)
             }

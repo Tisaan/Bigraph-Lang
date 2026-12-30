@@ -625,12 +625,14 @@ impl Runner {
             Atom::NotNull(p) => !self.eval_isnull_at(index, *p, label),
             Atom::Cmp(v, op, n) => {
                 let vn = self.var_num_at(label, *v);
+                let vname = sym::name(*v);
                 let cur = self
                     .heap
                     .get_value(vn)
                     .and_then(|x| x.as_num())
-                    .unwrap_or(0.0);
-                let n = n.as_num().unwrap_or(0.0);
+                    .ok_or_else(|| format!("guard: '{vname}' is not numeric — cannot compare"))?;
+                let n = n.as_num()
+                    .ok_or_else(|| "guard: comparison literal is not numeric".to_string())?;
                 match op {
                     CmpOp::Lt => cur < n,
                     CmpOp::Le => cur <= n,
@@ -641,16 +643,18 @@ impl Runner {
             Atom::CmpVar(v, op, w) => {
                 let vn = self.var_num_at(label, *v);
                 let wn = self.var_num_at(label, *w);
+                let vname = sym::name(*v);
+                let wname = sym::name(*w);
                 let a = self
                     .heap
                     .get_value(vn)
                     .and_then(|x| x.as_num())
-                    .unwrap_or(0.0);
+                    .ok_or_else(|| format!("guard: '{vname}' is not numeric"))?;
                 let b = self
                     .heap
                     .get_value(wn)
                     .and_then(|x| x.as_num())
-                    .unwrap_or(0.0);
+                    .ok_or_else(|| format!("guard: '{wname}' is not numeric"))?;
                 match op {
                     CmpOp::Lt => a < b,
                     CmpOp::Le => a <= b,
@@ -678,12 +682,16 @@ impl Runner {
             }
             Atom::CmpExpr(v, op, e) => {
                 let vn = self.var_num_at(label, *v);
+                let vname = sym::name(*v);
                 let cur = self
                     .heap
                     .get_value(vn)
                     .and_then(|x| x.as_num())
-                    .unwrap_or(0.0);
-                let rhs = self.eval_expr(index, e)?.as_num().unwrap_or(0.0);
+                    .ok_or_else(|| format!("guard: '{vname}' is not numeric"))?;
+                let rhs = self
+                    .eval_expr(index, e)?
+                    .as_num()
+                    .ok_or_else(|| "guard: expression result is not numeric".to_string())?;
                 match op {
                     CmpOp::Lt => cur < rhs,
                     CmpOp::Le => cur <= rhs,
@@ -761,9 +769,15 @@ impl Runner {
             }
         } else {
             let n = self.var_num_at(label, pid);
-            self.heap.link_of(&Port::Ref(n)).is_none()
-                && self.heap.link_of(&Port::Own(n)).is_none()
-                && self.heap.get_value(n).is_none()
+            let has_ref = self.heap.link_of(&Port::Ref(n)).is_some();
+            let has_own = self.heap.link_of(&Port::Own(n)).is_some();
+            let has_value = match self.heap.get_value(n) {
+                None => false,
+                // v0.2.6 audit fix: Some(Value::Null) is still null
+                Some(Value::Null) => false,
+                Some(_) => true,
+            };
+            !has_ref && !has_own && !has_value
         }
     }
 
