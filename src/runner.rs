@@ -338,6 +338,18 @@ impl Runner {
         )
     }
 
+    /// Resolve an `ArgI` into its literal value (if any), heap var slot (if a
+    /// var), and a human-readable description for diagnostics.
+    fn arg_info(&mut self, a: &crate::bytecode::ArgI) -> (Option<Value>, Option<u32>, String) {
+        match a {
+            crate::bytecode::ArgI::Lit(v) => (Some(v.clone()), None, format!("{v:?}")),
+            crate::bytecode::ArgI::Var(sid) => {
+                let n = self.var_num(*sid);
+                (self.heap.get_value(n).cloned(), Some(n), sym::name(*sid))
+            }
+            _ => (None, None, "?".into()),
+        }
+    }
     pub fn run(&mut self, program: &Program, max_steps: usize) -> Result<String, String> {
         let index = ProgramIndex::new(program);
         let plan = CompiledPlan::build(program);
@@ -1613,23 +1625,23 @@ impl Runner {
             Ins::ArrayWrite { arr, idx, src } => {
                 let n = self.var_num(*arr);
                 let an = sym::name(*arr);
+                let (val, sn, sdesc) = self.arg_info(src);
                 if let Some((obj, ks, vs)) = self.heap.map_info(n) {
-                    let (_, key, fid) = self.map_key(idx, &ks, &format!("{an}[{:?}] = …", idx))?;
-                    let sn = self.var_num(*src);
-                    let what = format!("{an}['{key}'] = {}", sym::name(*src));
+                    let (_, key, fid) =
+                        self.map_key(idx, &ks, &format!("{an}[{:?}] = {sdesc}", idx))?;
                     match vs {
                         FieldSort::Ptr(_) => {
+                            let Some(sn) = sn else {
+                                return Err(format!("{an}[{sdesc}]: pointer element needs a var"));
+                            };
                             if !self.heap.target_alive(sn, "own") {
-                                return Err(format!("{what}: source is dangling"));
+                                return Err(format!("{an}[{sdesc}]: source is dangling"));
                             }
                             self.heap.map_set_ptr(n, fid, &key, Some(sn))?;
                         }
                         _ => {
-                            let v = self
-                                .heap
-                                .get_value(sn)
-                                .cloned()
-                                .ok_or_else(|| format!("{what}: source has no value"))?;
+                            let v =
+                                val.ok_or_else(|| format!("{an}[{sdesc}]: source has no value"))?;
                             self.heap.map_set(n, fid, &key, v)?;
                         }
                     }
@@ -1644,61 +1656,38 @@ impl Runner {
                         .is_some_and(|o| o.type_name.is_some() || o.tag.is_some())
                 {
                     return Err(format!(
-                        "{an}[{:?}] = {}: type declares no index signature — bracket indexing requires `[key: 'sym]: V` or `[key: string]: V`",
-                        idx,
-                        sym::name(*src)
+                        "{an}[{:?}] = {sdesc}: type declares no index signature — bracket indexing requires `[key: 'sym]: V` or `[key: string]: V`",
+                        idx
                     ));
                 }
                 let i = self.array_index(idx)?;
                 let obj = self.heap.obj_of_var(n).ok_or("array is null")?;
-                let sn = self.var_num(*src);
-                let sname = sym::name(*src);
                 if let Some(FieldSort::Ptr(pt)) = self.array_elem_sort(obj) {
+                    let Some(sn) = sn else {
+                        return Err(format!("{an}[{i}] = {sdesc}: pointer element needs a var"));
+                    };
                     if !self.heap.target_alive(sn, "own") {
-                        return Err(format!("{an}[{i}] = {sname}: source is dangling"));
+                        return Err(format!("{an}[{i}] = {sdesc}: source is dangling"));
                     }
                     if let Some(o) = self.heap.obj_of_var(sn)
                         && let Some(t) = self.heap.objs.get(&o).and_then(|ob| ob.type_name.clone())
                         && !index.object_matches_ptr(&t, &pt)
                     {
                         return Err(format!(
-                            "{an}[{i}] = {sname}: element expects @{pt}, but {sname} holds {t}"
+                            "{an}[{i}] = {sdesc}: element expects @{pt}, but {sdesc} holds {t}"
                         ));
                     }
+                    let what = format!("{an}[{i}] = {sdesc}");
                     self.heap
                         .array_set_ptr(n, i, sn)
-                        .map_err(|e| format!("{an}[{i}] = {sname}: {e}"))?;
-                } else if let Some(v) = self.heap.get_value(sn).cloned() {
+                        .map_err(|e| format!("{what}: {e}"))?;
+                } else {
+                    let v =
+                        val.ok_or_else(|| format!("{an}[{i}] = {sdesc}: source has no value"))?;
                     self.heap
                         .array_set(n, i, v)
-                        .map_err(|e| format!("{an}[{i}] = {sname}: {e}"))?;
+                        .map_err(|e| format!("{an}[{i}] = {sdesc}: {e}"))?;
                 }
-            }
-            Ins::ArrayWriteLit { arr, idx, val } => {
-                let n = self.var_num(*arr);
-                let an = sym::name(*arr);
-                if let Some((_, ks, _)) = self.heap.map_info(n) {
-                    let (_, key, fid) =
-                        self.map_key(idx, &ks, &format!("{an}[{:?}] = {val:?}", idx))?;
-                    self.heap.map_set(n, fid, &key, val.clone())?;
-                    return Ok(());
-                }
-                if let Some(obj) = self.heap.obj_of_var(n)
-                    && self
-                        .heap
-                        .objs
-                        .get(&obj)
-                        .is_some_and(|o| o.type_name.is_some() || o.tag.is_some())
-                {
-                    return Err(format!(
-                        "{an}[{:?}] = {val:?}: type declares no index signature — bracket indexing requires `[key: 'sym]: V` or `[key: string]: V`",
-                        idx
-                    ));
-                }
-                let i = self.array_index(idx)?;
-                self.heap
-                    .array_set(n, i, val.clone())
-                    .map_err(|e| format!("{an}[{i}] = {val:?}: {e}"))?;
             }
             Ins::ArrayWriteNull { arr, idx } => {
                 let n = self.var_num(*arr);
@@ -1776,26 +1765,28 @@ impl Runner {
                 let dn = self.var_num(*dst);
                 let pname = sym::name(*path);
                 let dname = sym::name(*dst);
-                let sname = sym::name(*src);
+                let (val, sn, sdesc) = self.arg_info(src);
                 if !self.heap.target_alive(dn, "own") {
                     return Err(format!(
-                        "write {dname}.{pname} = {sname}: {dname} is dangling — no live object (use-after-free blocked)"
+                        "write {dname}.{pname} = {sdesc}: {dname} is dangling — no live object (use-after-free blocked)"
                     ));
                 }
                 let obj_id = self.heap.obj_of_var(dn).ok_or_else(|| {
-                    format!("write {dname}.{pname} = {sname}: no object behind {dname}")
+                    format!("write {dname}.{pname} = {sdesc}: no object behind {dname}")
                 })?;
-                // pointer field? (type says @T; the field is the last path
-                // segment — f may be dotted)
                 let last_seg = pname.rsplit('.').next().unwrap_or(&pname).to_string();
                 if let Some(FieldSort::Ptr(pt)) = self.field_sort_of(index, obj_id, &last_seg) {
-                    let sn = self.var_num(*src);
+                    let Some(sn) = sn else {
+                        return Err(format!(
+                            "write {dname}.{pname} = {sdesc}: field '{last_seg}' is a pointer ({}), assign an object var or null",
+                            FieldSort::Ptr(pt).name()
+                        ));
+                    };
                     if !self.heap.target_alive(sn, "own") {
                         return Err(format!(
-                            "write {dname}.{pname} = {sname}: {sname} is dangling — cannot link a dead object"
+                            "write {dname}.{pname} = {sdesc}: {sdesc} is dangling — cannot link a dead object"
                         ));
                     }
-                    // runtime subtype check: pointee's type must be <: @pt
                     let src_type = self
                         .heap
                         .obj_of_var(sn)
@@ -1804,59 +1795,26 @@ impl Runner {
                         && !index.object_matches_ptr(&tname, &pt)
                     {
                         return Err(format!(
-                            "write {dname}.{pname} = {sname}: field '{last_seg}' expects @{pt} (or a subtype) but {sname} holds an object of type {tname}"
+                            "write {dname}.{pname} = {sdesc}: field '{last_seg}' expects @{pt} (or a subtype) but {sdesc} holds an object of type {tname}"
                         ));
                     }
                     self.heap.set_ptr_field(obj_id, &last_seg, sn);
                 } else {
-                    let sn = self.var_num(*src);
-                    if let Some(v) = self.heap.get_value(sn).cloned() {
-                        // sort check at runtime
-                        if let Some(decl) = self.field_sort_of(index, obj_id, &last_seg)
-                            && !decl.matches_value(&v)
-                        {
-                            return Err(format!(
-                                "write {dname}.{pname} = {v:?}: field '{last_seg}' has sort {}, value has sort {}",
-                                decl.name(),
-                                v.sort_name()
-                            ));
-                        }
-                        self.heap
-                            .write_field(obj_id, heap::intern_field(&last_seg), v);
+                    let v = val.ok_or_else(|| {
+                        format!("write {dname}.{pname} = {sdesc}: source has no value")
+                    })?;
+                    if let Some(decl) = self.field_sort_of(index, obj_id, &last_seg)
+                        && !decl.matches_value(&v)
+                    {
+                        return Err(format!(
+                            "write {dname}.{pname} = {v:?}: field '{last_seg}' has sort {}, value has sort {}",
+                            decl.name(),
+                            v.sort_name()
+                        ));
                     }
+                    self.heap
+                        .write_field(obj_id, heap::intern_field(&last_seg), v);
                 }
-            }
-            Ins::WriteLit(dst, path, val) => {
-                let dn = self.var_num(*dst);
-                let pname = sym::name(*path);
-                let dname = sym::name(*dst);
-                if !self.heap.target_alive(dn, "own") {
-                    return Err(format!(
-                        "write {dname}.{pname} = {val:?}: {dname} is dangling — no live object (use-after-free blocked)"
-                    ));
-                }
-                let obj_id = self.heap.obj_of_var(dn).ok_or_else(|| {
-                    format!("write {dname}.{pname} = {val:?}: no object behind {dname}")
-                })?;
-                let last_seg = pname.rsplit('.').next().unwrap_or(&pname).to_string();
-                if let Some(sort @ FieldSort::Ptr(_)) = self.field_sort_of(index, obj_id, &last_seg)
-                {
-                    return Err(format!(
-                        "write {dname}.{pname} = {val:?}: field '{last_seg}' is a pointer ({}), assign an object var or null",
-                        sort.name()
-                    ));
-                }
-                if let Some(decl) = self.field_sort_of(index, obj_id, &last_seg)
-                    && !decl.matches_value(val)
-                {
-                    return Err(format!(
-                        "write {dname}.{pname} = {val:?}: field '{last_seg}' has sort {}, value has sort {}",
-                        decl.name(),
-                        val.sort_name()
-                    ));
-                }
-                self.heap
-                    .write_field(obj_id, heap::intern_field(&last_seg), val.clone());
             }
             Ins::WriteNull(dst, path) => {
                 let dn = self.var_num(*dst);
@@ -1883,14 +1841,6 @@ impl Runner {
                 let dn = self.var_num(*dst);
                 self.heap.rewire_own(sn, dn);
             }
-            Ins::Copy(dst, src) => {
-                // §9.9: value copy — copy the value, leave the source var
-                let sn = self.var_num(*src);
-                let dn = self.var_num(*dst);
-                if let Some(v) = self.heap.get_value(sn).cloned() {
-                    self.heap.set_value(dn, v);
-                }
-            }
             Ins::MoveField(dst, src, path) => {
                 let sn = self.var_num(*src);
                 let dn = self.var_num(*dst);
@@ -1901,14 +1851,17 @@ impl Runner {
                     .move_field(sn, &pname, dn)
                     .map_err(|e| format!("{dname} = move {sname}.{pname}: {e}"))?;
             }
-            Ins::Set(v, val) => {
+            Ins::Assign(v, src) => {
                 let n = self.var_num(*v);
-                self.heap.set_value(n, val.clone());
+                let (val, _, _) = self.arg_info(src);
+                if let Some(val) = val {
+                    self.heap.set_value(n, val);
+                }
             }
             // §9.10: `var x: T` has no runtime effect — the checker already
             // verified the declaration and its later assignment statically.
             Ins::Declare(_, _, _) => {}
-            Ins::Add(v, val) => {
+            Ins::Add(v, rhs) => {
                 let n = self.var_num(*v);
                 let vn = sym::name(*v);
                 let cur = self
@@ -1916,66 +1869,10 @@ impl Runner {
                     .get_value(n)
                     .and_then(|x| x.as_num())
                     .unwrap_or(0.0);
-                let add = val.as_num().ok_or_else(|| {
-                    format!("add {vn} += {val:?}: rhs must be a number (int or float)")
+                let (val, _, sdesc) = self.arg_info(rhs);
+                let add = val.as_ref().and_then(|x| x.as_num()).ok_or_else(|| {
+                    format!("add {vn} += {sdesc}: rhs must be a number (int or float)")
                 })?;
-                let sum = cur + add;
-                let new = if sum.fract() == 0.0 && sum.abs() < 9.0e15 {
-                    Value::Int(sum as i64)
-                } else {
-                    Value::Float(sum)
-                };
-                self.heap.set_value(n, new);
-            }
-            Ins::AddVar(v, src) => {
-                let n = self.var_num(*v);
-                let sn = self.var_num(*src);
-                let vn = sym::name(*v);
-                let sname = sym::name(*src);
-                let cur = self
-                    .heap
-                    .get_value(n)
-                    .and_then(|x| x.as_num())
-                    .unwrap_or(0.0);
-                let add = self
-                    .heap
-                    .get_value(sn)
-                    .and_then(|x| x.as_num())
-                    .ok_or_else(|| {
-                        format!("add {vn} += {sname}: {sname} holds no numeric value")
-                    })?;
-                let sum = cur + add;
-                let new = if sum.fract() == 0.0 && sum.abs() < 9.0e15 {
-                    Value::Int(sum as i64)
-                } else {
-                    Value::Float(sum)
-                };
-                self.heap.set_value(n, new);
-            }
-            Ins::AddFieldConst(v, src, path) => {
-                let n = self.var_num(*v);
-                let sn = self.var_num(*src);
-                let pname = sym::name(*path);
-                let vn = sym::name(*v);
-                let sname = sym::name(*src);
-                if self.heap.obj_of_var(sn).is_none() {
-                    return Err(format!(
-                        "add {vn} += {sname}.{pname}: {sname} is null or dangling — no live object to read '{pname}' from (use-after-free blocked)"
-                    ));
-                }
-                let cur = self
-                    .heap
-                    .get_value(n)
-                    .and_then(|x| x.as_num())
-                    .unwrap_or(0.0);
-                let add = match self.heap.resolve_field(sn, &pname).and_then(|x| x.as_num()) {
-                    Some(x) => x,
-                    None => {
-                        return Err(format!(
-                            "add {vn} += {sname}.{pname}: field '{pname}' of {sname} holds no numeric value (null or non-numeric)"
-                        ));
-                    }
-                };
                 let sum = cur + add;
                 let new = if sum.fract() == 0.0 && sum.abs() < 9.0e15 {
                     Value::Int(sum as i64)
@@ -2000,7 +1897,7 @@ impl Runner {
                         .cloned()
                         .ok_or_else(|| format!("expression operand '{v}' has no value"))
                 }
-                _ => Err("non-flat expression operand".into()),
+                _ => r.eval_expr(e),
             }
         };
         let num = |v: &Value| -> Option<f64> {
@@ -2047,9 +1944,9 @@ impl Runner {
                     .heap
                     .obj_of_var(n)
                     .ok_or_else(|| format!("field path '{v}.{path}': '{v}' is null"))?;
-                let ids = heap::intern_path(&format!("{v}.{path}"));
+                let last = path.rsplit('.').next().unwrap_or(path);
                 self.heap
-                    .resolve_field_ids(obj, &ids[1..])
+                    .read_field(obj, heap::intern_field(last))
                     .cloned()
                     .ok_or_else(|| format!("field path '{v}.{path}' has no value"))?
             }

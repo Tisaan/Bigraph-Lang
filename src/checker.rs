@@ -1457,7 +1457,7 @@ fn collect_label_refs(g: &Guard, used: &mut HashSet<String>) {
 
 /// Collect `@label` constants appearing in an op (`x = @l`).
 fn collect_label_refs_op(op: &Op, used: &mut HashSet<String>) {
-    if let Op::Set(_, Value::Label(l)) = op {
+    if let Op::SetLit(_, Value::Label(l)) = op {
         used.insert(l.clone());
     }
 }
@@ -2362,9 +2362,93 @@ fn apply_call(
     ctx.check_call(program, None, &sig.call_sig(), args, dst, what)
 }
 
+/// Normalise canonical `Arg`-based ops into the checker's fine-grained
+/// transfer forms (literal vs variable / null), so all call sites share one
+/// canonical AST while the checker keeps precise per-form rules.
+fn normalize_for_check(op: &Op) -> Vec<Op> {
+    match op {
+        Op::Assign {
+            dst,
+            src: Arg::Lit(v),
+        } => vec![Op::SetLit(dst.clone(), v.clone())],
+        Op::Assign {
+            dst,
+            src: Arg::Var(v),
+        } => vec![Op::CopyVar(dst.clone(), v.clone())],
+        Op::Add {
+            dst,
+            rhs: Arg::Lit(v),
+        } => vec![Op::AddLit(dst.clone(), v.clone())],
+        Op::Add {
+            dst,
+            rhs: Arg::Var(v),
+        } => vec![Op::AddVarOp(dst.clone(), v.clone())],
+        Op::Write {
+            obj,
+            path,
+            src: Arg::Lit(Value::Null),
+        } => {
+            vec![Op::WriteNullOp(obj.clone(), path.clone())]
+        }
+        Op::Write {
+            obj,
+            path,
+            src: Arg::Lit(v),
+        } => {
+            vec![Op::WriteLitOp(obj.clone(), path.clone(), v.clone())]
+        }
+        Op::Write {
+            obj,
+            path,
+            src: Arg::Var(v),
+        } => {
+            vec![Op::WriteVar(obj.clone(), path.clone(), v.clone())]
+        }
+        Op::ArrayWrite {
+            arr,
+            idx,
+            src: Arg::Lit(Value::Null),
+        } => {
+            vec![Op::ArrayWriteNullOp {
+                arr: arr.clone(),
+                idx: idx.clone(),
+            }]
+        }
+        Op::ArrayWrite {
+            arr,
+            idx,
+            src: Arg::Lit(v),
+        } => {
+            vec![Op::ArrayWriteLitOp {
+                arr: arr.clone(),
+                idx: idx.clone(),
+                val: v.clone(),
+            }]
+        }
+        Op::ArrayWrite {
+            arr,
+            idx,
+            src: Arg::Var(v),
+        } => {
+            vec![Op::ArrayWriteVar {
+                arr: arr.clone(),
+                idx: idx.clone(),
+                src: v.clone(),
+            }]
+        }
+        Op::ArrayWriteNull { arr, idx } => {
+            vec![Op::ArrayWriteNullOp {
+                arr: arr.clone(),
+                idx: idx.clone(),
+            }]
+        }
+        Op::WriteNull(obj, path) => vec![Op::WriteNullOp(obj.clone(), path.clone())],
+        _ => vec![],
+    }
+}
+
 fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Result<(), String> {
-    let fns = &program.fns;
-    // Uniform dependent-signature check for every built-in call site.
+    // Uniform dependent-signature check for every canonical built-in call site.
     if let Some((b, args, dst)) = op.builtin_form() {
         ctx.check_call(
             program,
@@ -2375,6 +2459,23 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             &format!("{op:?}"),
         )?;
     }
+    let normalized = normalize_for_check(op);
+    if !normalized.is_empty() {
+        for o in &normalized {
+            check_op_inner(ctx, o, program, label)?;
+        }
+        return Ok(());
+    }
+    check_op_inner(ctx, op, program, label)
+}
+
+fn check_op_inner(
+    ctx: &mut Summary,
+    op: &Op,
+    program: &Program,
+    label: &str,
+) -> Result<(), String> {
+    let fns = &program.fns;
     match op {
         Op::EvalExpr { dst, expr } => {
             let sort = ctx.check_expr(program, expr, &format!("expr -> {dst}"))?;
@@ -3150,7 +3251,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             ctx.mark_assigned(dst);
             Ok(())
         }
-        Op::ArrayWrite { arr, idx, src } => {
+        Op::ArrayWriteVar { arr, idx, src } => {
             ctx.require_assigned(arr)?;
             if ctx.maps.contains_key(arr) || ctx.index_sigs.contains_key(arr) {
                 ctx.require_assigned(src)?;
@@ -3253,7 +3354,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             }
             Ok(())
         }
-        Op::ArrayWriteLit { arr, idx, val } => {
+        Op::ArrayWriteLitOp { arr, idx, val } => {
             ctx.require_assigned(arr)?;
             if let Some((_key, v)) = ctx
                 .maps
@@ -3333,7 +3434,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             }
             Ok(())
         }
-        Op::ArrayWriteNull { arr, idx } => {
+        Op::ArrayWriteNullOp { arr, idx } => {
             ctx.require_assigned(arr)?;
             if let Some((_key, _)) = ctx
                 .maps
@@ -3571,7 +3672,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             }
             Ok(())
         }
-        Op::Write(dst, field, src) => {
+        Op::WriteVar(dst, field, src) => {
             ctx.require_assigned(dst)?;
             ctx.require_assigned(src)?;
             let dn = ctx.var_num(dst, VarKind::Own);
@@ -3657,7 +3758,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             }
             Ok(())
         }
-        Op::WriteLit(dst, field, val) => {
+        Op::WriteLitOp(dst, field, val) => {
             ctx.require_assigned(dst)?;
             let dn = ctx.var_num(dst, VarKind::Own);
             let grade = ctx.grade_of_var(dst);
@@ -3694,7 +3795,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             }
             Ok(())
         }
-        Op::WriteNull(dst, field) => {
+        Op::WriteNullOp(dst, field) => {
             ctx.require_assigned(dst)?;
             let dn = ctx.var_num(dst, VarKind::Own);
             if ctx.grade_of_var(dst) == 0 {
@@ -3728,7 +3829,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             }
             Ok(())
         }
-        Op::Copy(dst, src) => {
+        Op::CopyVar(dst, src) => {
             // §9.9: value copy — read src's literal/sort into dst
             ctx.require_assigned(src)?;
             ctx.mark_assigned(dst);
@@ -3823,7 +3924,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             }
             Ok(())
         }
-        Op::Set(v, val) => {
+        Op::SetLit(v, val) => {
             let kind = match val {
                 Value::Label(_) => VarKind::Label,
                 Value::Fn(_) => VarKind::Fn,
@@ -3871,7 +3972,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             ctx.mark_assigned(v);
             Ok(())
         }
-        Op::Add(v, val) => {
+        Op::AddLit(v, val) => {
             ctx.require_assigned(v)?;
             ctx.mark_assigned(v);
             let n = ctx.var_num(v, VarKind::Const);
@@ -3901,7 +4002,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             ctx.lit.insert(v.clone(), new);
             Ok(())
         }
-        Op::AddVar(v, src) => {
+        Op::AddVarOp(v, src) => {
             ctx.require_assigned(v)?;
             ctx.require_assigned(src)?;
             ctx.mark_assigned(v);
@@ -3946,7 +4047,7 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             }
             Ok(())
         }
-        Op::AddFieldConst(v, src, field) => {
+        Op::AddFieldConstOp(v, src, field) => {
             ctx.require_assigned(v)?;
             ctx.require_assigned(src)?;
             ctx.mark_assigned(v);
@@ -3958,7 +4059,6 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
                     "add {v} += {src}.{field}: {src} is null or dangling — no live object to read '{field}' from"
                 ));
             }
-            // real data flow: acc += h.val adds the field's literal
             if let Some(fv) = ctx.heap.resolve_field(sn, field).cloned()
                 && let (Some(cur), Some(add)) =
                     (ctx.heap.get_value(n).and_then(|x| x.as_num()), fv.as_num())
@@ -4019,6 +4119,12 @@ fn check_op(ctx: &mut Summary, op: &Op, program: &Program, label: &str) -> Resul
             *ctx = acc_ctx;
             Ok(())
         }
+        Op::Assign { .. }
+        | Op::Add { .. }
+        | Op::Write { .. }
+        | Op::ArrayWrite { .. }
+        | Op::ArrayWriteNull { .. }
+        | Op::WriteNull(..) => unreachable!("canonical op should have been normalised"),
     }
 }
 

@@ -426,10 +426,8 @@ pub fn builtin_call_op(
             let obj = var(args);
             let path = path_lit(args);
             match args.remove(0) {
-                Arg::Var(src) => Op::Write(obj, path, src),
                 Arg::Lit(Value::Null) => Op::WriteNull(obj, path),
-                Arg::Lit(v) => Op::WriteLit(obj, path, v),
-                other => panic!("write value must be a var or literal, got {other:?}"),
+                src => Op::Write { obj, path, src },
             }
         }
         B::WriteNull => {
@@ -443,12 +441,18 @@ pub fn builtin_call_op(
             if args.len() == 1 {
                 let d = dst.clone().expect("move needs a destination var");
                 let src = var(args);
-                Op::Copy(d, src)
+                Op::Assign {
+                    dst: d,
+                    src: Arg::Var(src),
+                }
             } else {
                 let d = var(args);
                 let src = var(args);
                 if args.is_empty() {
-                    Op::Copy(d, src)
+                    Op::Assign {
+                        dst: d,
+                        src: Arg::Var(src),
+                    }
                 } else {
                     Op::Move(d, src)
                 }
@@ -505,10 +509,8 @@ pub fn builtin_call_op(
             let arr = var(args);
             let idx = index_arg(args);
             match args.remove(0) {
-                Arg::Var(src) => Op::ArrayWrite { arr, idx, src },
                 Arg::Lit(Value::Null) => Op::ArrayWriteNull { arr, idx },
-                Arg::Lit(v) => Op::ArrayWriteLit { arr, idx, val: v },
-                other => panic!("array value must be a var or literal, got {other:?}"),
+                src => Op::ArrayWrite { arr, idx, src },
             }
         }
         B::ArrayCount => {
@@ -648,9 +650,9 @@ pub fn builtin_call_op(
                 var(args)
             };
             let _ = dst;
-            match args.remove(0) {
-                Arg::Lit(v) => Op::Add(d, v),
-                Arg::Var(src) => Op::AddVar(d, src),
+            let rhs = args.remove(0);
+            match &rhs {
+                Arg::Lit(_) | Arg::Var(_) => Op::Add { dst: d, rhs },
                 other => panic!("add rhs must be a var or literal, got {other:?}"),
             }
         }
@@ -677,7 +679,6 @@ fn parse_array_desc(s: &str) -> Option<crate::ast::FieldSort> {
 /// Resolve named arguments and default parameter values for calls to declared
 /// functions. Rewrites `Op::Call { args }` into fully positional arguments so
 /// the checker, bytecode lowerer and runner need no changes.
-
 /// Flatten a nested expression into plain `Arg` (Lit or Var), emitting
 /// `Op::EvalExpr` / `Op::Call` / `Op::Read` / `Op::ArrayRead` pre-ops.
 /// Shared by the parser (all value positions) and desugaring (defaults and
@@ -1197,7 +1198,7 @@ fn infer_inv(mut p: Program) -> Program {
                         push_kind(&mut inv, &mut seen, s, VarKind::Own)
                     }
                 }
-                Op::Read(_, s, _) | Op::Write(s, _, _) | Op::WriteNull(s, _) => {
+                Op::Read(_, s, _) | Op::Write { obj: s, .. } | Op::WriteNull(s, _) => {
                     if !r
                         .effect
                         .iter()
@@ -1222,7 +1223,7 @@ fn infer_inv(mut p: Program) -> Program {
                 Op::EvalExpr { dst: v, .. } => {
                     push_kind(&mut inv, &mut seen, v, VarKind::Const);
                 }
-                Op::Set(v, val) => {
+                Op::Assign { dst: v, src } => {
                     // §9.10: a Set on a declared var is its assignment — do
                     // not also record a kind constraint for it in inv:
                     // seed_inv would pre-introduce the var and make the
@@ -1232,15 +1233,15 @@ fn infer_inv(mut p: Program) -> Program {
                         .iter()
                         .any(|op| matches!(op, Op::Declare(d, _, _) if d == v));
                     if !declared {
-                        let k = match val {
-                            Value::Label(_) => VarKind::Label,
-                            Value::Fn(_) => VarKind::Fn,
+                        let k = match src {
+                            Arg::Lit(Value::Label(_)) => VarKind::Label,
+                            Arg::Lit(Value::Fn(_)) => VarKind::Fn,
                             _ => VarKind::Const,
                         };
                         push_kind(&mut inv, &mut seen, v, k);
                     }
                 }
-                Op::Add(v, _) | Op::AddFieldConst(v, _, _) | Op::AddVar(v, _) => {
+                Op::Add { dst: v, .. } => {
                     // §9.10: skip declared vars (see Op::Set above)
                     if !r
                         .effect

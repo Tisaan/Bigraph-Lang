@@ -266,11 +266,8 @@ fn effect_writes(effects: &[Op], vars: &mut HashSet<String>, fields: &mut HashSe
                 vars.insert(dst.clone());
                 vars.insert(src.clone()); // src becomes null
             }
-            Op::Set(v, _)
-            | Op::Copy(v, _)
-            | Op::Add(v, _)
-            | Op::AddFieldConst(v, _, _)
-            | Op::AddVar(v, _)
+            Op::Assign { dst: v, .. }
+            | Op::Add { dst: v, .. }
             | Op::Read(v, _, _)
             | Op::MoveField(v, _, _)
             | Op::Alloc2(v, _)
@@ -289,7 +286,10 @@ fn effect_writes(effects: &[Op], vars: &mut HashSet<String>, fields: &mut HashSe
             | Op::MapFilter { dst: v, .. } => {
                 vars.insert(v.clone());
             }
-            Op::Write(dst, f, _) | Op::WriteLit(dst, f, _) | Op::WriteNull(dst, f) => {
+            Op::Write {
+                obj: dst, path: f, ..
+            }
+            | Op::WriteNull(dst, f) => {
                 vars.insert(dst.clone());
                 fields.insert(format!("{}.{}", dst, f.rsplit('.').next().unwrap_or(f)));
             }
@@ -341,15 +341,24 @@ fn transfer(program: &Program, effects: &[Op], facts: &mut Facts) -> Transfer {
     let mut out = Transfer::default();
     for (opidx, op) in effects.iter().enumerate() {
         match op {
-            Op::Set(v, val) => {
-                facts.lit.insert(v.clone(), val.clone());
-            }
-            Op::Move(dst, src) | Op::Copy(dst, src) => {
-                if let Some(v) = facts.lit.remove(src) {
-                    facts.lit.insert(dst.clone(), v);
-                } else {
+            Op::Assign { dst, src } => match src {
+                Arg::Lit(val) => {
+                    facts.lit.insert(dst.clone(), val.clone());
+                }
+                Arg::Var(src) => {
+                    if let Some(v) = facts.lit.remove(src) {
+                        facts.lit.insert(dst.clone(), v);
+                    } else {
+                        facts.lit.remove(dst);
+                    }
+                }
+                _ => {
                     facts.lit.remove(dst);
                 }
+            },
+            Op::Move(dst, src) => {
+                facts.lit.remove(src);
+                facts.lit.remove(dst);
             }
             Op::Goto(l, args) => {
                 out.targets.push(l.clone());
@@ -424,9 +433,7 @@ fn transfer(program: &Program, effects: &[Op], facts: &mut Facts) -> Transfer {
             // These make a variable's value unknown. `Add` is deliberately
             // *not* folded: in a loop its value changes indefinitely, which
             // would prevent the fixpoint from converging.
-            Op::Add(v, _)
-            | Op::AddFieldConst(v, _, _)
-            | Op::AddVar(v, _)
+            Op::Add { dst: v, .. }
             | Op::Read(v, _, _)
             | Op::MoveField(v, _, _)
             | Op::Alloc2(v, _)
@@ -455,7 +462,6 @@ fn transfer(program: &Program, effects: &[Op], facts: &mut Facts) -> Transfer {
             }
             Op::GrowPush { dst: None, .. }
             | Op::ArrayWrite { .. }
-            | Op::ArrayWriteLit { .. }
             | Op::ArrayWriteNull { .. }
             | Op::MapRemove { .. }
             | Op::MapFilter { .. } => {}
@@ -463,13 +469,23 @@ fn transfer(program: &Program, effects: &[Op], facts: &mut Facts) -> Transfer {
             // facts; field writes don't change scalar literal facts.
             Op::Ret(_)
             | Op::Borrow(_, _)
-            | Op::Write(_, _, _)
-            | Op::WriteLit(_, _, _)
+            | Op::Write { .. }
             | Op::WriteNull(_, _)
             | Op::Declare(_, _, _)
             | Op::If { .. }
             | Op::While { .. }
-            | Op::Match { .. } => {}
+            | Op::Match { .. }
+            | Op::AddFieldConstOp(..)
+            | Op::SetLit(..)
+            | Op::CopyVar(..)
+            | Op::AddLit(..)
+            | Op::AddVarOp(..)
+            | Op::WriteVar(..)
+            | Op::WriteLitOp(..)
+            | Op::WriteNullOp(..)
+            | Op::ArrayWriteVar { .. }
+            | Op::ArrayWriteLitOp { .. }
+            | Op::ArrayWriteNullOp { .. } => {}
         }
     }
     out

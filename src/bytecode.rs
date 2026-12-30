@@ -66,12 +66,7 @@ pub enum Ins {
     ArrayWrite {
         arr: u32,
         idx: IndexI,
-        src: u32,
-    },
-    ArrayWriteLit {
-        arr: u32,
-        idx: IndexI,
-        val: Value,
+        src: ArgI,
     },
     ArrayWriteNull {
         arr: u32,
@@ -81,24 +76,20 @@ pub enum Ins {
         dst: u32,
         arr: u32,
     },
-    Borrow(u32, u32),          // y, x
-    Read(u32, u32, u32),       // dst, src, path id (dotted path interned once)
-    Write(u32, u32, u32),      // dst, path id, src
-    WriteLit(u32, u32, Value), // dst, path id, lit
-    WriteNull(u32, u32),       // dst, path id
-    Move(u32, u32),            // dst, src
+    Borrow(u32, u32),      // y, x
+    Read(u32, u32, u32),   // dst, src, path id (dotted path interned once)
+    Write(u32, u32, ArgI), // dst, path id, src (var or lit)
+    WriteNull(u32, u32),   // dst, path id
+    Move(u32, u32),        // dst, src
     /// §9.9: value copy `dst = move src` on a const var (from builtin move).
-    Copy(u32, u32), // dst, src
+    Assign(u32, ArgI), // dst, literal or var
     /// §9.10: `var x: T` — declaration-only; no runtime effect (the checker
     /// tracks assignment statically). Kept in the IR so traces/diagnostics
     /// show it.
     Declare(u32, VarKind, Option<Type>),
     MoveField(u32, u32, u32), // dst, src, path id
     Drop(u32),
-    Set(u32, Value),
-    Add(u32, Value),
-    AddFieldConst(u32, u32, u32), // v, src, path id
-    AddVar(u32, u32),             // v, src
+    Add(u32, ArgI), // dst, literal or var
     /// Higher-order array ops (dst, arr, fn var)
     ArrayFilter(u32, u32, u32),
     ArrayFind(u32, u32, u32),
@@ -330,12 +321,7 @@ fn lower_op(op: &Op, low: &mut Lower) -> Ins {
         Op::ArrayWrite { arr, idx, src } => Ins::ArrayWrite {
             arr: low.var(arr),
             idx: lower_index(idx, low),
-            src: low.var(src),
-        },
-        Op::ArrayWriteLit { arr, idx, val } => Ins::ArrayWriteLit {
-            arr: low.var(arr),
-            idx: lower_index(idx, low),
-            val: val.clone(),
+            src: lower_arg(src, low),
         },
         Op::ArrayWriteNull { arr, idx } => Ins::ArrayWriteNull {
             arr: low.var(arr),
@@ -364,18 +350,37 @@ fn lower_op(op: &Op, low: &mut Lower) -> Ins {
         Op::MapFind { dst, map, pred } => Ins::MapFind(low.var(dst), low.var(map), low.var(pred)),
         Op::Borrow(y, x) => Ins::Borrow(low.var(y), low.var(x)),
         Op::Read(dst, src, f) => Ins::Read(low.var(dst), low.var(src), low.path(f)),
-        Op::Write(dst, f, src) => Ins::Write(low.var(dst), low.path(f), low.var(src)),
-        Op::WriteLit(dst, f, val) => Ins::WriteLit(low.var(dst), low.path(f), val.clone()),
+        Op::Write { obj, path, src } => {
+            Ins::Write(low.var(obj), low.path(path), lower_arg(src, low))
+        }
         Op::WriteNull(dst, f) => Ins::WriteNull(low.var(dst), low.path(f)),
         Op::Move(dst, src) => Ins::Move(low.var(dst), low.var(src)),
-        Op::Copy(dst, src) => Ins::Copy(low.var(dst), low.var(src)),
+
         Op::Declare(v, kind, typ) => Ins::Declare(low.var(v), *kind, typ.clone()),
         Op::MoveField(dst, src, path) => Ins::MoveField(low.var(dst), low.var(src), low.path(path)),
         Op::Drop(x) => Ins::Drop(low.var(x)),
-        Op::Set(v, val) => Ins::Set(low.var(v), val.clone()),
-        Op::Add(v, val) => Ins::Add(low.var(v), val.clone()),
-        Op::AddFieldConst(v, src, f) => Ins::AddFieldConst(low.var(v), low.var(src), low.path(f)),
-        Op::AddVar(v, src) => Ins::AddVar(low.var(v), low.var(src)),
+        Op::Assign { dst, src } => Ins::Assign(low.var(dst), lower_arg(src, low)),
+        Op::Add { dst, rhs } => Ins::Add(low.var(dst), lower_arg(rhs, low)),
+        Op::AddFieldConstOp(v, src, field) => Ins::EvalExpr(
+            low.var(v),
+            crate::ast::Expr::Binary(
+                crate::ast::BinOp::Add,
+                Box::new(crate::ast::Expr::Var(v.clone())),
+                Box::new(crate::ast::Expr::Field(src.clone(), field.clone())),
+            ),
+        ),
+        Op::SetLit(..)
+        | Op::CopyVar(..)
+        | Op::AddLit(..)
+        | Op::AddVarOp(..)
+        | Op::WriteVar(..)
+        | Op::WriteLitOp(..)
+        | Op::WriteNullOp(..)
+        | Op::ArrayWriteVar { .. }
+        | Op::ArrayWriteLitOp { .. }
+        | Op::ArrayWriteNullOp { .. } => {
+            panic!("internal: checker-only op reached bytecode lowering")
+        }
         // sugar ops never appear post-desugar
         Op::If { .. } | Op::While { .. } | Op::Match { .. } => {
             panic!("internal: sugar op reached bytecode lowering")
@@ -540,12 +545,7 @@ pub fn op_to_ast(i: &Ins) -> Op {
         Ins::ArrayWrite { arr, idx, src } => Op::ArrayWrite {
             arr: sym::name(*arr),
             idx: idx_to_ast(idx),
-            src: sym::name(*src),
-        },
-        Ins::ArrayWriteLit { arr, idx, val } => Op::ArrayWriteLit {
-            arr: sym::name(*arr),
-            idx: idx_to_ast(idx),
-            val: val.clone(),
+            src: arg_of(src),
         },
         Ins::ArrayWriteNull { arr, idx } => Op::ArrayWriteNull {
             arr: sym::name(*arr),
@@ -596,20 +596,25 @@ pub fn op_to_ast(i: &Ins) -> Op {
         },
         Ins::Borrow(y, x) => Op::Borrow(sym::name(*y), sym::name(*x)),
         Ins::Read(d, s, p) => Op::Read(sym::name(*d), sym::name(*s), sym::name(*p)),
-        Ins::Write(d, p, s) => Op::Write(sym::name(*d), sym::name(*p), sym::name(*s)),
-        Ins::WriteLit(d, p, v) => Op::WriteLit(sym::name(*d), sym::name(*p), v.clone()),
+        Ins::Write(d, p, s) => Op::Write {
+            obj: sym::name(*d),
+            path: sym::name(*p),
+            src: arg_of(s),
+        },
         Ins::WriteNull(d, p) => Op::WriteNull(sym::name(*d), sym::name(*p)),
         Ins::Move(d, s) => Op::Move(sym::name(*d), sym::name(*s)),
-        Ins::Copy(d, s) => Op::Copy(sym::name(*d), sym::name(*s)),
+
         Ins::Declare(v, kind, typ) => Op::Declare(sym::name(*v), *kind, typ.clone()),
         Ins::MoveField(d, s, p) => Op::MoveField(sym::name(*d), sym::name(*s), sym::name(*p)),
         Ins::Drop(x) => Op::Drop(sym::name(*x)),
-        Ins::Set(v, val) => Op::Set(sym::name(*v), val.clone()),
-        Ins::Add(v, val) => Op::Add(sym::name(*v), val.clone()),
-        Ins::AddFieldConst(v, s, p) => {
-            Op::AddFieldConst(sym::name(*v), sym::name(*s), sym::name(*p))
-        }
-        Ins::AddVar(v, s) => Op::AddVar(sym::name(*v), sym::name(*s)),
+        Ins::Assign(v, src) => Op::Assign {
+            dst: sym::name(*v),
+            src: arg_of(src),
+        },
+        Ins::Add(v, rhs) => Op::Add {
+            dst: sym::name(*v),
+            rhs: arg_of(rhs),
+        },
     }
 }
 
@@ -689,9 +694,9 @@ state 'done {
         let w = bc
             .ins
             .iter()
-            .find(|i| matches!(i, Ins::WriteLit(..)))
-            .expect("h.val = 3 lowers to WriteLit");
-        let Ins::WriteLit(dst, path, Value::Int(3)) = w else {
+            .find(|i| matches!(i, Ins::Write(..)))
+            .expect("h.val = 3 lowers to Write");
+        let Ins::Write(dst, path, ArgI::Lit(Value::Int(3))) = w else {
             panic!("unexpected {w:?}")
         };
         assert_eq!(*dst, sym::intern("h"));
@@ -724,9 +729,9 @@ state 'after {
             .clone()
             .map(|i| &bc.ins[i])
             .collect();
-        // ops: Set(tgt, Label), GotoVar(tgt)
+        // ops: Assign(tgt, Lit(Label)), GotoVar(tgt)
         assert!(
-            matches!(ops[0], Ins::Set(v, Value::Label(l)) if *v == sym::intern("tgt") && l == "after")
+            matches!(ops[0], Ins::Assign(v, ArgI::Lit(Value::Label(l))) if *v == sym::intern("tgt") && l == "after")
         );
         assert!(matches!(ops[1], Ins::GotoVar(v) if *v == sym::intern("tgt")));
         // the after block ends in Goto(label-id-of-end)
@@ -894,7 +899,24 @@ state 'after {
             let bi = bc.block_index[&r.name];
             for (opi, op) in r.effect.iter().enumerate() {
                 let ins = &bc.ins[bc.blocks[bi].code.start + opi];
-                assert_eq!(&op_to_ast(ins), op, "op {opi} of rule {}", r.name);
+                let back = op_to_ast(ins);
+                // AddFieldConstOp lowers to an equivalent EvalExpr(Binary(Add, Var, Field)).
+                let back = match (&back, op) {
+                    (
+                        Op::EvalExpr {
+                            dst,
+                            expr: crate::ast::Expr::Binary(crate::ast::BinOp::Add, l, r),
+                        },
+                        Op::AddFieldConstOp(v, src, f),
+                    ) if dst == v
+                        && **l == crate::ast::Expr::Var(v.clone())
+                        && **r == crate::ast::Expr::Field(src.clone(), f.clone()) =>
+                    {
+                        op.clone()
+                    }
+                    _ => back,
+                };
+                assert_eq!(&back, op, "op {opi} of rule {}", r.name);
             }
         }
     }

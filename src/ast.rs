@@ -1012,6 +1012,7 @@ impl BinOp {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::enum_variant_names)] // internal-only checker-normalisation variants
 pub enum Op {
     /// Evaluate an expression into `dst` (used to materialise non-literal
     /// default parameter values at a call site).
@@ -1070,13 +1071,8 @@ pub enum Op {
     ArrayWrite {
         arr: String,
         idx: Index,
-        src: String,
-    }, // a[i] = v
-    ArrayWriteLit {
-        arr: String,
-        idx: Index,
-        val: Value,
-    },
+        src: Arg,
+    }, // a[i] = v (var or literal)
     ArrayWriteNull {
         arr: String,
         idx: Index,
@@ -1131,15 +1127,18 @@ pub enum Op {
         dst: String,
         arr: String,
     },
-    Borrow(String, String),          // y := &x
-    Read(String, String, String),    // y := x.field
-    Write(String, String, String), // x.field := y (data field, or pointer field if the type says @T)
-    WriteLit(String, String, Value), // x.field := <literal> (sugar)
-    WriteNull(String, String),     // x.field := null (pointer field)
-    Move(String, String),          // y := move x (own handle)
+    Borrow(String, String),       // y := &x
+    Read(String, String, String), // y := x.field
+    Write {
+        obj: String,
+        path: String,
+        src: Arg,
+    }, // x.field := y (var or lit)
+    WriteNull(String, String),    // x.field := null (pointer field)
+    Move(String, String),         // y := move x (own handle)
     /// §9.9: `y = move x` where x is a value (const) var — a copy, not an
     /// ownership move. Produced by `call builtin move` on value vars.
-    Copy(String, String), // y := x (value copy)
+    // Copy(String, String) is internal-only (checker normalisation).
     /// §9.10 (v0.2.5): `var x: T` — declaration-only variable. The var enters
     /// the current scope with a declared kind/sort but **no value**; it must be
     /// assigned by some op before any read (definite-assignment check in the
@@ -1147,10 +1146,41 @@ pub enum Op {
     Declare(String, VarKind, Option<Type>),
     MoveField(String, String, String), // y := move x.f.g — move out of a pointer field path
     Drop(String),
-    Set(String, Value),
-    Add(String, Value),                    // numeric only, checked
-    AddFieldConst(String, String, String), // acc += h.next.val (v1 sugar)
-    AddVar(String, String),                // acc += x — add a const var's value
+    /// Assign a literal or copy a variable into `dst`.
+    Assign {
+        dst: String,
+        src: Arg,
+    },
+    /// Add a literal or variable into `dst` (numeric only).
+    Add {
+        dst: String,
+        rhs: Arg,
+    },
+    // --- internal-only checker-normalisation forms (never emitted by the
+    // parser or bytecode lowerer) ---
+    SetLit(String, Value),
+    CopyVar(String, String),
+    AddLit(String, Value),
+    AddVarOp(String, String),
+    AddFieldConstOp(String, String, String),
+    WriteVar(String, String, String),
+    WriteLitOp(String, String, Value),
+    WriteNullOp(String, String),
+    ArrayWriteVar {
+        arr: String,
+        idx: Index,
+        src: String,
+    },
+    ArrayWriteLitOp {
+        arr: String,
+        idx: Index,
+        val: Value,
+    },
+    ArrayWriteNullOp {
+        arr: String,
+        idx: Index,
+    },
+
     /// Sugar: desugars to dispatch rules (see sugar.rs).
     If {
         cond: Box<Guard>,
@@ -1181,6 +1211,13 @@ impl Op {
         use crate::builtins::Builtin as B;
         let v = |s: &str| Arg::Var(s.to_string());
         let lit = |x: Value| Arg::Lit(x);
+        let arg_of = |a: &Arg| -> Arg {
+            match a {
+                Arg::Var(v) => Arg::Var(v.clone()),
+                Arg::Lit(v) => Arg::Lit(v.clone()),
+                _ => Arg::Lit(Value::Null),
+            }
+        };
         let idx = |i: &Index| match i {
             Index::Var(s) => v(s),
             Index::Lit(n) => lit(Value::Int(*n)),
@@ -1207,14 +1244,9 @@ impl Op {
                 vec![v(x), lit(Value::Sym(path.clone()))],
                 Some(d.clone()),
             ),
-            Op::Write(x, path, src) => (
+            Op::Write { obj, path, src } => (
                 B::Write,
-                vec![v(x), lit(Value::Sym(path.clone())), v(src)],
-                None,
-            ),
-            Op::WriteLit(x, path, val) => (
-                B::Write,
-                vec![v(x), lit(Value::Sym(path.clone())), lit(val.clone())],
+                vec![v(obj), lit(Value::Sym(path.clone())), arg_of(src)],
                 None,
             ),
             Op::WriteNull(x, path) => (
@@ -1228,10 +1260,8 @@ impl Op {
                 (B::ArrayRead, vec![v(arr), idx(i)], Some(dst.clone()))
             }
             Op::ArrayWrite { arr, idx: i, src } => {
-                (B::ArrayWrite, vec![v(arr), idx(i), v(src)], None)
-            }
-            Op::ArrayWriteLit { arr, idx: i, val } => {
-                (B::ArrayWrite, vec![v(arr), idx(i), lit(val.clone())], None)
+                let a = arg_of(src);
+                (B::ArrayWrite, vec![v(arr), idx(i), a], None)
             }
             Op::ArrayWriteNull { arr, idx: i } => {
                 (B::ArrayWrite, vec![v(arr), idx(i), lit(Value::Null)], None)
@@ -1254,8 +1284,7 @@ impl Op {
             Op::MapFind { dst, map, pred } => {
                 (B::MapFind, vec![v(map), v(pred)], Some(dst.clone()))
             }
-            Op::Add(x, val) => (B::Add, vec![v(x), lit(val.clone())], None),
-            Op::AddVar(x, src) => (B::Add, vec![v(x), v(src)], None),
+            Op::Add { dst, rhs } => (B::Add, vec![v(dst), arg_of(rhs)], None),
             Op::GrowPush { arr, arg, dst } => {
                 (B::ArrayPush, vec![v(arr), arg.clone()], dst.clone())
             }

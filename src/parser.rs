@@ -1923,8 +1923,14 @@ impl Parser {
         if method == "add" && dst.is_none() && all.len() == 2 {
             let rest = all.remove(1);
             return Ok(match rest {
-                Arg::Lit(v) => Op::Add(recv, v),
-                Arg::Var(src) => Op::AddVar(recv, src),
+                Arg::Lit(v) => Op::Add {
+                    dst: recv,
+                    rhs: Arg::Lit(v),
+                },
+                Arg::Var(src) => Op::Add {
+                    dst: recv,
+                    rhs: Arg::Var(src),
+                },
                 _ => {
                     return Err(
                         self.err_at(&loc, "add argument must be a number or var".to_string())
@@ -2237,10 +2243,8 @@ impl Parser {
                     let idx = self.parse_index()?;
                     self.eat_punct('=')?;
                     return match self.parse_value_expr()? {
-                        Arg::Var(src) => Ok(Op::ArrayWrite { arr: dst, idx, src }),
                         Arg::Lit(Value::Null) => Ok(Op::ArrayWriteNull { arr: dst, idx }),
-                        Arg::Lit(val) => Ok(Op::ArrayWriteLit { arr: dst, idx, val }),
-                        _ => unreachable!(),
+                        src => Ok(Op::ArrayWrite { arr: dst, idx, src }),
                     };
                 }
                 // field write: dst.field = value | dst.field = srcvar | dst.field = null
@@ -2248,10 +2252,12 @@ impl Parser {
                     let f = self.parse_path_tail()?;
                     self.eat_punct('=')?;
                     return match self.parse_value_expr()? {
-                        Arg::Var(src) => Ok(Op::Write(dst, f, src)),
                         Arg::Lit(Value::Null) => Ok(Op::WriteNull(dst, f)),
-                        Arg::Lit(val) => Ok(Op::WriteLit(dst, f, val)),
-                        _ => unreachable!(),
+                        src => Ok(Op::Write {
+                            obj: dst,
+                            path: f,
+                            src,
+                        }),
                     };
                 }
                 match self.next() {
@@ -2285,11 +2291,7 @@ impl Parser {
                                 ) {
                                     self.pos = start;
                                     let arg = self.parse_value_expr()?;
-                                    return Ok(match arg {
-                                        Arg::Lit(val) => Op::Set(dst, val),
-                                        Arg::Var(src) => Op::Copy(dst, src),
-                                        _ => unreachable!(),
-                                    });
+                                    return Ok(Op::Assign { dst, src: arg });
                                 }
                                 if matches!(self.peek(), Tok::Punct('.')) {
                                     let f = self.parse_path_tail()?;
@@ -2297,7 +2299,7 @@ impl Parser {
                                 }
                                 // plain `dst = src` is a VALUE copy, not an
                                 // ownership move — `move` is only for own handles.
-                                Ok(Op::Copy(dst, recv))
+                                Ok(Op::Assign { dst, src: Arg::Var(recv) })
                             }
                             Tok::Kw("call") => {
                                 self.next();
@@ -2353,11 +2355,10 @@ impl Parser {
                             | Tok::Kw("builtin")
                             | Tok::Punct('(')
                             | Tok::Punct('-')
-                            | Tok::Punct('!') => match self.parse_value_expr()? {
-                                Arg::Lit(val) => Ok(Op::Set(dst, val)),
-                                Arg::Var(tmp) => Ok(Op::Copy(dst, tmp)),
-                                _ => unreachable!(),
-                            },
+                            | Tok::Punct('!') => {
+                                let src = self.parse_value_expr()?;
+                                Ok(Op::Assign { dst, src })
+                            }
                             Tok::Kw("len") => {
                                 self.next();
                                 self.eat_punct('(')?;
@@ -2390,7 +2391,7 @@ impl Parser {
                             {
                                 self.next();
                                 let f = self.parse_path_tail()?;
-                                Ok(Op::AddFieldConst(dst, src, f))
+                                Ok(Op::AddFieldConstOp(dst, src, f))
                             }
                             Tok::Int(_)
                             | Tok::Float(_)
@@ -2398,11 +2399,10 @@ impl Parser {
                             | Tok::Kw("call")
                             | Tok::Punct('(')
                             | Tok::Punct('-')
-                            | Tok::Punct('!') => match self.parse_value_expr()? {
-                                Arg::Lit(val) => Ok(Op::Add(dst, val)),
-                                Arg::Var(tmp) => Ok(Op::AddVar(dst, tmp)),
-                                _ => unreachable!(),
-                            },
+                            | Tok::Punct('!') => {
+                                let rhs = self.parse_value_expr()?;
+                                Ok(Op::Add { dst, rhs })
+                            }
                             t => Err(self.err_at(
                                 &loc,
                                 format!(
@@ -2686,7 +2686,7 @@ mod tests {
             p.rules[0]
                 .effect
                 .iter()
-                .any(|op| matches!(op, Op::Set(v, Value::Label(l)) if v == "cont" && l == "after"))
+                .any(|op| matches!(op, Op::Assign { dst, src: Arg::Lit(Value::Label(l)) } if dst == "cont" && l == "after"))
         );
     }
 
@@ -2788,7 +2788,7 @@ mod tests {
             p.rules[0]
                 .effect
                 .iter()
-                .any(|op| matches!(op, Op::Set(v, Value::Builtin(b)) if v == "op" && b == "drop"))
+                .any(|op| matches!(op, Op::Assign { dst, src: Arg::Lit(Value::Builtin(b)) } if dst == "op" && b == "drop"))
         );
         // unknown builtin name is a parse error
         assert!(parse("state 'start { rule start { op = builtin nope; goto(end) } }\n").is_err());
@@ -3072,7 +3072,7 @@ state 'start {
         assert!(
             p.rules[0].effect.iter().any(|op| matches!(
                 op,
-                Op::ArrayWriteLit { arr, idx: Index::Sym(s), val: Value::Int(7) } if arr == "b" && s == "val"
+                Op::ArrayWrite { arr, idx: Index::Sym(s), src: Arg::Lit(Value::Int(7)) } if arr == "b" && s == "val"
             )),
             "expected Index::Sym field write, got: {:?}",
             p.rules[0].effect
@@ -3157,7 +3157,7 @@ state 'start {
         assert!(ops.iter().any(|o| matches!(o, Op::MapRemove { .. })));
         assert!(ops.iter().any(|o| matches!(o, Op::ArrayCount { .. })));
         assert!(ops.iter().any(|o| matches!(o, Op::Drop(..))));
-        assert!(ops.iter().any(|o| matches!(o, Op::Add(..))));
+        assert!(ops.iter().any(|o| matches!(o, Op::Add { .. })));
     }
 
     #[test]
@@ -3297,7 +3297,7 @@ state 'check (x: int, y: int) {
         )
         .expect("expressions must parse in all value positions");
         let ops = &p.rules[0].effect;
-        assert!(ops.iter().any(|o| matches!(o, Op::Write(..))));
+        assert!(ops.iter().any(|o| matches!(o, Op::Write { .. })));
         assert!(ops.iter().any(|o| matches!(o, Op::EvalExpr { .. })));
     }
 }
