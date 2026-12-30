@@ -19,6 +19,14 @@
 - [x] Counterexample-driven error messages (Z-3), colored error message
 - [ ] path-sensitive join pruning with z3
 - [x] SMT-inferred loop invariants (simplified: Null/NotNull from guards)
+- [x] General expressions in guards (EqExpr/NeExpr/CmpExpr)
+- [x] Compile-time constant folding for pure calls
+- [x] ParamType::FullType — lossless type projection
+- [x] Deep structural type checking (Issues 1+6)
+- [x] Expr::CallVar — indirect calls in expressions
+- [x] General expressions in ret
+- [x] Chained indexing (a[0][0])
+- [x] Audit fixes: eval_isnull_at, numeric guards, cross-state scope, self-move, recursion limits, join_heaps dedup, heap destruction cleanup
 ## 0.3.X
 - IO
 - Effect

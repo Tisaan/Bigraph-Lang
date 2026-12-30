@@ -33,7 +33,28 @@ On top of 0.2.5:
   types and lengths, maps compare key/value types, handles compare target type
   names. `Type::fits()` provides structural subtyping; `Summary::reconstruct_type()`
   rebuilds a `Type` from the checker's parallel maps so `Type` serves as the
-  unified representation at the call-checking boundary.
+  unified representation at the call-checking boundary. Fn values are resolved
+  to their full `FnSigType` via the program, enabling detailed signature
+  comparison at the call site.
+- **Indirect calls in expressions (`Expr::CallVar`)**: `call *f(args)` now
+  works in any expression position, not just as a statement — `ret call *f(x)`,
+  `x = call *f(y) + 1`, etc. Added `Expr::CallVar` variant, parser support,
+  and flattening to `Op::CallVar` pre-ops.
+- **General expressions in `ret`**: `ret` now accepts arbitrary expressions
+  like `ret n.val + a[0]` and `ret a[0] + a[1] * 2`. Fixed the parser's field
+  fast-path to only trigger when the field access is the complete expression.
+- **Chained indexing**: `a[0][0]` now works in expressions. `Expr::Index` takes
+  `Box<Expr>` as its base, and `flatten_expr` recursively flattens nested
+  indexing into separate `ArrayRead` pre-ops. The `ArrayRead` builtin's return
+  type propagation now registers nested containers correctly.
+- **Audit fixes — soundness & correctness**:
+  - `eval_isnull_at` now correctly treats `Some(Value::Null)` as null
+  - Numeric guards reject non-numeric operands instead of coercing to 0.0
+  - Cross-state `goto` clears the destination scope before transferring vars
+  - Self-move (`x = move x`) is a no-op instead of corrupting the heap
+  - Recursion depth limits in runner (`do_call`) and parser (`parse_expr`)
+  - `join_heaps` deduplicates ports (was double-counting shared ports)
+  - `Heap::drop` cleans up stale `values`/`field_values` entries
 
 ## 0.2.5 — 2026-12-24
 
