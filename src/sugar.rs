@@ -738,6 +738,19 @@ pub fn flatten_expr<F: FnMut() -> String>(
             });
             Arg::Var(tmp)
         }
+        Expr::CallVar { var, args } => {
+            let flat: Vec<Arg> = args
+                .into_iter()
+                .map(|a| flatten_expr(a, pre, fresh))
+                .collect();
+            let tmp = fresh();
+            pre.push(Op::CallVar {
+                var,
+                args: flat,
+                dst: Some(tmp.clone()),
+            });
+            Arg::Var(tmp)
+        }
     }
 }
 

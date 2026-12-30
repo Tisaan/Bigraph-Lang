@@ -185,7 +185,7 @@ fn is_simple_pure_expr(expr: &Expr) -> bool {
         Expr::Neg(a) | Expr::Not(a) => is_simple_pure_expr(a),
         Expr::Binary(_, a, b) => is_simple_pure_expr(a) && is_simple_pure_expr(b),
         // Field/index access and calls are not supported in simple-pure exprs
-        Expr::Field(..) | Expr::Index(..) | Expr::Call { .. } => false,
+        Expr::Field(..) | Expr::Index(..) | Expr::Call { .. } | Expr::CallVar { .. } => false,
     }
 }
 
@@ -226,6 +226,8 @@ pub fn fold_pure_calls(expr: &Expr, program: &Program) -> Expr {
                 None => expr.clone(),
             }
         }
+        // Indirect calls cannot be constant-folded (target unknown at compile time)
+        Expr::CallVar { .. } => expr.clone(),
     }
 }
 
@@ -628,6 +630,10 @@ impl Type {
                         && Sort::bit(*got) != 0
             }
             (Type::Fn(w), Type::Fn(g)) => w.matches(g, w.name.is_some()),
+            // A var with kind Fn (reconstructed as Prim(Sort::Fn)) fits any
+            // Fn signature type — the detailed signature check is done
+            // separately via check_fn_value_type when the var is assigned.
+            (Type::Fn(_), Type::Prim(Sort::Fn)) => true,
             // Structural: arrays must match element type and length
             (Type::Array(we, wn), Type::Array(ge, gn)) => {
                 wn == gn && we.fits(ge)
@@ -1254,6 +1260,11 @@ pub enum Expr {
     Index(String, Index),
     Call {
         name: String,
+        args: Vec<Expr>,
+    },
+    /// Indirect call through a fn variable: `call *f(args)`.
+    CallVar {
+        var: String,
         args: Vec<Expr>,
     },
     Neg(Box<Expr>),

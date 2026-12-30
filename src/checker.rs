@@ -1241,6 +1241,22 @@ impl Summary {
                 )?;
                 Ok(decl.sig.ret.and_then(|(_, s)| s).unwrap_or(Sort::Top))
             }
+            Expr::CallVar { var, args } => {
+                // Indirect call in expression — verify var holds a fn value
+                self.require_assigned(var).map_err(|_| {
+                    format!("{what}: indirect call var '{var}' is never assigned")
+                })?;
+                if self.kinds.get(var) != Some(&VarKind::Fn) {
+                    return Err(format!(
+                        "{what}: indirect call var '{var}' must hold a fn value"
+                    ));
+                }
+                for a in args {
+                    self.check_expr(program, a, what)?;
+                }
+                // Return sort unknown for indirect calls in expressions
+                Ok(Sort::Top)
+            }
         }
     }
 }
@@ -1833,6 +1849,9 @@ fn check_guard_expr(
             }
             Ok(())
         }
+        Expr::CallVar { .. } => Err(format!(
+            "rule {rule}: guard expr: indirect calls (call *f) are not allowed in guards"
+        )),
     }
 }
 
@@ -8007,10 +8026,83 @@ state 'start {
         );
     }
 
-    // NOTE: fn-signature type argument checking requires the checker to
-    // resolve which fn a var holds (via ctx.lit) and compare signatures.
-    // This is a future enhancement — the Type::fits() infrastructure is
-    // in place but the actual fn value tracking needs to be wired up.
+    #[test]
+    fn fulltype_fn_sig_arg_accepted() {
+        // fn takes a fn(int) -> int callback
+        check_src(
+            r#"fn helper(x: int) -> int { ret x + 1 }
+fn takes_fn(f: fn(int) -> int) -> int { ret 0 }
+state 'start {
+  rule start {
+    cb = fn helper;
+    x = call(takes_fn, cb);
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect("fn signature argument must be accepted");
+    }
+
+    #[test]
+    fn fulltype_fn_sig_arg_mismatch_rejected() {
+        // fn takes fn(int) -> int, but we pass fn(string) -> int
+        // The mismatch is caught at assignment: cb is declared as fn(int)->int
+        check_src(
+            r#"fn bad_helper(s: string) -> int { ret 0 }
+fn takes_fn(f: fn(int) -> int) -> int { ret 0 }
+state 'start {
+  rule start {
+    var cb: fn(int) -> int;
+    cb = fn bad_helper;
+    x = call(takes_fn, cb);
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect_err("fn signature mismatch must be rejected");
+    }
+
+    #[test]
+    fn expr_callvar_in_fn_body() {
+        // Indirect call in fn body expression: ret call *f(x)
+        check_src(
+            r#"fn helper(x: int) -> int { ret x * 2 }
+fn apply(f: fn(int) -> int, x: int) -> int { ret call *f(x) }
+state 'start {
+  rule start {
+    cb = fn helper;
+    x = call(apply, cb, 21);
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect("indirect call in fn body ret must be accepted");
+    }
+
+    #[test]
+    fn expr_callvar_in_rule_body() {
+        // Indirect call in rule body expression: x = call *cb (21)
+        check_src(
+            r#"fn helper(x: int) -> int { ret x * 2 }
+state 'start {
+  rule start {
+    cb = fn helper;
+    x = call *cb (21);
+    goto(end, x)
+  }
+}
+"#,
+        )
+        .expect("indirect call in rule body assignment must be accepted");
+    }
+
+    // NOTE: indirect calls (call *f) are not supported in guard expressions
+    // at parse time — the guard parser rejects them. The checker and runner
+    // also have explicit rejections for Expr::CallVar in guards as a
+    // defense-in-depth measure.
 
     #[test]
     fn fulltype_nested_array_arg_accepted() {

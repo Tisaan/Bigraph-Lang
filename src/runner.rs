@@ -2110,6 +2110,9 @@ impl Runner {
                 // v0.2.6: simple pure function calls in guard expressions.
                 self.eval_simple_pure_call(index, name, args)?
             }
+            Expr::CallVar { .. } => {
+                return Err("indirect calls (call *f) are not allowed in guard expressions".into());
+            }
         })
     }
 
@@ -2252,7 +2255,7 @@ impl Runner {
                         BinOp::Or => Value::Bool(truthy(&va) || truthy(&vb)),
                     }
                 }
-                Expr::Field(..) | Expr::Index(..) | Expr::Call { .. } => {
+                Expr::Field(..) | Expr::Index(..) | Expr::Call { .. } | Expr::CallVar { .. } => {
                     return Err(format!(
                         "pure call({fn_name}): field/index/call not supported in simple-pure expressions"
                     ))
@@ -3715,8 +3718,87 @@ state 'start {
         assert_eq!(acc, Value::Int(42));
     }
 
-    // NOTE: fn-signature type argument checking at runtime requires
-    // resolving which fn a var holds — future enhancement.
+    #[test]
+    fn fulltype_fn_take_fn_sig_run() {
+        let acc = run_acc(
+            r#"fn helper(x: int) -> int { ret x * 2 }
+fn apply(f: fn(int) -> int, x: int) -> int { ret call *f(x) }
+state 'start {
+  rule start {
+    cb = fn helper;
+    x = call(apply, cb, 21);
+    acc = x;
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(42));
+    }
+
+    #[test]
+    fn expr_callvar_fn_body_run() {
+        let acc = run_acc(
+            r#"fn helper(x: int) -> int { ret x * 2 }
+fn apply(f: fn(int) -> int, x: int) -> int { ret call *f(x) }
+state 'start {
+  rule start {
+    cb = fn helper;
+    x = call(apply, cb, 21);
+    acc = x;
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(42));
+    }
+
+    #[test]
+    fn expr_callvar_rule_body_run() {
+        let acc = run_acc(
+            r#"fn helper(x: int) -> int { ret x * 2 }
+state 'start {
+  rule start {
+    cb = fn helper;
+    x = call *cb (21);
+    acc = x;
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(42));
+    }
+
+    #[test]
+    fn fn_body_full_ops_run() {
+        // Fn body with writes, reads, indirect calls, field access
+        let acc = run_acc(
+            r#"fn helper(x: int) -> int { ret x * 2 }
+type Node = { val: int }
+fn complex(f: fn(int) -> int) -> int {
+  alloc(a, [int; 3]);
+  a[0] = 10;
+  a[1] = call *f (a[0]);
+  alloc(n, Node);
+  n.val = a[1];
+  r = n.val;
+  r += a[0];
+  ret r
+}
+state 'start {
+  rule start {
+    cb = fn helper;
+    x = call(complex, cb);
+    acc = x;
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(30));
+    }
 
     #[test]
     fn fulltype_union_arg_run() {

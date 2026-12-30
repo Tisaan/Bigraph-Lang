@@ -847,12 +847,17 @@ impl Parser {
             }
             Tok::Kw("call") => {
                 self.next();
+                // Indirect call: call *f(args)
+                let indirect = matches!(self.peek(), Tok::Punct('*'));
+                if indirect {
+                    self.next(); // '*'
+                }
                 let parenthesised = matches!(self.peek(), Tok::Punct('('));
                 if parenthesised {
                     self.next();
                 }
                 let name = self.ident()?;
-                if name == "builtin" {
+                if !indirect && name == "builtin" {
                     return Err(self.err_at(
                         &loc,
                         "builtin calls are not allowed inside default expressions".to_string(),
@@ -875,7 +880,11 @@ impl Parser {
                 if parenthesised {
                     self.eat_punct(')')?;
                 }
-                Ok(Expr::Call { name, args })
+                if indirect {
+                    Ok(Expr::CallVar { var: name, args })
+                } else {
+                    Ok(Expr::Call { name, args })
+                }
             }
             Tok::Int(_)
             | Tok::Float(_)
