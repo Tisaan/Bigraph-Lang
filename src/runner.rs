@@ -71,6 +71,9 @@ pub struct Runner {
     cached_bc: Option<Bytecode>,
     cached_tables: Option<BytecodeTables>,
     max_steps: usize,
+    /// v0.2.6 audit fix: recursion depth limit to prevent stack overflow
+    /// from deeply nested expressions or recursive function calls.
+    call_depth: usize,
 }
 
 impl Runner {
@@ -88,6 +91,7 @@ impl Runner {
             cached_bc: None,
             cached_tables: None,
             max_steps: 10_000,
+            call_depth: 0,
         }
     }
 
@@ -790,6 +794,28 @@ impl Runner {
     /// handles, sharing refs) and jump to the function's unguarded body.
     #[allow(clippy::too_many_arguments)]
     fn do_call(
+        &mut self,
+        fname: &str,
+        args: &[ArgI],
+        dst: &Option<u32>,
+        ret_label: u32,
+        next_pc: &mut (u32, usize),
+        index: &ProgramIndex,
+    ) -> Result<(), String> {
+        // v0.2.6 audit fix: recursion depth limit
+        const MAX_CALL_DEPTH: usize = 1000;
+        if self.call_depth >= MAX_CALL_DEPTH {
+            return Err(format!(
+                "call({fname}): maximum call depth ({MAX_CALL_DEPTH}) exceeded — possible infinite recursion"
+            ));
+        }
+        self.call_depth += 1;
+        let result = self.do_call_inner(fname, args, dst, ret_label, next_pc, index);
+        self.call_depth -= 1;
+        result
+    }
+
+    fn do_call_inner(
         &mut self,
         fname: &str,
         args: &[ArgI],

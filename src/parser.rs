@@ -341,6 +341,8 @@ pub struct Parser {
     pos: usize,
     /// Pre-ops (EvalExpr / Op::Call) emitted while lowering expressions.
     pending: Vec<Op>,
+    /// v0.2.6 audit fix: recursion depth limit for nested expressions
+    depth: usize,
 }
 
 type PResult<T> = Result<T, String>;
@@ -366,6 +368,7 @@ impl Parser {
             offs,
             pos: 0,
             pending: Vec::new(),
+            depth: 0,
         })
     }
 
@@ -743,6 +746,18 @@ impl Parser {
     // primary (literals, vars, call(f, …), parenthesized expressions).
 
     fn parse_expr(&mut self) -> PResult<crate::ast::Expr> {
+        // v0.2.6 audit fix: recursion depth limit for nested expressions
+        const MAX_PARSE_DEPTH: usize = 500;
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(self.err("expression nesting too deep — possible parser recursion issue"));
+        }
+        self.depth += 1;
+        let result = self.parse_expr_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_expr_inner(&mut self) -> PResult<crate::ast::Expr> {
         use crate::ast::{BinOp, Expr};
         let mut lhs = self.parse_expr_and()?;
         while matches!(self.peek(), Tok::Punct('|'))
