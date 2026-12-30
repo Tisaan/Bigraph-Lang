@@ -702,6 +702,13 @@ impl Summary {
         }
         // Result binding type from the dependent return signature.
         if let Some(d) = dst {
+            // v0.2.6: reject dst on unit-returning calls
+            if sig.ret.is_none() {
+                return Err(format!(
+                    "{what}: cannot bind result to '{}' — this call returns unit",
+                    d
+                ));
+            }
             let ret_kind = match sig.ret {
                 Some(P::Kind(k, s)) => {
                     self.kinds.insert(d.clone(), k);
