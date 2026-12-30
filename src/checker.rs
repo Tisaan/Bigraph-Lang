@@ -4142,8 +4142,25 @@ fn check_op_inner(
             // §9.9: value copy — read src's literal/sort into dst
             ctx.require_assigned(src)?;
             ctx.mark_assigned(dst);
+            // If dst was previously an own handle, clear its link state
+            if let Some(old_kind) = ctx.kinds.get(dst).copied()
+                && old_kind == VarKind::Own
+            {
+                if let Some(&old_n) = ctx.vals.get(dst) {
+                    ctx.heap.detach_port(crate::heap::Port::Own(old_n));
+                }
+                ctx.grades.remove(dst);
+                ctx.alive.remove(dst);
+                ctx.types.remove(dst);
+                ctx.tags.remove(dst);
+                ctx.arrays.remove(dst);
+                ctx.grows.remove(dst);
+                ctx.maps.remove(dst);
+                ctx.index_sigs.remove(dst);
+            }
             let n = ctx.var_num(src, VarKind::Const);
             let d = ctx.var_num(dst, VarKind::Const);
+            ctx.kinds.insert(dst.clone(), VarKind::Const);
             if let Some(v) = ctx.heap.get_value(n).cloned() {
                 ctx.heap.set_value(d, v.clone());
                 ctx.lit.insert(dst.clone(), v);
@@ -4295,6 +4312,24 @@ fn check_op_inner(
                     "{v} = builtin {b}: '{v}' is declared as a function-signature type {} — a built-in value cannot be assigned here",
                     sig.name()
                 ));
+            }
+            // If the var was previously an own handle, clear its link state
+            if let Some(old_kind) = ctx.kinds.get(v).copied()
+                && old_kind == VarKind::Own
+                && kind != VarKind::Own
+            {
+                // Clear own link and related state
+                if let Some(&old_n) = ctx.vals.get(v) {
+                    ctx.heap.detach_port(crate::heap::Port::Own(old_n));
+                }
+                ctx.grades.remove(v);
+                ctx.alive.remove(v);
+                ctx.types.remove(v);
+                ctx.tags.remove(v);
+                ctx.arrays.remove(v);
+                ctx.grows.remove(v);
+                ctx.maps.remove(v);
+                ctx.index_sigs.remove(v);
             }
             let n = ctx.var_num(v, kind);
             ctx.kinds.insert(v.clone(), kind); // §9.9: Set re-asserts the kind
