@@ -4671,6 +4671,10 @@ fn check_op_inner(
             Ok(())
         }
         Op::Move(dst, src) => {
+            // v0.2.6 audit fix: self-move (x = move x) is a no-op
+            if dst == src {
+                return Ok(());
+            }
             ctx.require_assigned(src)?;
             ctx.mark_assigned(dst);
             // Check the source kind: own handles are moved, value vars are copied

@@ -169,6 +169,11 @@ impl Runner {
             return Ok((target, 0)); // same state scope: nothing to transfer
         }
 
+        // v0.2.6 audit fix: clear the destination scope before transferring
+        // variables. Stale vars from a previous visit to this state must
+        // not leak into the new entry.
+        self.vars.retain(|(d, s, _), _| *d != depth || *s != dst_scope);
+
         // §9.7: `goto('state, *)` (ArgI::All) expands to every var in the
         // current scope; `goto('state, @)` (ArgI::SameAsEntry) expands to the
         // entry interface of the current scope. Collect ids up front (the
@@ -1889,16 +1894,19 @@ impl Runner {
                 self.heap.clear_ptr_field(obj_id, &last_seg);
             }
             Ins::Move(dst, src) => {
-                let sn = self.var_num(*src);
-                let dn = self.var_num(*dst);
-                // Check if source is an own handle (has an own port link)
-                if self.heap.link_of(&crate::heap::Port::Own(sn)).is_some() {
-                    // Ownership move
-                    self.heap.rewire_own(sn, dn);
-                } else {
-                    // Value copy
-                    if let Some(val) = self.heap.get_value(sn).cloned() {
-                        self.heap.set_value(dn, val);
+                // v0.2.6 audit fix: self-move (x = move x) is a no-op
+                if dst != src {
+                    let sn = self.var_num(*src);
+                    let dn = self.var_num(*dst);
+                    // Check if source is an own handle (has an own port link)
+                    if self.heap.link_of(&crate::heap::Port::Own(sn)).is_some() {
+                        // Ownership move
+                        self.heap.rewire_own(sn, dn);
+                    } else {
+                        // Value copy
+                        if let Some(val) = self.heap.get_value(sn).cloned() {
+                            self.heap.set_value(dn, val);
+                        }
                     }
                 }
             }
