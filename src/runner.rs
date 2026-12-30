@@ -2011,11 +2011,43 @@ impl Runner {
                             (Value::Int(x), Value::Int(y), _) => {
                                 let (x, y) = (*x, *y);
                                 match op {
-                                    BinOp::Add => Value::Int(x.wrapping_add(y)),
-                                    BinOp::Sub => Value::Int(x.wrapping_sub(y)),
-                                    BinOp::Mul => Value::Int(x.wrapping_mul(y)),
-                                    BinOp::Div if y != 0 => Value::Int(x / y),
-                                    BinOp::Mod if y != 0 => Value::Int(x % y),
+                                    // v0.2.6: use checked arithmetic — wrapping
+                                    // silently produces wrong results on overflow.
+                                    BinOp::Add => match x.checked_add(y) {
+                                        Some(r) => Value::Int(r),
+                                        None => return Err(format!(
+                                            "integer overflow in '{}': {} + {}",
+                                            op.symbol(), x, y
+                                        )),
+                                    },
+                                    BinOp::Sub => match x.checked_sub(y) {
+                                        Some(r) => Value::Int(r),
+                                        None => return Err(format!(
+                                            "integer overflow in '{}': {} - {}",
+                                            op.symbol(), x, y
+                                        )),
+                                    },
+                                    BinOp::Mul => match x.checked_mul(y) {
+                                        Some(r) => Value::Int(r),
+                                        None => return Err(format!(
+                                            "integer overflow in '{}': {} * {}",
+                                            op.symbol(), x, y
+                                        )),
+                                    },
+                                    BinOp::Div if y != 0 => match x.checked_div(y) {
+                                        Some(r) => Value::Int(r),
+                                        None => return Err(format!(
+                                            "integer overflow in division: {} / {}",
+                                            x, y
+                                        )),
+                                    },
+                                    BinOp::Mod if y != 0 => match x.checked_rem(y) {
+                                        Some(r) => Value::Int(r),
+                                        None => return Err(format!(
+                                            "integer overflow in modulo: {} % {}",
+                                            x, y
+                                        )),
+                                    },
                                     _ => {
                                         return Err(format!(
                                             "'{}' with invalid/zero divisor",

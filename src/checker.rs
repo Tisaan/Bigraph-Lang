@@ -200,7 +200,10 @@ impl Summary {
             return *g;
         }
         if let Some(&n) = self.vals.get(name) {
-            return self.heap.grade_of(n, "own").unwrap_or(0) as u8;
+            // v0.2.6: saturate instead of truncate — heap grades are usize
+            // and can exceed u8::MAX. Clamp to the lattice {0, 1, 2}.
+            let g = self.heap.grade_of(n, "own").unwrap_or(0);
+            return g.min(2) as u8;
         }
         0
     }
@@ -964,6 +967,15 @@ pub fn check(program: &Program) -> Result<(), Vec<String>> {
             if f.sig.params.iter().filter(|(n, _, _)| n == p).count() > 1 {
                 errors.push(format!("fn {}: parameter '{p}' declared twice", f.name));
             }
+        }
+    }
+
+    // v0.2.6: reject duplicate rule names — they corrupt dispatch because
+    // bytecode blocks are keyed by rule name.
+    let mut rule_names = HashSet::new();
+    for r in &program.rules {
+        if !rule_names.insert(r.name.as_str()) {
+            errors.push(format!("rule '{}': declared twice", r.name));
         }
     }
 
@@ -5006,12 +5018,16 @@ mod z3util {
         }
     }
 
-    /// Exact rational for a numeric literal: `v as i32` truncates fractions
-    /// and overflows large integers, which could make overlapping guards look
-    /// exclusive (unsound).
+    /// Exact rational for a numeric literal. v0.2.6: never use lossy `as i32`
+    /// fallback — it truncates fractions and overflows large integers.
+    /// If rational parsing fails (e.g. NaN/Inf), use 0 as a conservative
+    /// fallback (the caller should reject non-finite values).
     fn real_const<'c>(ctx: &'c Context, v: f64) -> Real<'c> {
+        if !v.is_finite() {
+            return Real::from_real(ctx, 0, 1);
+        }
         Real::from_real_str(ctx, &format!("{v}"), "1")
-            .unwrap_or_else(|| Real::from_real(ctx, v as i32, 1))
+            .unwrap_or_else(|| Real::from_real(ctx, 0, 1))
     }
 
     pub(super) fn assert_guard<'c>(
