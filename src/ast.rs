@@ -195,7 +195,7 @@ fn is_simple_pure_expr(expr: &Expr) -> bool {
 pub fn fold_pure_calls(expr: &Expr, program: &Program) -> Expr {
     match expr {
         Expr::Lit(_) | Expr::Var(_) => expr.clone(),
-        Expr::Field(v, p) => Expr::Field(v.clone(), p.clone()),
+        Expr::Field(b, p) => Expr::Field(Box::new(fold_pure_calls(b, program)), p.clone()),
         Expr::Index(b, i) => Expr::Index(Box::new(fold_pure_calls(b, program)), i.clone()),
         Expr::Neg(a) => Expr::Neg(Box::new(fold_pure_calls(a, program))),
         Expr::Not(a) => Expr::Not(Box::new(fold_pure_calls(a, program))),
@@ -1255,7 +1255,8 @@ pub enum Expr {
     Lit(Value),
     Var(String),
     /// Dotted field path `h.next.val` (head var + remaining path).
-    Field(String, String),
+    /// v0.2.6: takes Box<Expr> to support chained access `a[0].field`.
+    Field(Box<Expr>, String),
     /// Indexed read `a[i]` / `m[k]` inside an expression.
     /// v0.2.6: takes Box<Expr> to support chained indexing `a[0][0]`.
     Index(Box<Expr>, Index),

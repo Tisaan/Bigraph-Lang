@@ -2043,7 +2043,13 @@ impl Runner {
                     .cloned()
                     .ok_or_else(|| format!("{an}[{i}]: element has no value"))?
             }
-            Expr::Field(v, path) => {
+            Expr::Field(base, path) => {
+                // v0.2.6: base is Box<Expr>. In practice, flatten_expr
+                // flattens chained field access before the runner sees it,
+                // so the base is typically a simple Var here.
+                let Expr::Var(v) = base.as_ref() else {
+                    return Err("chained field access not supported in this expression context".into());
+                };
                 let n = self.var_num(crate::sym::intern(v));
                 let obj = self
                     .heap
@@ -3873,6 +3879,27 @@ state 'start {
 "#,
         );
         assert_eq!(acc, Value::Int(20));
+    }
+
+    #[test]
+    fn chained_field_access_after_index_run() {
+        // a[0].field — chained field access after array index (v0.2.6)
+        let acc = run_acc(
+            r#"type Node = { val: int }
+state 'start {
+  rule start {
+    alloc(outer, [@Node; 3]);
+    alloc(n, Node);
+    n.val = 42;
+    outer[0] = n;
+    x = outer[0].val;
+    acc = x;
+    goto(end, acc)
+  }
+}
+"#,
+        );
+        assert_eq!(acc, Value::Int(42));
     }
 
     #[test]

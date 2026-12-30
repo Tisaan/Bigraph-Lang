@@ -372,7 +372,10 @@ fn lower_op(op: &Op, low: &mut Lower) -> Ins {
             crate::ast::Expr::Binary(
                 crate::ast::BinOp::Add,
                 Box::new(crate::ast::Expr::Var(v.clone())),
-                Box::new(crate::ast::Expr::Field(src.clone(), field.clone())),
+                Box::new(crate::ast::Expr::Field(
+                    Box::new(crate::ast::Expr::Var(src.clone())),
+                    field.clone(),
+                )),
             ),
         ),
         Op::SetLit(..)
@@ -916,7 +919,10 @@ state 'after {
                         Op::AddFieldConstOp(v, src, f),
                     ) if dst == v
                         && **l == crate::ast::Expr::Var(v.clone())
-                        && **r == crate::ast::Expr::Field(src.clone(), f.clone()) =>
+                        && **r == crate::ast::Expr::Field(
+                            Box::new(crate::ast::Expr::Var(src.clone())),
+                            f.clone(),
+                        ) =>
                     {
                         op.clone()
                     }

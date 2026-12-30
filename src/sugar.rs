@@ -683,9 +683,16 @@ pub fn flatten_expr<F: FnMut() -> String>(
     match expr {
         Expr::Lit(v) => Arg::Lit(v),
         Expr::Var(v) => Arg::Var(v),
-        Expr::Field(v, path) => {
+        Expr::Field(base, path) => {
+            // v0.2.6: flatten the base first (supports a[0].field where
+            // the base is itself an Index expression).
+            let base_arg = flatten_expr(*base, pre, fresh);
+            let obj = match base_arg {
+                Arg::Var(v) => v,
+                _ => return Arg::Lit(crate::ast::Value::Null),
+            };
             let tmp = fresh();
-            pre.push(Op::Read(tmp.clone(), v, path));
+            pre.push(Op::Read(tmp.clone(), obj, path));
             Arg::Var(tmp)
         }
         Expr::Index(base, idx) => {

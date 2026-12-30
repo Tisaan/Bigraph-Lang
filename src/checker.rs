@@ -1155,7 +1155,14 @@ impl Summary {
                 // guards, where chained indexing isn't supported.
                 Ok(Sort::Top)
             }
-            Expr::Field(v, path) => {
+            Expr::Field(base, path) => {
+                // v0.2.6: base is Box<Expr>. In practice, flatten_expr
+                // flattens chained field access before the checker sees it,
+                // so the base is typically a simple Var here.
+                let Expr::Var(v) = base.as_ref() else {
+                    // Chained field access not supported in unflattened exprs
+                    return Ok(Sort::Top);
+                };
                 self.require_assigned(v)?;
                 // Resolve the field's static sort via declared type / heap.
                 let fs =
@@ -1778,10 +1785,9 @@ fn check_guard_expr(
             // v0.2.6: base is Box<Expr> — recursively check it
             check_guard_expr(ctx, program, &base, rule)
         }
-        Expr::Field(v, _path) => {
-            ctx.require_assigned(v)
-                .map_err(|e| format!("rule {rule}: guard expr: {e}"))?;
-            Ok(())
+        Expr::Field(base, _path) => {
+            // v0.2.6: base is Box<Expr> — recursively check it
+            check_guard_expr(ctx, program, &base, rule)
         }
         Expr::Neg(a) => {
             let s = operand(ctx, a, rule)?;

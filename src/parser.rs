@@ -913,25 +913,17 @@ impl Parser {
             Tok::Ident(v) => {
                 self.next();
                 let mut base = Expr::Var(v);
-                // Support chained indexing: a[0][1], a[0][0][1], etc.
-                // Note: field access after indexing (a[0].field) is not
-                // yet supported — requires Expr::Field to take Box<Expr>.
+                // Support chained access: a[0][1], a[0].field, a[0][0].field, etc.
                 loop {
                     if matches!(self.peek(), Tok::Punct('[')) {
                         let idx = self.parse_index()?;
                         base = Expr::Index(Box::new(base), idx);
+                    } else if matches!(self.peek(), Tok::Punct('.')) && !self.is_method_call() {
+                        let path = self.parse_path_tail()?;
+                        base = Expr::Field(Box::new(base), path);
                     } else {
                         break;
                     }
-                }
-                // Field access after indexing: only for simple var base
-                if matches!(self.peek(), Tok::Punct('.')) && !self.is_method_call() {
-                    if let Expr::Var(name) = base {
-                        let path = self.parse_path_tail()?;
-                        base = Expr::Field(name, path);
-                    }
-                    // If base is Index, leave the '.' — it will be a parse
-                    // error downstream (field access on indexed expr not supported)
                 }
                 Ok(base)
             }
@@ -2279,6 +2271,14 @@ impl Parser {
                                 }
                                 if matches!(self.peek(), Tok::Punct('[')) {
                                     let idx = self.parse_index()?;
+                                    // v0.2.6: if a '.' follows the index
+                                    // (e.g. a[0].field), rewind and parse
+                                    // the full expression instead.
+                                    if matches!(self.peek(), Tok::Punct('.')) {
+                                        self.pos = start;
+                                        let arg = self.parse_value_expr()?;
+                                        return Ok(Op::Assign { dst, src: arg });
+                                    }
                                     return Ok(Op::ArrayRead { dst, arr: recv, idx });
                                 }
                                 // If the identifier is part of a larger expression
