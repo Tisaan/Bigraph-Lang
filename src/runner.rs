@@ -802,28 +802,6 @@ impl Runner {
         next_pc: &mut (u32, usize),
         index: &ProgramIndex,
     ) -> Result<(), String> {
-        // v0.2.6 audit fix: recursion depth limit
-        const MAX_CALL_DEPTH: usize = 1000;
-        if self.call_depth >= MAX_CALL_DEPTH {
-            return Err(format!(
-                "call({fname}): maximum call depth ({MAX_CALL_DEPTH}) exceeded — possible infinite recursion"
-            ));
-        }
-        self.call_depth += 1;
-        let result = self.do_call_inner(fname, args, dst, ret_label, next_pc, index);
-        self.call_depth -= 1;
-        result
-    }
-
-    fn do_call_inner(
-        &mut self,
-        fname: &str,
-        args: &[ArgI],
-        dst: &Option<u32>,
-        ret_label: u32,
-        next_pc: &mut (u32, usize),
-        index: &ProgramIndex,
-    ) -> Result<(), String> {
         let decl = index.fn_decl(fname).ok_or_else(|| {
             let known: Vec<&str> = index.fn_names().collect();
             format!(
@@ -1044,6 +1022,28 @@ impl Runner {
     /// higher-order array built-in. Pushes a frame, steps the bytecode until
     /// `ret` pops it, and returns the value bound to a temporary caller var.
     fn call_fn_sync(
+        &mut self,
+        fname: &str,
+        vals: &[Value],
+        index: &ProgramIndex,
+    ) -> Result<Value, String> {
+        // v0.2.6 audit fix: recursion depth limit for higher-order callbacks.
+        // The nested step loop in call_fn_sync can recurse through builtin
+        // dispatch (e.g. ArrayFilter calling a callback that itself uses
+        // ArrayFilter), causing Rust stack overflow. Limit the depth.
+        const MAX_CALLBACK_DEPTH: usize = 100;
+        if self.call_depth >= MAX_CALLBACK_DEPTH {
+            return Err(format!(
+                "callback fn '{fname}': maximum callback depth ({MAX_CALLBACK_DEPTH}) exceeded — possible infinite recursion"
+            ));
+        }
+        self.call_depth += 1;
+        let result = self.call_fn_sync_inner(fname, vals, index);
+        self.call_depth -= 1;
+        result
+    }
+
+    fn call_fn_sync_inner(
         &mut self,
         fname: &str,
         vals: &[Value],
