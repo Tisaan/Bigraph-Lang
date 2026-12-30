@@ -1020,6 +1020,17 @@ impl Parser {
                 if n < 0 {
                     return Err(self.err_at(&loc, "array length must be non-negative"));
                 }
+                // v0.2.6: maximum array length to prevent memory exhaustion
+                const MAX_ARRAY_LEN: i64 = 1_000_000;
+                if n > MAX_ARRAY_LEN {
+                    return Err(self.err_at(
+                        &loc,
+                        format!(
+                            "array length {} exceeds maximum of {} — use a grow array T[>..] instead",
+                            n, MAX_ARRAY_LEN
+                        ),
+                    ));
+                }
                 self.eat_punct(']')?;
                 Ok(Type::Array(Box::new(elem), n as usize))
             }

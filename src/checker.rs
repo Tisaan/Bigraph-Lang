@@ -3216,6 +3216,14 @@ fn check_op_inner(
             let FieldSort::Array(elem, len) = sort else {
                 return Err(format!("alloc({v}, {:?}): expected [sort; n]", sort.name()));
             };
+            // v0.2.6: maximum array length to prevent memory exhaustion
+            const MAX_ARRAY_LEN: usize = 1_000_000;
+            if *len > MAX_ARRAY_LEN {
+                return Err(format!(
+                    "alloc({v}, ...): array length {} exceeds maximum of {} — use a grow array T[>..] instead",
+                    len, MAX_ARRAY_LEN
+                ));
+            }
             let n = ctx.var_num(v, VarKind::Own);
             if ctx.heap.obj_of_var(n).is_none() {
                 ctx.heap.alloc_array(n, (**elem).clone(), *len);
