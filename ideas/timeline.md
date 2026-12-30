@@ -26,7 +26,7 @@
 - [x] Expr::CallVar — indirect calls in expressions
 - [x] General expressions in ret
 - [x] Chained indexing (a[0][0])
-- [x] Audit fixes: eval_isnull_at, numeric guards, cross-state scope, self-move, recursion limits, join_heaps dedup, heap destruction cleanup
+- [x] Audit fixes: eval_isnull_at, numeric guards, cross-state scope, self-move, recursion limits, join_heaps dedup, heap destruction cleanup, higher-order callback depth limit
 ## 0.3.X
 - IO
 - Effect
