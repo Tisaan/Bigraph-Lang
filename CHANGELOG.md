@@ -23,6 +23,11 @@ On top of 0.2.5:
   `x: null`; `x != null` implies `x: notnull`. Numeric bounds (`x < 4`,
   `x >= 0`) and boolean equalities (`flag == true`) are also inferred and
   verified against known literal values in the summary.
+- **Lossless type projection via `ParamType::FullType`**: `FnSig::call_sig()`
+  now emits `ParamType::FullType(Type)` when full parameter/return types are
+  available, preserving `@T`, `[T; n]`, `map[K, V]`, fn signatures, and unions
+  that would be erased by the `(VarKind, Option<Sort>)` projection. The checker
+  validates arguments and return bindings against the full type.
 
 ## 0.2.5 — 2026-12-24
 
