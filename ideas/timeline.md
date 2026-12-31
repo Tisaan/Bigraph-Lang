@@ -27,7 +27,7 @@
 - [x] General expressions in ret
 - [x] Chained indexing (a[0][0])
 - [x] Chained field access (a[0].field)
-- [x] Audit fixes: eval_isnull_at, numeric guards, cross-state scope, self-move, recursion limits, join_heaps dedup, heap destruction cleanup, higher-order callback depth limit, Z3 eq_v per literal, can_pin read/write sets, Issue 4 runtime arg type checking
+- [x] Audit fixes: eval_isnull_at, numeric guards, cross-state scope, self-move, recursion limits, join_heaps dedup, heap destruction cleanup, higher-order callback depth limit, Z3 eq_v per literal, can_pin read/write sets, Issue 4 runtime type checking (primitives + handles + containers)
 ## 0.3.X
 - IO
 - Effect
