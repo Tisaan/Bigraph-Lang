@@ -790,6 +790,112 @@ impl Runner {
         }
     }
 
+    /// v0.2.6 audit fix (Issue 4): Runtime type check for a var against an
+    /// expected Type. Uses the heap's port links and object metadata to
+    /// verify handle and container types at runtime.
+    fn check_runtime_type(
+        &self,
+        n: u32,
+        expected: &crate::ast::Type,
+        fname: &str,
+        vname: &str,
+        arg_idx: usize,
+    ) -> Result<(), String> {
+        use crate::ast::Type;
+        use crate::heap::Port;
+        // Check primitive types via the value
+        if let Type::Prim(expected_sort) = expected {
+            if *expected_sort != crate::ast::Sort::Top {
+                if let Some(val) = self.heap.get_value(n) {
+                    let got = crate::ast::Sort::of_value(val);
+                    if !crate::checker::sort_fits(*expected_sort, got) {
+                        return Err(format!(
+                            "call({fname}): argument '{}' has sort {}, expected {}",
+                            vname,
+                            got.name(),
+                            expected_sort.name()
+                        ));
+                    }
+                }
+            }
+            return Ok(());
+        }
+        // For handle and container types, check the heap port link
+        let own_link = self.heap.link_of(&Port::Own(n));
+        let ref_link = self.heap.link_of(&Port::Ref(n));
+        let link_idx = own_link.or(ref_link);
+        let Some(li) = link_idx else {
+            // No link — var is null or a plain value
+            if matches!(expected, Type::Handle(..) | Type::Array(..) | Type::Grow(..) | Type::Map(..) | Type::Named(_)) {
+                return Err(format!(
+                    "call({fname}): argument '{}' is null, expected {}",
+                    vname,
+                    expected.name()
+                ));
+            }
+            return Ok(());
+        };
+        let link = &self.heap.links[li];
+        let Some(obj_id) = link.self_of else {
+            return Err(format!(
+                "call({fname}): argument '{}' has no object, expected {}",
+                vname,
+                expected.name()
+            ));
+        };
+        let Some(obj) = self.heap.objs.get(&obj_id) else {
+            return Ok(()); // object not found — skip
+        };
+        match expected {
+            Type::Handle(_, Some(tname)) => {
+                if let Some(actual) = &obj.type_name {
+                    if actual != tname {
+                        return Err(format!(
+                            "call({fname}): argument '{}' has type @{}, expected @{}",
+                            vname, actual, tname
+                        ));
+                    }
+                }
+            }
+            Type::Named(tname) => {
+                if let Some(actual) = &obj.type_name {
+                    if actual != tname {
+                        return Err(format!(
+                            "call({fname}): argument '{}' has type {}, expected {}",
+                            vname, actual, tname
+                        ));
+                    }
+                }
+            }
+            Type::Array(_, n) => {
+                if obj.array.is_none() {
+                    return Err(format!(
+                        "call({fname}): argument '{}' is not an array, expected array of length {}",
+                        vname, n
+                    ));
+                }
+            }
+            Type::Grow(..) => {
+                if obj.array.is_none() {
+                    return Err(format!(
+                        "call({fname}): argument '{}' is not a grow array",
+                        vname
+                    ));
+                }
+            }
+            Type::Map(..) => {
+                if obj.map.is_none() {
+                    return Err(format!(
+                        "call({fname}): argument '{}' is not a map",
+                        vname
+                    ));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Push a frame, bind arguments into it (copying values, moving own
     /// handles, sharing refs) and jump to the function's unguarded body.
     #[allow(clippy::too_many_arguments)]
@@ -822,49 +928,38 @@ impl Runner {
         }
         // v0.2.6 audit fix (Issue 4): runtime type checking for call arguments.
         // The static checker validates types at compile time, but this provides
-        // defense-in-depth at runtime. We check primitive type mismatches for
-        // literal arguments and var arguments with known values.
-        // Handle/container types are checked statically only (runtime
-        // representation uses heap ports, not Value).
+        // defense-in-depth at runtime. Checks:
+        // - Primitive types: literal and var values
+        // - Handle types (@T, own, ref): via heap port link → object type_name
+        // - Container types (arrays, maps, grows): via heap object array/map info
+        let caller_depth = self.heap.frames.len() - 1;
+        let caller_scope = self.cur_scope.unwrap_or_else(|| self.scope_of(self.pc.0));
         for (i, arg) in args.iter().enumerate() {
             let Some(expected_ty) = decl.sig.param_types.get(i) else {
                 continue;
             };
-            let crate::ast::Type::Prim(expected_sort) = expected_ty else {
-                continue; // only check primitive types at runtime
-            };
-            if *expected_sort == crate::ast::Sort::Top {
-                continue; // unconstrained
-            }
             match arg {
                 ArgI::Lit(v) => {
-                    let got = crate::ast::Sort::of_value(v);
-                    if !crate::checker::sort_fits(*expected_sort, got) {
-                        return Err(format!(
-                            "call({fname}): argument #{} has sort {}, expected {}",
-                            i + 1,
-                            got.name(),
-                            expected_sort.name()
-                        ));
-                    }
-                }
-                ArgI::Var(v) => {
-                    // Look up the var's value in the caller's scope
-                    let caller_depth = self.heap.frames.len() - 1;
-                    let caller_scope = self.cur_scope.unwrap_or_else(|| self.scope_of(self.pc.0));
-                    if let Some(&n) = self.vars.get(&(caller_depth, caller_scope, *v)) {
-                        if let Some(val) = self.heap.get_value(n) {
-                            let got = crate::ast::Sort::of_value(val);
+                    // Only primitive types can be literals
+                    if let crate::ast::Type::Prim(expected_sort) = expected_ty {
+                        if *expected_sort != crate::ast::Sort::Top {
+                            let got = crate::ast::Sort::of_value(v);
                             if !crate::checker::sort_fits(*expected_sort, got) {
                                 return Err(format!(
-                                    "call({fname}): argument '{}' has sort {}, expected {}",
-                                    sym::name(*v),
+                                    "call({fname}): argument #{} has sort {}, expected {}",
+                                    i + 1,
                                     got.name(),
                                     expected_sort.name()
                                 ));
                             }
                         }
                     }
+                }
+                ArgI::Var(v) => {
+                    let Some(&n) = self.vars.get(&(caller_depth, caller_scope, *v)) else {
+                        continue; // var not found — will be caught later
+                    };
+                    self.check_runtime_type(n, expected_ty, fname, &sym::name(*v), i)?;
                 }
                 _ => {}
             }
