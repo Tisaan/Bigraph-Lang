@@ -820,6 +820,55 @@ impl Runner {
                 args.len()
             ));
         }
+        // v0.2.6 audit fix (Issue 4): runtime type checking for call arguments.
+        // The static checker validates types at compile time, but this provides
+        // defense-in-depth at runtime. We check primitive type mismatches for
+        // literal arguments and var arguments with known values.
+        // Handle/container types are checked statically only (runtime
+        // representation uses heap ports, not Value).
+        for (i, arg) in args.iter().enumerate() {
+            let Some(expected_ty) = decl.sig.param_types.get(i) else {
+                continue;
+            };
+            let crate::ast::Type::Prim(expected_sort) = expected_ty else {
+                continue; // only check primitive types at runtime
+            };
+            if *expected_sort == crate::ast::Sort::Top {
+                continue; // unconstrained
+            }
+            match arg {
+                ArgI::Lit(v) => {
+                    let got = crate::ast::Sort::of_value(v);
+                    if !crate::checker::sort_fits(*expected_sort, got) {
+                        return Err(format!(
+                            "call({fname}): argument #{} has sort {}, expected {}",
+                            i + 1,
+                            got.name(),
+                            expected_sort.name()
+                        ));
+                    }
+                }
+                ArgI::Var(v) => {
+                    // Look up the var's value in the caller's scope
+                    let caller_depth = self.heap.frames.len() - 1;
+                    let caller_scope = self.cur_scope.unwrap_or_else(|| self.scope_of(self.pc.0));
+                    if let Some(&n) = self.vars.get(&(caller_depth, caller_scope, *v)) {
+                        if let Some(val) = self.heap.get_value(n) {
+                            let got = crate::ast::Sort::of_value(val);
+                            if !crate::checker::sort_fits(*expected_sort, got) {
+                                return Err(format!(
+                                    "call({fname}): argument '{}' has sort {}, expected {}",
+                                    sym::name(*v),
+                                    got.name(),
+                                    expected_sort.name()
+                                ));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         // Caller var ids must be resolved before the frame push changes depth.
         // §9.7: keyed by (caller depth, caller's current scope, var name) —
         // cur_scope, not scope_of(pc): inside a fn body the pc is a `__fn_*`
