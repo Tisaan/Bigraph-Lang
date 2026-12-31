@@ -5593,7 +5593,9 @@ mod z3util {
             };
             solver.assert(&e);
         }
-        // Eq/Ne on numeric literals → Real constraints; other sorts → booleans
+        // Eq/Ne on numeric literals → Real constraints; other sorts → booleans.
+        // v0.2.6 audit fix: use a per-(var, literal) Boolean, not per-var,
+        // so that x == 'a and x == 'b are recognized as different constraints.
         for (v, val) in cols.eqs {
             match val.as_num() {
                 Some(nv) => {
@@ -5605,10 +5607,11 @@ mod z3util {
                     solver.assert(&iv._eq(&real_const(ctx, nv)));
                 }
                 None => {
+                    let key = format!("eq_{v}_{val:?}");
                     let b = atoms
                         .sorts
-                        .entry(v.clone())
-                        .or_insert_with(|| Bool::new_const(ctx, format!("eq_{v}")))
+                        .entry(key.clone())
+                        .or_insert_with(|| Bool::new_const(ctx, key.as_str()))
                         .clone();
                     solver.assert(&b);
                 }
@@ -5625,10 +5628,11 @@ mod z3util {
                     solver.assert(&iv._eq(&real_const(ctx, nv)).not());
                 }
                 None => {
+                    let key = format!("eq_{v}_{val:?}");
                     let b = atoms
                         .sorts
-                        .entry(v.clone())
-                        .or_insert_with(|| Bool::new_const(ctx, format!("eq_{v}")))
+                        .entry(key.clone())
+                        .or_insert_with(|| Bool::new_const(ctx, key.as_str()))
                         .clone();
                     solver.assert(&b.not());
                 }
