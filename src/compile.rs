@@ -228,6 +228,30 @@ fn guard_truth_in(g: &Guard, label: &str, facts: &Facts) -> Option<bool> {
 }
 
 /// Variables and dotted field paths read by a guard.
+/// Collect variables read by an expression (for guard RHS expressions).
+fn expr_reads(e: &crate::ast::Expr, vars: &mut HashSet<String>) {
+    use crate::ast::Expr;
+    match e {
+        Expr::Lit(_) => {}
+        Expr::Var(v) => {
+            vars.insert(v.clone());
+        }
+        Expr::Field(base, _) | Expr::Index(base, _) => {
+            expr_reads(base, vars);
+        }
+        Expr::Call { args, .. } | Expr::CallVar { args, .. } => {
+            for a in args {
+                expr_reads(a, vars);
+            }
+        }
+        Expr::Neg(a) | Expr::Not(a) => expr_reads(a, vars),
+        Expr::Binary(_, a, b) => {
+            expr_reads(a, vars);
+            expr_reads(b, vars);
+        }
+    }
+}
+
 fn guard_reads(g: &Guard, vars: &mut HashSet<String>, fields: &mut HashSet<String>) {
     match g {
         Guard::At(_) => {}
@@ -239,8 +263,10 @@ fn guard_reads(g: &Guard, vars: &mut HashSet<String>, fields: &mut HashSet<Strin
         Guard::Eq(v, _) | Guard::Ne(v, _) | Guard::Cmp(v, _, _) | Guard::IsCtor(v, _) => {
             vars.insert(v.clone());
         }
-        Guard::EqExpr(v, _) | Guard::NeExpr(v, _) | Guard::CmpExpr(v, _, _) => {
+        Guard::EqExpr(v, e) | Guard::NeExpr(v, e) | Guard::CmpExpr(v, _, e) => {
             vars.insert(v.clone());
+            // v0.2.6 audit fix: also collect vars read by the RHS expression
+            expr_reads(e, vars);
         }
         Guard::Link(x, y, depth) => {
             vars.insert(x.clone());
@@ -270,6 +296,8 @@ fn effect_writes(effects: &[Op], vars: &mut HashSet<String>, fields: &mut HashSe
                 vars.insert(dst.clone());
                 vars.insert(src.clone()); // src becomes null
             }
+            // v0.2.6 audit fix: complete the write set. All ops that bind
+            // a destination var must be listed here.
             Op::Assign { dst: v, .. }
             | Op::Add { dst: v, .. }
             | Op::Read(v, _, _)
@@ -280,6 +308,10 @@ fn effect_writes(effects: &[Op], vars: &mut HashSet<String>, fields: &mut HashSe
             | Op::Drop(v)
             | Op::Borrow(v, _)
             | Op::Declare(v, _, _)
+            | Op::EvalExpr { dst: v, .. }
+            | Op::ArrayRead { dst: v, .. }
+            | Op::ArrayLen { dst: v, .. }
+            | Op::GrowPop { dst: v, .. }
             | Op::ArrayFilter { dst: v, .. }
             | Op::ArrayFind { dst: v, .. }
             | Op::ArraySort { dst: v, .. }
@@ -290,6 +322,12 @@ fn effect_writes(effects: &[Op], vars: &mut HashSet<String>, fields: &mut HashSe
             | Op::MapFilter { dst: v, .. } => {
                 vars.insert(v.clone());
             }
+            Op::Call { dst: Some(v), .. } | Op::CallVar { dst: Some(v), .. } => {
+                vars.insert(v.clone());
+            }
+            Op::GrowPush { dst: Some(v), .. } => {
+                vars.insert(v.clone());
+            }
             Op::Write {
                 obj: dst, path: f, ..
             }
@@ -297,6 +335,18 @@ fn effect_writes(effects: &[Op], vars: &mut HashSet<String>, fields: &mut HashSe
                 vars.insert(dst.clone());
                 fields.insert(format!("{}.{}", dst, f.rsplit('.').next().unwrap_or(f)));
             }
+            // Array writes modify the array's elements — conservatively
+            // mark the array var as written.
+            Op::ArrayWrite { arr, .. }
+            | Op::ArrayWriteNull { arr, .. } => {
+                vars.insert(arr.clone());
+            }
+            // Recurse into nested blocks
+            Op::If { then, els, .. } => {
+                effect_writes(then, vars, fields);
+                effect_writes(els, vars, fields);
+            }
+            Op::While { body, .. } => effect_writes(body, vars, fields),
             _ => {}
         }
     }
